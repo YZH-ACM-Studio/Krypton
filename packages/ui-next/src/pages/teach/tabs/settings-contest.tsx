@@ -42,7 +42,9 @@ const LOCK_BLOCKS_PERSONAL = '已经设了封榜，不能再设个人限时。';
 const PERSONAL_BLOCKS_LOCK = '已经设了个人限时，不能封榜。';
 const LOCK_CONFLICT = '封榜和个人限时不能同时设置。';
 const LOCK_INVALID = '封榜必须是 1 以上的整数分钟';
+const MAX_POST_EXAM_BUFFER_MINUTES = 525_600;
 const BUFFER_INVALID = '考后封锁与缓冲时长必须是非负整数分钟。';
+const BUFFER_OVER_LIMIT = `考后封锁与缓冲时长不能超过 ${MAX_POST_EXAM_BUFFER_MINUTES} 分钟。`;
 const VIRTUAL_LABEL = '允许虚拟参赛';
 const VIRTUAL_DESCRIPTION = '结束后允许学生发起虚拟参赛。';
 const PRINT_LABEL = '允许打印';
@@ -289,6 +291,7 @@ function bufferFromText(raw: string): { value: number | null; error: string | nu
   if (!/^\d+$/.test(text)) return { value: null, error: BUFFER_INVALID };
   const value = Number(text);
   if (!Number.isSafeInteger(value) || value < 0) return { value: null, error: BUFFER_INVALID };
+  if (value > MAX_POST_EXAM_BUFFER_MINUTES) return { value: null, error: BUFFER_OVER_LIMIT };
   return { value, error: null };
 }
 
@@ -763,6 +766,7 @@ function SettingsContestForm({
                   id={`${fieldId}-buffer`}
                   type="number"
                   min={0}
+                  max={MAX_POST_EXAM_BUFFER_MINUTES}
                   step={1}
                   className="w-24 shrink-0 tabular"
                   value={draft.clientBlockAfterText}

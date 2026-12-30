@@ -491,4 +491,68 @@ describe('s6 non-default /d/schoolA/ domain prefix regressions', () => {
     fireEvent.click(confirmButtons[confirmButtons.length - 1]);
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/d/schoolA/admin/dropbox', expect.objectContaining({ method: 'POST' })));
   });
+
+  it('derives ContestList label and route from setConfig.purpose before falling back to legacy rule (#57:T07-D-10)', () => {
+    window.history.replaceState(null, '', '/d/schoolA/course/507f1f77bcf86cd799439011');
+    const courseId = '507f1f77bcf86cd799439011';
+    render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap('course_detail.html', {
+          tdoc: { _id: courseId, docId: courseId, title: '数据结构' },
+          chapters: [
+            {
+              _id: 1,
+              title: '第一章',
+              content: '',
+              pids: [],
+              loosePids: [],
+              completedPids: [],
+              tids: ['set-hw', 'set-acm-hw', 'set-exam', 'set-contest'],
+              sections: [],
+              videos: [],
+              files: [],
+              doneCount: 0,
+              totalCount: 0,
+              progress: 100,
+            },
+          ],
+          pdict: {},
+          cdict: {
+            'set-hw': { title: '第一周作业', rule: 'contest', setConfig: { purpose: 'homework' } },
+            'set-acm-hw': { title: 'ACM 制练习作业', rule: 'acm', setConfig: { purpose: 'homework' } },
+            'set-exam': { title: '期中统考', rule: 'contest', setConfig: { purpose: 'exam' } },
+            'set-contest': { title: '校赛选拔', rule: 'contest', setConfig: { purpose: 'contest' } },
+          },
+          canManage: false,
+          canCreate: false,
+          canCreateQuiz: false,
+          canCreateCollect: false,
+          collectRequests: [],
+          canEnroll: false,
+          canDownloadFiles: true,
+          files: [],
+          view: 'overview',
+          courseMindmap: null,
+        })}
+      >
+        <CourseDetailPage />
+      </BootstrapProvider>,
+    );
+
+    const hwLink = screen.getByRole('link', { name: /第一周作业/ });
+    expect(hwLink.getAttribute('href')).toBe('/d/schoolA/homework/set-hw');
+    expect(hwLink).toHaveTextContent('作业');
+
+    const acmHwLink = screen.getByRole('link', { name: /ACM 制练习作业/ });
+    expect(acmHwLink.getAttribute('href')).toBe('/d/schoolA/homework/set-acm-hw');
+    expect(acmHwLink).toHaveTextContent('作业');
+
+    const examLink = screen.getByRole('link', { name: /期中统考/ });
+    expect(examLink.getAttribute('href')).toBe('/d/schoolA/contest/set-exam');
+    expect(examLink).toHaveTextContent('考试');
+
+    const contestLink = screen.getByRole('link', { name: /校赛选拔/ });
+    expect(contestLink.getAttribute('href')).toBe('/d/schoolA/contest/set-contest');
+    expect(contestLink).toHaveTextContent('比赛');
+  });
 });

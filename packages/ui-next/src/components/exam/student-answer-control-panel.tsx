@@ -596,6 +596,7 @@ export function StudentAnswerControlPanel({
       targetDeadline: parsedTarget,
       now: new Date(nowMs),
       roundState: snapshot.roundState ?? 'closed',
+      hasActiveSupplement: snapshot.entryStage === 'supplement_answering',
     });
     if (!validation.ok) {
       setReduceValidationError(validation.message);
@@ -1001,7 +1002,7 @@ export function StudentAnswerControlPanel({
                     </Button>
                   </div>
 
-                  {snapshot.roundState === 'open' && snapshot.timeSnapshot.effectiveDeadline ? (
+                  {(snapshot.roundState === 'open' || snapshot.entryStage === 'supplement_answering') && snapshot.timeSnapshot.effectiveDeadline ? (
                     <div className="space-y-2 border-t border-line-subtle pt-2.5">
                       <p className="text-xs font-medium text-fg">恢复并同时延长截止时间（单次原子操作）</p>
                       <div className="flex flex-wrap items-center gap-1.5">

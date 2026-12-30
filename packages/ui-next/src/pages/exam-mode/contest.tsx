@@ -401,13 +401,10 @@ export function ExamContestPage() {
     </div>
   );
 
-  return (
-    <ExamContestShell>
-      {contextValue ? (
-        <ExamControlContext.Provider value={contextValue}>
-          {inner}
-        </ExamControlContext.Provider>
-      ) : inner}
-    </ExamContestShell>
-  );
+  const shell = <ExamContestShell>{inner}</ExamContestShell>;
+  return contextValue ? (
+    <ExamControlContext.Provider value={contextValue}>
+      {shell}
+    </ExamControlContext.Provider>
+  ) : shell;
 }

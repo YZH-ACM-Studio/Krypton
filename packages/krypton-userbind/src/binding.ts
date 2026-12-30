@@ -25,7 +25,8 @@ import { randomBytes } from 'node:crypto';
 import { bindingRequestsColl, bindTokensColl, schoolsColl, studentsColl, userGroupsColl } from './db';
 import { notifyBindingRequest } from './binding-notification';
 import { isSchoolSynced } from './classsignin/store';
-import { deriveEnrollmentYear, userBindModel, writeBoundProfile } from './model';
+import { deriveEnrollmentYear, bumpLocalGroupRevision, userBindModel, writeBoundProfile } from './model';
+import { invalidateUserCacheByUids } from './user-cache';
 import { withStudentWrites } from './student-writes';
 import { resolveVigilTeamEligibility } from './vigil-team-eligibility';
 import type {
@@ -226,8 +227,9 @@ async function bindStudentRecord(record: StudentRecord, userId: number, extraGro
     // 归档组拦截必须在这里（任何写入之前）——落地页 POST 的 matched_unbound
     // 分支和管理员审批 approveBindingRequest 都汇聚到本函数，是归档后继续
     // 扩员的主干路径（第二轮对抗审查发现 #1）。
+    let extraGroup: import('./types').UserGroup | null = null;
     if (extraGroupId) {
-        const extraGroup = await userGroupsColl.findOne({ _id: extraGroupId });
+        extraGroup = await userGroupsColl.findOne({ _id: extraGroupId });
         if (extraGroup?.archivedAt) {
             throw new ValidationError('userGroupId', null, localizedErrorText`该邀请对应的用户组已归档，无法加入`);
         }
@@ -260,6 +262,9 @@ async function bindStudentRecord(record: StudentRecord, userId: number, extraGro
         throw new ValidationError('studentRecord', null, localizedErrorText`Already bound to another user`);
     }
     await writeBoundProfile(refreshed, userId);
+    if (extraGroup && !record.groupIds.some((id) => id.equals(extraGroup._id))) {
+        await bumpLocalGroupRevision(record.domainId, extraGroup);
+    }
     return { studentRecord: refreshed, school };
 }
 
@@ -329,6 +334,7 @@ async function unbindStudentRecord(domainId: string, studentRecordId: ObjectId, 
     }
     const rebound = await studentsColl.findOne({ boundUserId: expectedBoundUserId });
     if (rebound) {
+        await invalidateUserCacheByUids([expectedBoundUserId], domainId);
         rosterLogger.info(
             'Skipped profile cleanup after unbind claim because uid=%d rebound to studentRecordId=%s',
             expectedBoundUserId,
@@ -343,6 +349,7 @@ async function unbindStudentRecord(domainId: string, studentRecordId: ObjectId, 
             $pull: pull,
         } as any,
     );
+    await invalidateUserCacheByUids([expectedBoundUserId], domainId);
     rosterLogger.info(
         'Unbound student record domain=%s studentRecordId=%s uid=%d',
         domainId,
@@ -469,9 +476,19 @@ export async function joinUserGroup(userId: number, studentRecord: StudentRecord
         if (group.origin === 'classsignin') {
             throw new ValidationError('userGroupId', null, localizedErrorText`来自签到系统的用户组为只读，无法加入`);
         }
+        const before = await studentsColl.findOne(
+            { _id, domainId, schoolId, boundUserId: userId },
+            { projection: { groupIds: 1 } },
+        );
+        if (!before) throw new ValidationError('student', null, localizedErrorText`学生记录刚刚被修改，请刷新后重试`);
+        const wasMember = before.groupIds.some((id) => id.equals(userGroupId));
         const result = await studentsColl.updateOne({ _id, domainId, schoolId, boundUserId: userId }, { $addToSet: { groupIds: userGroupId } });
         if (!result.matchedCount) throw new ValidationError('student', null, localizedErrorText`学生记录刚刚被修改，请刷新后重试`);
         await UserModel.coll.updateOne({ _id: userId }, { $addToSet: { parentUserGroupId: userGroupId } });
+        await invalidateUserCacheByUids([userId], domainId);
+        if (!wasMember) {
+            await bumpLocalGroupRevision(domainId, group);
+        }
     });
 }
 
@@ -991,8 +1008,10 @@ export async function claimTemporaryAccount(tempUid: number, realUid: number): P
         { $set: { claimedBy: realUid, claimedAt: tempUser.claimedAt ?? nowDate() }, $unset: { pendingClaimUid: '' } },
     );
     if (mark.matchedCount !== 1) {
+        await invalidateUserCacheByUids([tempUid]);
         throw new Error(`Could not mark temporary account source=${tempUid} target=${realUid} transferred=${transfer.modifiedCount}`);
     }
+    await invalidateUserCacheByUids([tempUid]);
     rosterLogger.info('Temporary account claimed source=%d target=%d records=%d', tempUid, realUid, transfer.modifiedCount);
     return { recordsTransferred: transfer.modifiedCount };
 }

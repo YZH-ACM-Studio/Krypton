@@ -1,11 +1,31 @@
 import path from 'path';
-import { convertIniConfig, LangConfig, normalizeSubtasks, ProblemConfigFile, readSubtasksFromFiles, SubtaskDependencyError, SubtaskIdError } from '@hydrooj/common';
+import { convertIniConfig, DetailType, LangConfig, normalizeSubtasks, ProblemConfigFile, readSubtasksFromFiles, SubtaskDependencyError, SubtaskIdError } from '@hydrooj/common';
 import { readYamlCases, selectProblemConfigFilename } from '@hydrooj/common/cases';
 import { changeErrorType, fs, yaml } from '@hydrooj/utils';
 import { getConfig } from './config';
 import { FormatError, SystemError } from './error';
 import { NextFunction, ParsedConfig } from './interface';
 import { ensureFile, parseMemoryMB } from './utils';
+
+const DETAIL_RANK: Readonly<Record<DetailType, number>> = {
+    none: 0,
+    case: 1,
+    full: 2,
+};
+
+export function normalizeDetail(value: unknown): DetailType | undefined {
+    if (value === true) return 'full';
+    if (value === false) return 'case';
+    if (value === 'none' || value === 'case' || value === 'full') return value;
+    return undefined;
+}
+
+export function strictestDetail(first: unknown, second: unknown): DetailType | undefined {
+    const a = normalizeDetail(first);
+    const b = normalizeDetail(second);
+    if (a && b) return DETAIL_RANK[a] <= DETAIL_RANK[b] ? a : b;
+    return a ?? b;
+}
 
 function isValidConfig(config) {
     if (config.type !== 'objective' && config.count > (getConfig('testcases_max') || 100)) {
@@ -71,6 +91,7 @@ export default async function readCases(folder: string, cfg: ProblemConfigFile =
     const iniConfig = path.resolve(folder, 'config.ini');
     const files = await fs.readdir(folder);
     const yamlConfig = selectProblemConfigFilename(files, (names) => new FormatError('Multiple testdata configurations: {0}', [names.join(', ')]));
+    const callerDetail = normalizeDetail(cfg.detail);
     const config: Record<string, any> = {
         checker_type: 'default',
         count: 0,
@@ -105,9 +126,7 @@ export default async function readCases(folder: string, cfg: ProblemConfigFile =
             throw new SystemError('Cannot parse testdata.', [e.message, ...(e.params || [])]);
         }
     }
-    if (result.detail === true) result.detail = 'full';
-    else if (result.detail === false) result.detail = 'case';
-    else result.detail ||= 'full';
+    result.detail = strictestDetail(callerDetail, result.detail) ?? 'full';
     try {
         result.subtasks = normalizeSubtasks(result.subtasks || [], checkFile, config.time, config.memory, false, timeRate, memoryRate);
     } catch (error) {

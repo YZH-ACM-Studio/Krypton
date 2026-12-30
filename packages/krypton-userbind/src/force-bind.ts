@@ -15,6 +15,7 @@ const EXACT_ALLOWED_PATHS = new Set([
     '/api/collect/pending',
     '/api/announce/unread',
     '/api/announce/homepage',
+    '/admin/accounts/return',
 ]);
 
 const PREFIX_ALLOWED_PATHS = [
@@ -24,7 +25,7 @@ const PREFIX_ALLOWED_PATHS = [
     '/logout',
     '/register',
     '/lostpass',
-    '/sudo',
+    '/user/sudo',
     '/oauth',
     '/exam-mode',
     '/paper',

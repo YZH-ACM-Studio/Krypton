@@ -44,7 +44,7 @@ class TokenModel {
     @ArgMethod
     static async get(tokenId: string, tokenType: number): Promise<TokenDoc | null> {
         if (typeof tokenId !== 'string' || !tokenId) return null;
-        return await TokenModel.coll.findOne({ _id: tokenId, tokenType });
+        return await TokenModel.coll.findOne({ _id: tokenId, tokenType, expireAt: { $gt: new Date() } });
     }
 
     static getMulti(tokenType: number, query: Filter<TokenDoc> = {}) {
@@ -60,7 +60,7 @@ class TokenModel {
         if (typeof tokenId !== 'string' || !tokenId) return null;
         const now = new Date();
         const res = await TokenModel.coll.findOneAndUpdate(
-            { _id: tokenId, tokenType },
+            { _id: tokenId, tokenType, expireAt: { $gt: now } },
             {
                 $set: {
                     ...data,
@@ -82,13 +82,13 @@ class TokenModel {
     }
 
     static async createOrUpdate(tokenType: number, expireSeconds: number, data: any): Promise<string> {
-        const d = await TokenModel.coll.findOne({ tokenType, ...data });
-        if (!d) {
-            const res = await TokenModel.add(tokenType, expireSeconds, data);
-            return res[0];
+        const d = await TokenModel.coll.findOne({ tokenType, ...data, expireAt: { $gt: new Date() } });
+        if (d) {
+            const updated = await TokenModel.update(d._id, tokenType, expireSeconds, data);
+            if (updated) return d._id;
         }
-        await TokenModel.update(d._id, tokenType, expireSeconds, data);
-        return d._id;
+        const res = await TokenModel.add(tokenType, expireSeconds, data);
+        return res[0];
     }
 
     @ArgMethod

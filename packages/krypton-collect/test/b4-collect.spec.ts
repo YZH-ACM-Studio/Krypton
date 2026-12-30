@@ -38,6 +38,9 @@ function matchesFilter(doc: AnyDoc, filter: Record<string, unknown>): boolean {
             ? key.split('.').reduce<unknown>((cur, seg) => (cur && typeof cur === 'object' ? (cur as AnyDoc)[seg] : undefined), doc)
             : doc[key];
         if (isPlain(expected)) {
+            if ('$ne' in expected) {
+                return !sameVal(actual, expected.$ne);
+            }
             if ('$in' in expected) {
                 const list = expected.$in as unknown[];
                 if (Array.isArray(actual)) return actual.some((item) => list.some((want) => sameVal(item, want)));
@@ -65,9 +68,15 @@ function applyProjection(doc: AnyDoc, projection?: Record<string, number>): AnyD
 describe('PERF-343: collect pushdown queries, shared submissions, and exam gate course cache', () => {
     const reqDocs: AnyDoc[] = [];
     const subDocs: AnyDoc[] = [];
+    const fileDocs: AnyDoc[] = [];
+    const mockCourses: AnyDoc[] = [];
+    const mockSchools: AnyDoc[] = [{ _id: schoolA, name: '学校甲' }];
+    const mockGroups: AnyDoc[] = [{ _id: groupA1, schoolId: schoolA, name: '一班' }];
+    const signDownloadCalls: Array<{ path: string; name: string }> = [];
     const reqFindCalls: Array<{ filter: Record<string, unknown>; options?: { projection?: Record<string, number> } }> = [];
     const subFindCalls: Array<{ filter: Record<string, unknown>; options?: { projection?: Record<string, number> } }> = [];
-    let currentStudent: { boundUserId: number; schoolId: ObjectId; groupIds: ObjectId[] } | null = null;
+    let currentStudent: { _id?: ObjectId; boundUserId: number; schoolId: ObjectId; groupIds: ObjectId[]; studentId?: string; realName?: string } | null = null;
+    const studentByUid = new Map<number, { _id?: ObjectId; boundUserId: number | null; schoolId: ObjectId; groupIds: ObjectId[]; studentId?: string; realName?: string } | null>();
 
     const trainingGetCalls: Array<{ domainId: string; courseId: string }> = [];
     const completionCalls: Array<{ domainId: string; contestId: string; uid: number }> = [];
@@ -105,6 +114,10 @@ describe('PERF-343: collect pushdown queries, shared submissions, and exam gate 
         async findOne(filter: Record<string, unknown>) {
             return reqDocs.find((doc) => matchesFilter(doc, filter)) ?? null;
         },
+        async insertOne(doc: AnyDoc) {
+            reqDocs.push(doc);
+            return { insertedId: doc._id };
+        },
     };
 
     const submissionsColl = {
@@ -128,8 +141,8 @@ describe('PERF-343: collect pushdown queries, shared submissions, and exam gate 
         find() {
             return { sort: () => ({ toArray: async () => [] }) };
         },
-        async findOne() {
-            return null;
+        async findOne(filter: Record<string, unknown> = {}) {
+            return fileDocs.find((doc) => matchesFilter(doc, filter)) ?? null;
         },
     };
 
@@ -153,12 +166,27 @@ describe('PERF-343: collect pushdown queries, shared submissions, and exam gate 
             hasPriv: (p: number) => p === PRIV.PRIV_USER_PROFILE,
         };
 
-        request = { body: {} };
-        response: { template?: string; body?: any } = {};
+        request = { body: {} as Record<string, unknown> };
+        response: {
+            template?: string;
+            body?: any;
+            redirect?: string;
+            headers?: Record<string, string>;
+            addHeader: (name: string, value: string) => void;
+        } = {
+            addHeader: (name: string, value: string) => {
+                this.response.headers ||= {};
+                this.response.headers[name] = value;
+            },
+        };
 
         checkPriv() {}
 
-        url(name: string, args: Record<string, unknown>) {
+        checkPerm() {}
+
+        back() {}
+
+        url(name: string, args: Record<string, unknown> = {}) {
             return `/${name}/${String(args.tid ?? args.id ?? '')}`;
         }
     }
@@ -172,8 +200,18 @@ describe('PERF-343: collect pushdown queries, shared submissions, and exam gate 
         Types: { ObjectId: 'oid', Int: 'int', String: 'str' },
         param: () => (_t: unknown, _k: unknown, d?: PropertyDescriptor) => d,
         nanoid: () => 'id123456',
-        parseGroupIdList: () => [],
-        StorageModel: {},
+        parseGroupIdList: (_f: string, raw: unknown) =>
+            Array.isArray(raw) ? raw.map((id) => new ObjectId(String(id))) : [],
+        assertGroupsAttachable: async () => undefined,
+        describeGroupRefs: async () => [],
+        listAttachableGroups: async () => [],
+        studentDirectory: () => ({ listUserGroups: async () => mockGroups }),
+        StorageModel: {
+            async signDownloadLink(path: string, name: string) {
+                signDownloadCalls.push({ path, name });
+                return `/signed/${name}`;
+            },
+        },
         MessageModel: { FLAG_UNREAD: 1, send: async () => undefined },
         OplogModel: { log: async () => undefined },
         UserModel: {},
@@ -192,9 +230,15 @@ describe('PERF-343: collect pushdown queries, shared submissions, and exam gate 
                     failTrainingGetOnce = false;
                     throw new Error('transient db timeout');
                 }
+                const found = mockCourses.find((course) => sameVal(course.docId ?? course._id, id));
+                if (found) return found;
                 if (id.equals(courseA)) return { kind: 'course', courseExam: { contestId: contestA } };
                 if (id.equals(courseB)) return { kind: 'course', courseExam: { contestId: contestB } };
                 throw Object.assign(new Error('not found'), { name: 'TrainingNotFoundError' });
+            },
+            getMulti(_targetDomain: string, filter: Record<string, unknown> = {}) {
+                const list = mockCourses.filter((doc) => matchesFilter(doc, filter));
+                return { limit: (n: number) => ({ toArray: async () => list.slice(0, n) }) };
             },
         },
         tryReadStoredCourseExam: (raw: unknown) => {
@@ -259,18 +303,26 @@ describe('PERF-343: collect pushdown queries, shared submissions, and exam gate 
     beforeEach(() => {
         reqDocs.length = 0;
         subDocs.length = 0;
+        fileDocs.length = 0;
+        mockCourses.length = 0;
+        signDownloadCalls.length = 0;
         reqFindCalls.length = 0;
         subFindCalls.length = 0;
         trainingGetCalls.length = 0;
         completionCalls.length = 0;
         failTrainingGetOnce = false;
         trainingGetDelayMs = 0;
+        studentByUid.clear();
         currentStudent = { boundUserId: 101, schoolId: schoolA, groupIds: [groupA1] };
         (globalThis as any).Hydro = {
             model: {
                 userbind: {
-                    findStudentByUserId: async () => currentStudent,
+                    findStudentByUserId: async (_domain: string, uid: number) =>
+                        studentByUid.size ? (studentByUid.get(uid) ?? null) : currentStudent,
                     findBoundStudentsByGroupIds: async () => [],
+                    listSchools: async () => mockSchools,
+                    listUserGroups: async () => mockGroups,
+                    getUserGroup: async (_domain: string, id: ObjectId) => mockGroups.find((g) => sameVal(g._id, id)) ?? null,
                 },
             },
         };
@@ -361,6 +413,171 @@ describe('PERF-343: collect pushdown queries, shared submissions, and exam gate 
         expect(handler.response.body.requests[1].submitted).to.equal(false);
     });
 
+    it('keeps reopened signing pending/unsubmitted and resolves signing completion via studentRecordId after UID rebind', async () => {
+        const studentRecord1 = new ObjectId('66d700000000000000000001');
+        const studentRecord2 = new ObjectId('66d700000000000000000002');
+        const reopenedSign = makeRequest({ kind: 'signing', title: '重签文档', slots: [] });
+        const reboundSigned = makeRequest({ kind: 'signing', title: '换绑已签文档', slots: [] });
+        reqDocs.push(reopenedSign, reboundSigned);
+
+        // (a) Student 101 signed under studentRecord1, then admin reopened signing (status remains 'submitted', generation > signedGeneration)
+        subDocs.push({
+            _id: new ObjectId(),
+            domainId,
+            kind: 'signing',
+            requestId: reopenedSign._id,
+            uid: 101,
+            studentRecordId: studentRecord1,
+            status: 'submitted',
+            currentFiles: [{ slotId: '__signing__', fileId: 'f-sign-1', originalName: 's1.pdf', size: 100, sha256: 'x', ext: 'pdf' }],
+            signing: { generation: 1, signedGeneration: 0, acceptedFileIds: ['f-sign-1'] },
+        });
+        // (b) Student record 2 signed under old UID 100, then rebound to UID 101
+        subDocs.push({
+            _id: new ObjectId(),
+            domainId,
+            kind: 'signing',
+            requestId: reboundSigned._id,
+            uid: 100,
+            studentRecordId: studentRecord2,
+            status: 'submitted',
+            currentFiles: [{ slotId: '__signing__', fileId: 'f-sign-2', originalName: 's2.pdf', size: 100, sha256: 'y', ext: 'pdf' }],
+            signing: { generation: 0, signedGeneration: 0, acceptedFileIds: ['f-sign-2'] },
+        });
+
+        studentByUid.set(101, { _id: studentRecord1, boundUserId: 101, schoolId: schoolA, groupIds: [groupA1] });
+        const pending1 = await model.listPendingForUser(domainId, 101);
+        // Reopened signing is pending again; reboundSigned belongs to studentRecord2 (not studentRecord1 yet)
+        expect(pending1.map((r) => String(r._id))).to.deep.equal([String(reopenedSign._id), String(reboundSigned._id)]);
+        expect(subFindCalls).to.have.length(1);
+
+        const ListHandler = routes.get('collect_main')!;
+        const listH1 = new ListHandler();
+        await listH1.get();
+        expect(subFindCalls).to.have.length(2);
+        const byTitle1 = new Map(listH1.response.body.requests.map((r: any) => [r.title, r.submitted]));
+        expect(byTitle1.get('重签文档')).to.equal(false);
+
+        // Now UID 101 is bound to studentRecord2 (the record signed under old UID 100), and only reboundSigned exists for it
+        reqDocs.length = 0;
+        reqDocs.push(reboundSigned);
+        subFindCalls.length = 0;
+        studentByUid.set(101, { _id: studentRecord2, boundUserId: 101, schoolId: schoolA, groupIds: [groupA1] });
+        const pending2 = await model.listPendingForUser(domainId, 101);
+        expect(pending2).to.deep.equal([]);
+        expect(subFindCalls).to.have.length(1);
+
+        const listH2 = new ListHandler();
+        await listH2.get();
+        expect(listH2.response.body.requests).to.have.length(1);
+        expect(listH2.response.body.requests[0].submitted).to.equal(true);
+    });
+
+    it('hides unmanaged courses from AdminCollectEditHandler catalog/prefill and rejects unmanaged postCreate/postUpdate', async () => {
+        const ownCourseId = new ObjectId('66d800000000000000000001');
+        const hiddenOtherCourseId = new ObjectId('66d800000000000000000002');
+        mockCourses.push(
+            {
+                _id: ownCourseId,
+                docId: ownCourseId,
+                kind: 'course',
+                owner: 10,
+                title: '本人课程',
+                dag: [{ _id: 1, title: '本人章' }],
+            },
+            {
+                _id: hiddenOtherCourseId,
+                docId: hiddenOtherCourseId,
+                kind: 'course',
+                owner: 11,
+                courseHidden: true,
+                courseGroupIds: [groupA1],
+                courseExam: { contestId: contestB },
+                title: '他人隐藏课程',
+                dag: [{ _id: 2, title: '他人章' }],
+            },
+        );
+        const EditHandler = routes.get('admin_collect_edit')!;
+        const teacherBHandler = new EditHandler();
+        teacherBHandler.user = {
+            _id: 10,
+            hasPerm: (p: bigint) => p === PERM.PERM_CREATE_COLLECT,
+            hasPriv: (p: number) => p === PRIV.PRIV_USER_PROFILE,
+        };
+        await teacherBHandler.get(domainId, undefined, hiddenOtherCourseId, 2);
+        expect(teacherBHandler.response.body.courses.map((c: any) => c.title)).to.deep.equal(['本人课程']);
+        expect(teacherBHandler.response.body.prefillGroupIds).to.deep.equal([]);
+        expect(teacherBHandler.response.body.prefillSchoolId).to.equal('');
+
+        teacherBHandler.request.body = {
+            title: '越权绑定收集',
+            dueAt: new Date(Date.now() + 86_400_000).toISOString(),
+            schoolId: String(schoolA),
+            groupIds: [],
+            slots: JSON.stringify([{ title: '报告', required: true, allowedExt: ['pdf'], maxFiles: 1 }]),
+            maxFileBytes: 1024,
+            maxTotalBytes: 2048,
+            maxFiles: 1,
+            courseId: String(hiddenOtherCourseId),
+            chapterId: 2,
+            requireCourseExamComplete: true,
+        };
+        let rejected: unknown = null;
+        try {
+            await teacherBHandler.postCreate(domainId);
+        } catch (err) {
+            rejected = err;
+        }
+        expect(rejected).to.have.property('name', 'CollectForbiddenError');
+    });
+
+    it('uses file.uid rather than caller this.user._id when formatting assignedName in CollectFileDownloadHandler.get', async () => {
+        const req = makeRequest({
+            ownerUid: 10,
+            collaboratorUids: [20],
+            fileNameTemplate: '{studentId}_{realName}_{originalName}',
+        });
+        reqDocs.push(req);
+        subDocs.push({
+            _id: new ObjectId(),
+            domainId,
+            requestId: req._id,
+            uid: 101,
+            status: 'submitted',
+            currentFiles: [{ slotId: 's1', fileId: 'file-101', originalName: 'lab.pdf', size: 12, sha256: 'abc', ext: 'pdf' }],
+        });
+        fileDocs.push({
+            _id: new ObjectId(),
+            domainId,
+            requestId: req._id,
+            uid: 101,
+            slotId: 's1',
+            fileId: 'file-101',
+            originalName: 'lab.pdf',
+            ext: 'pdf',
+            current: true,
+            storagePath: 'collect/system/req/101/file-101.pdf',
+            size: 12,
+        });
+        studentByUid.set(101, { boundUserId: 101, schoolId: schoolA, groupIds: [groupA1], studentId: '2026001', realName: '张三' });
+        studentByUid.set(20, { boundUserId: 20, schoolId: schoolA, groupIds: [groupA1], studentId: 'TA20', realName: '助教' });
+
+        const DownloadHandler = routes.get('collect_file')!;
+        const taHandler = new DownloadHandler();
+        taHandler.user = {
+            _id: 20,
+            hasPerm: (p: bigint) => p === PERM.PERM_CREATE_COLLECT,
+            hasPriv: (p: number) => p === PRIV.PRIV_USER_PROFILE,
+        };
+        await taHandler.get(domainId, req._id, 'file-101');
+        expect(signDownloadCalls).to.deep.equal([
+            {
+                path: 'collect/system/req/101/file-101.pdf',
+                name: '2026001_张三_lab.pdf',
+            },
+        ]);
+    });
+
     it('deduplicates concurrent in-flight TrainingModel.get calls per (domainId, courseId) in CollectExamGateCache', async () => {
         trainingGetDelayMs = 15;
         const cache: import('../src/course-exam-complete').CollectExamGateCache = {
@@ -409,6 +626,97 @@ describe('PERF-343: collect pushdown queries, shared submissions, and exam gate 
         expect(err).to.be.instanceOf(Error);
         const recovered = await examGateMod.resolveCollectExamGate(domainId, 101, requests[0] as any, retryCache);
         expect(recovered.locked).to.equal(true);
+    });
+
+    it('forwards _udoc.parentSchoolId in actorOf without top-level parentSchoolId for listCollectEditorGroups and assertCollectGroupsAttachable (W2-F4)', async () => {
+        const prevListAttachable = hydroojStub.listAttachableGroups;
+        const prevAssertAttachable = hydroojStub.assertGroupsAttachable;
+        const capturedActors: Array<Record<string, unknown>> = [];
+        mockGroups.push({ _id: groupB1, schoolId: schoolB, name: '乙校一班' });
+
+        const resolveActorSchools = (actor: Record<string, unknown>): ObjectId[] => {
+            capturedActors.push(actor);
+            const udoc = actor._udoc as Record<string, unknown> | undefined;
+            if (udoc) expect(Object.hasOwn(udoc, 'hash')).to.equal(false);
+            const raw = Array.isArray(actor.parentSchoolId)
+                ? actor.parentSchoolId
+                : udoc && Array.isArray(udoc.parentSchoolId)
+                  ? udoc.parentSchoolId
+                  : [];
+            return raw.filter((item): item is ObjectId => item instanceof ObjectId);
+        };
+
+        hydroojStub.listAttachableGroups = async (_d: string, actor: Record<string, unknown>) => {
+            const allowed = new Set(resolveActorSchools(actor).map((id) => id.toHexString()));
+            return mockGroups
+                .filter((g) => allowed.has((g.schoolId as ObjectId).toHexString()))
+                .map((g) => ({ _id: (g._id as ObjectId).toHexString(), name: String(g.name) }));
+        };
+        hydroojStub.assertGroupsAttachable = async (
+            _d: string,
+            actor: Record<string, unknown>,
+            opts: { next: readonly ObjectId[] },
+        ) => {
+            const allowed = new Set(resolveActorSchools(actor).map((id) => id.toHexString()));
+            for (const gid of opts.next) {
+                const grp = mockGroups.find((g) => sameVal(g._id, gid));
+                if (!grp || !allowed.has((grp.schoolId as ObjectId).toHexString())) {
+                    throw Object.assign(new Error('group outside actor school scope'), { name: 'CollectForbiddenError' });
+                }
+            }
+        };
+
+        try {
+            const EditHandler = routes.get('admin_collect_edit')!;
+            const teacherHandler = new EditHandler();
+            // Match real Hydro User instance: parentSchoolId exists only on _udoc, not at top level
+            teacherHandler.user = {
+                _id: 10,
+                hasPerm: (p: bigint) => p === PERM.PERM_CREATE_COLLECT,
+                hasPriv: (p: number) => p === PRIV.PRIV_USER_PROFILE,
+                _udoc: { _id: 10, parentSchoolId: [schoolA], hash: 'secret-hash' },
+            };
+
+            await teacherHandler.get(domainId);
+            expect(teacherHandler.response.body.groups.map((g: { _id: string }) => g._id)).to.deep.equal([
+                groupA1.toHexString(),
+            ]);
+
+            teacherHandler.request.body = {
+                title: '甲校合规收集',
+                dueAt: new Date(Date.now() + 86_400_000).toISOString(),
+                schoolId: String(schoolA),
+                groupIds: [String(groupA1)],
+                slots: JSON.stringify([{ title: '报告', required: true, allowedExt: ['pdf'], maxFiles: 1 }]),
+                maxFileBytes: 1024,
+                maxTotalBytes: 2048,
+                maxFiles: 1,
+                courseId: '',
+            };
+            await teacherHandler.postCreate(domainId);
+            expect(reqDocs).to.have.length(1);
+            expect((reqDocs[0].groupIds as ObjectId[]).map(String)).to.deep.equal([String(groupA1)]);
+
+            teacherHandler.request.body = {
+                ...teacherHandler.request.body,
+                title: '乙校越权收集',
+                schoolId: String(schoolB),
+                groupIds: [String(groupB1)],
+            };
+            let crossSchoolErr: unknown = null;
+            try {
+                await teacherHandler.postCreate(domainId);
+            } catch (err) {
+                crossSchoolErr = err;
+            }
+            expect(crossSchoolErr).to.be.instanceOf(Error);
+            expect(capturedActors.length).to.be.greaterThanOrEqual(2);
+        } finally {
+            const idx = mockGroups.findIndex((g) => sameVal(g._id, groupB1));
+            if (idx >= 0) mockGroups.splice(idx, 1);
+            hydroojStub.listAttachableGroups = prevListAttachable;
+            hydroojStub.assertGroupsAttachable = prevAssertAttachable;
+        }
     });
 });
 

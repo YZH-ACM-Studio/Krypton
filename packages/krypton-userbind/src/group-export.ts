@@ -45,6 +45,7 @@ export interface CreateGroupFromBoundUsersDependencies {
     addUserMembership(userIds: number[], groupId: ObjectId): Promise<number>;
     countStudentMembership(domainId: string, recordIds: ObjectId[], groupId: ObjectId): Promise<number>;
     countUserMembership(userIds: number[], groupId: ObjectId): Promise<number>;
+    onGroupPopulated?(domainId: string, group: UserGroup): Promise<void>;
     recordSuccess(result: CreateGroupFromBoundUsersResult): Promise<void>;
     removeStudentMembership(domainId: string, recordIds: ObjectId[], groupId: ObjectId): Promise<void>;
     removeUserMembership(userIds: number[], groupId: ObjectId): Promise<void>;
@@ -61,6 +62,7 @@ export interface ReconcilePlannedGroupFromBoundUsersDependencies {
     addUserMembership(userIds: number[], groupId: ObjectId): Promise<number>;
     countStudentMembership(domainId: string, recordIds: ObjectId[], groupId: ObjectId): Promise<number>;
     countUserMembership(userIds: number[], groupId: ObjectId): Promise<number>;
+    onGroupRepaired?(domainId: string, group: UserGroup): Promise<void>;
     recordSuccess(result: CreateGroupFromBoundUsersResult): Promise<void>;
     logError(message: string, context: Record<string, unknown>): void;
 }
@@ -282,6 +284,10 @@ export async function createGroupFromBoundUsersWithDependencies(
             throw new Error(`Final user membership count ${finalUserMembers}/${userIds.length}`);
         }
 
+        if (dependencies.onGroupPopulated) {
+            await dependencies.onGroupPopulated(domainId, group);
+        }
+
         const result = { group, memberCount: records.length };
         stage = 'record_success';
         await dependencies.recordSuccess(result);
@@ -452,6 +458,10 @@ export async function reconcilePlannedGroupFromBoundUsersWithDependencies(
         const finalUsers = await dependencies.countUserMembership(preflight.userIds, freshGroup._id);
         if (finalUsers !== preflight.userIds.length) {
             throw new Error(`Reconcile user count ${finalUsers}/${preflight.userIds.length}`);
+        }
+
+        if (dependencies.onGroupRepaired) {
+            await dependencies.onGroupRepaired(domainId, freshGroup);
         }
 
         const result: CreateGroupFromBoundUsersResult = { group: freshGroup, memberCount: preflight.records.length };

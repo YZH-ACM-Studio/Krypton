@@ -847,3 +847,388 @@ describe('ARCH-073 compile cache key isolation, removal invalidation, merge & st
         }
     });
 });
+
+describe('W2-09 builtin serialization, fetchFile safety, hackRejudge reporter & collectInfo lifecycle', () => {
+    it('serializes builtin handle() per rid through reporter settlement and gives fetchFile(null) unique temp paths (#49:T04C-4)', async () => {
+        const builtinPath = require.resolve('../src/hosts/builtin.ts');
+        const originalLoad = Module._load;
+        const prevHydroGlobal = (global as any).Hydro;
+        const prevBuiltin = require.cache[builtinPath];
+        const tmpDir = await mkdtemp(join(tmpdir(), 'hydrojudge-builtin-serial-'));
+
+        const activeByRid = new Map<string, number>();
+        const peakByRid = new Map<string, number>();
+        const executionOrder: string[] = [];
+        const storedGets: string[] = [];
+        const consumers = new Map<string, (t: any) => Promise<void>>();
+
+        const task1HandleGate = Promise.withResolvers<void>();
+        const task1HandleEntered = Promise.withResolvers<void>();
+        const task1ReporterGate = Promise.withResolvers<void>();
+        const task1ReporterEntered = Promise.withResolvers<void>();
+        const task3HandleGate = Promise.withResolvers<void>();
+        const task3HandleEntered = Promise.withResolvers<void>();
+
+        class FakeReporter {
+            constructor(public _ctx: any, public req: any) {}
+
+            next() {}
+
+            end() {}
+
+            async markWriteFailed() {
+                return undefined;
+            }
+
+            then(resolve: () => void, reject?: (e: unknown) => void) {
+                const label = `${this.req.label}:reporter`;
+                executionOrder.push(label);
+                if (this.req.label === 't1') {
+                    task1ReporterEntered.resolve();
+                    return task1ReporterGate.promise.then(resolve, reject);
+                }
+                return Promise.resolve().then(resolve, reject);
+            }
+        }
+
+        class FakeJudgeTask {
+            constructor(public session: any, public req: any) {}
+
+            async handle() {
+                const rid = String(this.req.rid);
+                const cur = (activeByRid.get(rid) || 0) + 1;
+                activeByRid.set(rid, cur);
+                peakByRid.set(rid, Math.max(peakByRid.get(rid) || 0, cur));
+                executionOrder.push(`${this.req.label}:handle-start`);
+                try {
+                    if (this.req.label === 't1') {
+                        task1HandleEntered.resolve();
+                        await task1HandleGate.promise;
+                    } else if (this.req.label === 't3') {
+                        task3HandleEntered.resolve();
+                        await task3HandleGate.promise;
+                    }
+                    executionOrder.push(`${this.req.label}:handle-end`);
+                } finally {
+                    activeByRid.set(rid, (activeByRid.get(rid) || 1) - 1);
+                }
+            }
+        }
+
+        const hydroojStub = {
+            Context: class {},
+            db: { collection: () => ({ updateOne: async () => undefined }) },
+            JudgeHandler: { processJudgeFileCallback: async () => undefined },
+            JudgeResultCallbackContext: FakeReporter,
+            ObjectId: class {
+                constructor(public v: string) {}
+            },
+            RecordModel: {
+                async get(_domainId: string, rid: string) {
+                    return { _id: rid, domainId: 'system', pid: 1 };
+                },
+            },
+            SettingModel: { langs: {} },
+            StorageModel: {
+                async get(_key: string, target: string) {
+                    storedGets.push(target);
+                },
+            },
+            TaskModel: {
+                consume(query: { type: string }, handle: (t: any) => Promise<void>) {
+                    consumers.set(query.type, handle);
+                    return { destroy() {}, setConcurrency() {} };
+                },
+            },
+        };
+
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === builtinPath) {
+                if (request === 'hydrooj') return hydroojStub;
+                if (request === 'hydrooj/src/model/setting') return { langs: {} };
+                if (request === '@hydrooj/utils/lib/sysinfo') return { get: async () => ({ mid: 'm-serial' }) };
+                if (request === '../config') {
+                    return {
+                        getConfig: (key: string) => {
+                            if (key === 'tmp_dir') return tmpDir;
+                            if (key === 'parallelism') return 2;
+                            return undefined;
+                        },
+                        onConfigChange: () => () => {},
+                    };
+                }
+                if (request === '../info') return { compilerVersions: async () => ({}), stackSize: async () => 0 };
+                if (request === '../sandbox') return { versionCheck: async () => true };
+                if (request === '../task') return { JudgeTask: FakeJudgeTask };
+                if (request === '../tracing') return { initTracing() { return { shutdown() {} }; } };
+                if (request === '../log') {
+                    return { __esModule: true, default: { debug() {}, info() {}, warn() {}, error() {} } };
+                }
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+
+        let builtinMod: typeof import('../src/hosts/builtin');
+        try {
+            (global as any).Hydro = {};
+            delete require.cache[builtinPath];
+            builtinMod = require(builtinPath);
+            await builtinMod.apply({
+                inject() {},
+                effect(fn: () => () => void) { fn(); },
+                on() { return () => {}; },
+            } as any);
+
+            const handle = consumers.get('judge')!;
+            const p1 = handle({ domainId: 'system', rid: 'rid-same', label: 't1' });
+            await task1HandleEntered.promise;
+
+            // Different rid runs concurrently without blocking
+            const p3 = handle({ domainId: 'system', rid: 'rid-other', label: 't3' });
+            await task3HandleEntered.promise;
+
+            // Same rid must wait until t1 handle AND t1 reporter settlement both finish
+            const p2 = handle({ domainId: 'system', rid: 'rid-same', label: 't2' });
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            assert.equal(executionOrder.includes('t2:handle-start'), false, 't2 must not start during t1 handle()');
+
+            task1HandleGate.resolve();
+            await task1ReporterEntered.promise;
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            assert.equal(executionOrder.includes('t2:handle-start'), false, 't2 must not start while t1 reporter write chain is still pending');
+
+            task1ReporterGate.resolve();
+            task3HandleGate.resolve();
+            await Promise.all([p1, p2, p3]);
+            assert.equal(peakByRid.get('rid-same'), 1, 'same-rid peak concurrency must be 1');
+            assert.ok(executionOrder.indexOf('t1:reporter') < executionOrder.indexOf('t2:handle-start'));
+
+            const pathA = await builtinMod.session.fetchFile(null, { '1/abc#code': '' }, {} as any);
+            const pathB = await builtinMod.session.fetchFile(null, { '1/abc#code': '' }, {} as any);
+            assert.notEqual(pathA, pathB, 'fetchFile(null) must generate unique temp paths per invocation');
+            assert.equal(storedGets.length, 2);
+            assert.equal(storedGets[0], pathA);
+            assert.equal(storedGets[1], pathB);
+        } finally {
+            Module._load = originalLoad;
+            (global as any).Hydro = prevHydroGlobal;
+            if (prevBuiltin) require.cache[builtinPath] = prevBuiltin;
+            else delete require.cache[builtinPath];
+            await rm(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    it('runs builtin collectInfo once on startup and handles probe failures without unhandledRejection (#51:T04-A-07)', async () => {
+        const builtinPath = require.resolve('../src/hosts/builtin.ts');
+        const originalLoad = Module._load;
+        const prevHydroGlobal = (global as any).Hydro;
+        const prevBuiltin = require.cache[builtinPath];
+        const tmpDir = await mkdtemp(join(tmpdir(), 'hydrojudge-builtin-info-'));
+
+        let compilerCalls = 0;
+        let stackCalls = 0;
+        const loggedErrors: unknown[][] = [];
+        const unhandled: unknown[] = [];
+        const onUnhandled = (err: unknown) => { unhandled.push(err); };
+        process.on('unhandledRejection', onUnhandled);
+
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === builtinPath) {
+                if (request === 'hydrooj') {
+                    return {
+                        Context: class {},
+                        db: { collection: () => ({ updateOne: async () => undefined }) },
+                        JudgeHandler: { processJudgeFileCallback: async () => undefined },
+                        JudgeResultCallbackContext: class {},
+                        ObjectId: class {},
+                        RecordModel: { get: async () => null },
+                        SettingModel: { langs: {} },
+                        StorageModel: { get: async () => undefined },
+                        TaskModel: { consume: () => ({ destroy() {}, setConcurrency() {} }) },
+                    };
+                }
+                if (request === 'hydrooj/src/model/setting') return { langs: {} };
+                if (request === '@hydrooj/utils/lib/sysinfo') return { get: async () => ({ mid: 'm-info' }) };
+                if (request === '../config') {
+                    return { getConfig: (k: string) => (k === 'tmp_dir' ? tmpDir : k === 'parallelism' ? 1 : undefined), onConfigChange: () => () => {} };
+                }
+                if (request === '../info') {
+                    return {
+                        compilerVersions: async () => {
+                            compilerCalls += 1;
+                            throw new Error('go-judge offline');
+                        },
+                        stackSize: async () => {
+                            stackCalls += 1;
+                            return 8192;
+                        },
+                    };
+                }
+                if (request === '../sandbox') return { versionCheck: async () => true };
+                if (request === '../task') return { JudgeTask: class {} };
+                if (request === '../tracing') return { initTracing() { return { shutdown() {} }; } };
+                if (request === '../log') {
+                    return {
+                        __esModule: true,
+                        default: { debug() {}, info() {}, warn() {}, error: (...args: unknown[]) => loggedErrors.push(args) },
+                    };
+                }
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+
+        try {
+            (global as any).Hydro = {};
+            delete require.cache[builtinPath];
+            const builtinMod = require(builtinPath) as typeof import('../src/hosts/builtin');
+            await builtinMod.apply({
+                inject() {},
+                effect(fn: () => () => void) { fn(); },
+                on() { return () => {}; },
+            } as any);
+            await new Promise((resolve) => setTimeout(resolve, 25));
+
+            assert.equal(compilerCalls, 1, 'boot must probe compilerVersions exactly once');
+            assert.equal(stackCalls, 1, 'boot must probe stackSize exactly once');
+            assert.equal(unhandled.length, 0, 'failed collectInfo must not emit unhandledRejection');
+            assert.ok(loggedErrors.length >= 1, 'failed collectInfo must log an error');
+        } finally {
+            process.removeListener('unhandledRejection', onUnhandled);
+            Module._load = originalLoad;
+            (global as any).Hydro = prevHydroGlobal;
+            if (prevBuiltin) require.cache[builtinPath] = prevBuiltin;
+            else delete require.cache[builtinPath];
+            await rm(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    it('cancels queued downloads without unhandledRejection or leaked WriteStream in Hydro.fetchFile (#49:T04C-6)', async () => {
+        const hydroHostPath = require.resolve('../src/hosts/hydro.ts');
+        const originalLoad = Module._load;
+        const prevHydroGlobal = (global as any).Hydro;
+        const prevHydro = require.cache[hydroHostPath];
+        const tmpDir = await mkdtemp(join(tmpdir(), 'hydrojudge-fetch-err-'));
+
+        const createdStreams: string[] = [];
+        const pipeCalls: string[] = [];
+        const unhandled: unknown[] = [];
+        const onUnhandled = (err: unknown) => { unhandled.push(err); };
+        process.on('unhandledRejection', onUnhandled);
+
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === hydroHostPath && request === '@hydrooj/utils') {
+                const actualUtils = originalLoad.call(this, request, parent, isMain);
+                return {
+                    ...actualUtils,
+                    fs: {
+                        ...actualUtils.fs,
+                        createWriteStream(target: string) {
+                            createdStreams.push(target);
+                            return { destroy() {} };
+                        },
+                    },
+                    async pipeRequest(_req: unknown, _w: unknown, _timeout: number, name: string) {
+                        pipeCalls.push(name);
+                        if (name === 'f01.in') throw new Error('download boom');
+                        await new Promise((resolve) => setTimeout(resolve, 25));
+                    },
+                };
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+
+        try {
+            (global as any).Hydro = {};
+            delete require.cache[hydroHostPath];
+            const HydroHost = require(hydroHostPath).default;
+            const hydro = new HydroHost({ server_url: 'http://localhost:8888/', cookie: 'sid=abc', noStatus: true, host: 'h' });
+            hydro.ensureLogin = async () => {};
+
+            // Case 1: 12 links with failure on f01.in -> zero unhandledRejection and queued links past concurrency 10 are skipped
+            const files: Record<string, string> = {};
+            const links: Record<string, string> = {};
+            for (let i = 1; i <= 12; i++) {
+                const key = `f${String(i).padStart(2, '0')}.in`;
+                files[key] = join(tmpDir, key);
+                links[key] = `/download/${key}`;
+            }
+            hydro.post = async () => ({ body: { links } });
+
+            await assert.rejects(
+                hydro.fetchFile('system/1', files, {
+                    startChildSpan: () => ({ setStatus() {}, [Symbol.dispose]() {} }),
+                } as any),
+                /download boom/,
+            );
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(unhandled.length, 0, 'failed fetchFile downloads must never emit unhandledRejection');
+            assert.equal(pipeCalls.includes('f12.in'), false, 'queued remaining downloads must cancel on error');
+
+            // Case 2: synchronous error in this.get (invalid URL) must not open a WriteStream FD first
+            createdStreams.length = 0;
+            hydro.post = async () => ({ body: { links: { 'bad.in': 'http://[::1' } } });
+            await assert.rejects(
+                hydro.fetchFile('system/1', { 'bad.in': join(tmpDir, 'bad.in') }, {
+                    startChildSpan: () => ({ setStatus() {}, [Symbol.dispose]() {} }),
+                } as any),
+            );
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(createdStreams.length, 0, 'WriteStream must not open before synchronous URL resolution succeeds');
+            assert.equal(unhandled.length, 0);
+        } finally {
+            process.removeListener('unhandledRejection', onUnhandled);
+            Module._load = originalLoad;
+            (global as any).Hydro = prevHydroGlobal;
+            if (prevHydro) require.cache[hydroHostPath] = prevHydro;
+            else delete require.cache[hydroHostPath];
+            await rm(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    it('never buffers hackRejudge testcase callbacks behind nop: true in Hydro.getReporter (#51:T04-A-04)', () => {
+        const hydroHostPath = require.resolve('../src/hosts/hydro.ts');
+        const originalLoad = Module._load;
+        const prevHydroGlobal = (global as any).Hydro;
+        const prevHydro = require.cache[hydroHostPath];
+
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === hydroHostPath && request === '../config') {
+                return { getConfig: (key: string) => (key === 'performance' ? true : undefined) };
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+
+        try {
+            (global as any).Hydro = {};
+            delete require.cache[hydroHostPath];
+            const HydroHost = require(hydroHostPath).default;
+            const hydro = new HydroHost({ server_url: 'http://localhost:8888/', cookie: 'sid=abc', noStatus: true, host: 'h' });
+            const sent: Array<{ rid: string; key: string; data: any }> = [];
+            hydro.send = (rid: string, key: string, data: any) => {
+                sent.push({ rid, key, data: { ...data } });
+                return true;
+            };
+
+            const task: any = { request: { rid: 'rid-hack-1' }, meta: { hackRejudge: 'hack-1.in' } };
+            const reporter = hydro.getReporter(task);
+            const hackCase = { id: 1, subtaskId: 1, status: 1, score: 100, time: 5, memory: 256, message: '' };
+            reporter.next({ case: hackCase });
+            reporter.next({ status: 1 });
+            reporter.end({ nop: true });
+
+            assert.equal(
+                sent.some((m) => m.key === 'next' && m.data.case?.id === 1),
+                true,
+                'hackRejudge case must be sent via next rather than buffered into nop end',
+            );
+            const endMsg = sent.find((m) => m.key === 'end');
+            assert.equal(endMsg?.data.nop, true);
+            assert.equal(endMsg?.data.cases, undefined);
+        } finally {
+            Module._load = originalLoad;
+            (global as any).Hydro = prevHydroGlobal;
+            if (prevHydro) require.cache[hydroHostPath] = prevHydro;
+            else delete require.cache[hydroHostPath];
+        }
+    });
+});

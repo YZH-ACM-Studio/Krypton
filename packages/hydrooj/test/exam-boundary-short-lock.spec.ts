@@ -543,3 +543,249 @@ test('F16: ExamPreloginConfirmHandler releases withExamEventBoundary during Vigi
         delete require.cache[handlerPath];
     }
 });
+
+test('W2-02 #61: VigilRuntimeHandler.post releases withExamEventBoundary before Vigil HTTP on check, preview, and confirm', async () => {
+    const handlerPath = require.resolve('../src/handler/vigil-runtime-settings.ts');
+    const modelPath = require.resolve('../src/model/vigil-runtime-settings.ts');
+    const originalLoad = Module._load;
+    const eventId = new ObjectId('66d300000000000000000001');
+    const schoolId = new ObjectId('66d300000000000000000002');
+    const tid = new ObjectId('66d300000000000000000003');
+    const seatId = new ObjectId('66d300000000000000000004');
+    const classroomId = new ObjectId('66d300000000000000000005');
+    const futureStart = new Date('2099-08-14T01:00:00.000Z');
+    const futureEnd = new Date('2099-08-14T03:00:00.000Z');
+
+    const docs = new Map<string, Array<Record<string, unknown>>>([
+        ['vigil.runtimeProfiles', []],
+        ['vigil.runtimeOperations', []],
+        ['vigil.client_sessions', [{
+            domainId: 'system', contestId: tid, uid: 101, machineId: 'm1',
+            vigilSessionId: 'ses1', bindingRevision: 1, bindingEpoch: 1, active: true, expiresAt: futureEnd,
+        }]],
+        ['exam.endpointSeatBindings', [{
+            _id: seatId, domainId: 'system', schoolId, classroomId, status: 'active', endpointId: 'm1', sourceSeatId: '01', revision: 1,
+        }]],
+    ]);
+    const cloneDoc = <T extends Record<string, unknown>>(d: T): T => ({ ...d });
+    const matchFilter = (doc: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+        for (const [k, v] of Object.entries(filter)) {
+            if (k === '$or' && Array.isArray(v)) {
+                if (!v.some((clause) => matchFilter(doc, clause as Record<string, unknown>))) return false;
+                continue;
+            }
+            if (v && typeof v === 'object' && !(v instanceof Date) && !(v instanceof ObjectId)) {
+                const ops = v as Record<string, unknown>;
+                const actual = doc[k];
+                if ('$in' in ops && Array.isArray(ops.$in)) {
+                    const has = ops.$in.some((item) => (actual instanceof ObjectId && item instanceof ObjectId ? actual.equals(item) : actual === item));
+                    if (!has) return false;
+                }
+                if ('$gt' in ops && (!(actual instanceof Date) || !(ops.$gt instanceof Date) || actual <= ops.$gt)) return false;
+                continue;
+            }
+            const actual = doc[k];
+            if (actual instanceof ObjectId && v instanceof ObjectId) {
+                if (!actual.equals(v)) return false;
+            } else if (actual !== v) return false;
+        }
+        return true;
+    };
+    const fakeDb = {
+        collection(name: string) {
+            const list = docs.get(name) ?? [];
+            return {
+                createIndex: async () => name,
+                findOne: async (filter: Record<string, unknown>) => {
+                    const hit = list.find((d) => matchFilter(d, filter));
+                    return hit ? cloneDoc(hit) : null;
+                },
+                find: (filter: Record<string, unknown> = {}) => {
+                    const cursor = {
+                        sort: () => cursor,
+                        limit: () => cursor,
+                        toArray: async () => list.filter((d) => matchFilter(d, filter)).map(cloneDoc),
+                    };
+                    return cursor;
+                },
+                insertOne: async (doc: Record<string, unknown>) => {
+                    list.push(cloneDoc(doc));
+                    return { insertedId: doc._id };
+                },
+                updateOne: async (filter: Record<string, unknown>, update: { $set?: Record<string, unknown> }) => {
+                    const hit = list.find((d) => matchFilter(d, filter));
+                    if (!hit) return { matchedCount: 0 };
+                    Object.assign(hit, update.$set);
+                    return { matchedCount: 1 };
+                },
+            };
+        },
+    };
+
+    let currentCallStarted = deferred<void>();
+    let currentCallGate = deferred<unknown>();
+    const pathsSeen: string[] = [];
+    const expectedSitting = {
+        domainId: 'system', eventId: eventId.toHexString(), tid: tid.toHexString(), uid: 101,
+        machineId: 'm1', bindingRev: 1, bindingEpoch: 1, sessionId: 'ses1',
+    };
+
+    class FakeVigilHttpError extends Error {
+        constructor(readonly status: number, readonly detailReason = '', readonly detail = '') {
+            super(`http_${status}`);
+        }
+    }
+
+    const routes = new Map<string, new () => StubHandler & { post: (...args: unknown[]) => Promise<void>; get: () => Promise<void>; request: StubHandler['request'] & { params?: Record<string, string> } }>();
+    const resetBridge = () => {
+        currentCallStarted = deferred<void>();
+        currentCallGate = deferred<unknown>();
+    };
+
+    Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+        if (parent?.filename === handlerPath || parent?.filename === modelPath) {
+            if (request === 'hydrooj') {
+                return {
+                    ...framework,
+                    Handler: StubHandler,
+                    OplogModel: { log: async () => undefined },
+                    PermissionError: class extends Error {},
+                    ValidationError: class extends Error {},
+                    requireServiceToken: () => undefined,
+                    UserModel: { getById: async () => ({ _id: 2, isVirtual: false, hasPriv: () => true }) },
+                };
+            }
+            if (request === '../service/db') return { __esModule: true, default: fakeDb };
+            if (request === '../lib/teach-permissions') {
+                return { resolveTeachCapabilitiesForContestDoc: async () => ({ canAdjustClientPerformance: true }) };
+            }
+            if (request === '../model/contest') {
+                return { get: async () => ({ domainId: 'system', docId: tid, vigilEnabled: true, liveEnabled: true, recordEnabled: true, screenshotIntervalMs: 60000 }) };
+            }
+            if (request === '../model/contest-team-gate') return { withContestTeamBoundary: async (_d: string, _t: ObjectId, w: () => Promise<unknown>) => w() };
+            if (request === '../model/exam-classroom') {
+                return { examClassroomColl: { find: () => ({ toArray: async () => [{ _id: classroomId, name: '机房' }] }) } };
+            }
+            if (request === '../model/exam-event') {
+                return {
+                    examEventService: {
+                        get: async () => ({ _id: eventId, domainId: 'system', schoolId, contestId: tid, ownerUid: 2, type: 'krypton', lifecycle: 'scheduled', startAt: futureStart, endAt: futureEnd, revision: 1 }),
+                    },
+                };
+            }
+            if (request === '../model/exam-event-access') return { assertCanManageExamEvent: async () => undefined, isExamInfrastructureAdmin: () => false };
+            if (request === '../model/exam-network-config') return { examEventNetworkConfigColl: { findOne: async () => null }, loadExamTargetRevisionByFrozenRef: async () => ({ endpointIds: [] }) };
+            if (request === '../model/exam-seat-assignment') return { examSeatAssignmentService: { getPublication: async () => null }, isExamSeatAssignmentV2: () => true };
+            if (request === '../model/exam-readiness') {
+                return { policyRevision: 1 };
+            }
+            if (request === './vigil-integration') return { resolveRuntimeStudentWindow: async () => null };
+            if (request === '../service/vigil-bridge') {
+                return {
+                    VigilHttpError: FakeVigilHttpError,
+                    runtimeOnVigil: async (path: string, data: Record<string, unknown>) => {
+                        pathsSeen.push(path);
+                        currentCallStarted.resolve();
+                        const res = await currentCallGate.promise as Record<string, unknown>;
+                        return { operationId: data.operationId, ...res };
+                    },
+                };
+            }
+            if (parent?.filename === handlerPath && request === './exam-readiness') {
+                return {
+                    readiness: {
+                        readPolicy: async () => ({ revision: 1, required: [] }),
+                        policy: async () => ({ revision: 1, required: [] }),
+                    },
+                };
+            }
+        }
+        return originalLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+        delete require.cache[handlerPath];
+        delete require.cache[modelPath];
+        await require(handlerPath).apply({
+            Route: (name: string, _path: string, ctor: new () => StubHandler & { post: (...args: unknown[]) => Promise<void>; get: () => Promise<void>; request: StubHandler['request'] & { params?: Record<string, string> } }) =>
+                routes.set(name, ctor),
+        });
+        const Ctor = routes.get('exam_runtime_settings')!;
+        const assertShortBoundary = async (body: Record<string, unknown>, responseBody: unknown) => {
+            resetBridge();
+            const handler = new Ctor();
+            handler.request.params = { eventId: eventId.toHexString() };
+            handler.request.body = body;
+            const pending = handler.post();
+            await currentCallStarted.promise;
+            const t0 = Date.now();
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const concurrent = await Promise.race([
+                withExamEventBoundary('system', eventId, async () => 'free_during_vigil_http'),
+                new Promise<string>((resolve) => {
+                    timer = setTimeout(() => resolve('timed_out_holding_boundary'), 250);
+                }),
+            ]);
+            if (timer) clearTimeout(timer);
+            const elapsedMs = Date.now() - t0;
+            if (concurrent !== 'free_during_vigil_http') {
+                currentCallGate.resolve({
+                    policyRev: 1, state: 'cancelled', cancelled: true, revision: 1,
+                    previewUntil: futureEnd.toISOString(), expiresAt: futureEnd.toISOString(), batch: 0,
+                    seats: [], machines: [],
+                });
+                await pending.catch(() => undefined);
+            }
+            assert.equal(concurrent, 'free_during_vigil_http');
+            assert.ok(elapsedMs < 200, `expected concurrent boundary op in milliseconds, took ${elapsedMs}ms`);
+            currentCallGate.resolve(responseBody);
+            await pending;
+            return handler.response.body as Record<string, unknown>;
+        };
+
+        const viewHandler = new Ctor();
+        viewHandler.request.params = { eventId: eventId.toHexString() };
+        await viewHandler.get();
+        const version = (viewHandler.response.body as { version: string }).version;
+
+        const checked = await assertShortBoundary(
+            { action: 'check', machineId: 'm1', reason: '自检', version },
+            {
+                policyRev: 1, cancelled: false, expiresAt: futureEnd.toISOString(),
+                seats: [{ machineId: 'm1', seatId: seatId.toHexString(), bindingRev: 1, state: 'pending', items: {} }],
+            },
+        );
+        assert.equal(checked.state, 'preflight');
+
+        const previewed = await assertShortBoundary(
+            { action: 'preview', reason: '预览', version, layer: { scope: 'event', values: { jpegQuality: 65 } } },
+            {
+                policyRev: 1, state: 'preview', revision: 1,
+                previewUntil: futureEnd.toISOString(), expiresAt: futureEnd.toISOString(), batch: 0,
+                machines: [{
+                    target: expectedSitting, requested: { jpegQuality: 65 }, source: { jpegQuality: 'event' },
+                    actual: { jpegQuality: 75 }, denied: [], restart: [], lastVerified: {}, state: 'pending', batch: 0,
+                }],
+            },
+        );
+        assert.equal(previewed.state, 'preview');
+
+        const confirmed = await assertShortBoundary(
+            { action: 'confirm', operationId: previewed.operationId, revision: 1, confirmRestart: false, reason: '确认', version },
+            {
+                policyRev: 1, state: 'confirmed', revision: 2,
+                previewUntil: futureEnd.toISOString(), expiresAt: futureEnd.toISOString(), batch: 0,
+                machines: [{
+                    target: expectedSitting, requested: { jpegQuality: 65 }, source: { jpegQuality: 'event' },
+                    actual: { jpegQuality: 75 }, denied: [], restart: [], lastVerified: {}, state: 'pending', batch: 0,
+                }],
+            },
+        );
+        assert.equal(confirmed.state, 'confirmed');
+        assert.deepEqual(pathsSeen, ['preflight/submit', 'settings/preview', 'settings/control']);
+    } finally {
+        Module._load = originalLoad;
+        delete require.cache[handlerPath];
+        delete require.cache[modelPath];
+    }
+});

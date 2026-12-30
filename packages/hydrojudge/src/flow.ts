@@ -58,7 +58,7 @@ function judgeSubtask(subtask: NormalizedSubtask, judgeCase: Task['judgeCase']) 
                 ctx.queue.add(async () => {
                     if (ctx.errored) return;
                     const res =
-                        (subtask.type === 'min' && ctxSubtask.score === 0) ||
+                        (subtask.type === 'min' && ctxSubtask.score === 0 && ctxSubtask.status > STATUS.STATUS_ACCEPTED) ||
                         ctxSubtask.maxAccepted ||
                         subtask.if?.some((id) => ctx.failed[id])
                             ? {
@@ -132,7 +132,7 @@ export const runFlow = async (ctx: Context, task: Task) => {
     if (empty) throw new FormatError('Subtask {0} has no test cases.', [empty.id]);
     ctx.next({ status: STATUS.STATUS_COMPILING });
     await task.compile();
-    ctx.next({ status: STATUS.STATUS_JUDGING, progress: 0 });
+    ctx.next(ctx.meta.hackRejudge ? { status: STATUS.STATUS_JUDGING } : { status: STATUS.STATUS_JUDGING, progress: 0 });
     ctx.total_status = 0;
     ctx.total_score = 0;
     ctx.total_memory = 0;

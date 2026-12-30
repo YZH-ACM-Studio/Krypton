@@ -313,10 +313,14 @@ function sharedRecordForCopy(doc: TeachDoc): TeachSchoolShared | null {
 }
 
 function staffActorOf(actor: TeachActor): StaffScopeActor {
-    const scoped = actor as TeachActor & { parentSchoolId?: ObjectId[] };
+    const scoped = actor as TeachActor & { parentSchoolId?: ObjectId[]; _udoc?: { parentSchoolId?: unknown } };
     return {
         _id: actor._id,
-        ...(Array.isArray(scoped.parentSchoolId) ? { parentSchoolId: scoped.parentSchoolId } : {}),
+        ...(Array.isArray(scoped.parentSchoolId)
+            ? { parentSchoolId: scoped.parentSchoolId }
+            : scoped._udoc
+              ? { _udoc: scoped._udoc }
+              : {}),
     };
 }
 

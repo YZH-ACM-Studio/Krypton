@@ -100,21 +100,30 @@ export default class Hydro implements Session {
         });
         if (!res.body.links) throw new FormatError('problem not exist');
         const queue = new PQueue({ concurrency: 10 });
-        let error = null;
-        queue.on('error', (e) => {
-            error = e;
-        });
+        const errorState: { first: unknown } = { first: null };
+        const captureError = (e: unknown) => {
+            if (!errorState.first) errorState.first = e;
+            queue.clear();
+        };
+        queue.on('error', captureError);
         for (const name in res.body.links) {
             queue.add(async () => {
+                if (errorState.first) return;
                 using span = ctx.startChildSpan('judge.fetchFile', { name });
                 if (name.includes('/')) await fs.ensureDir(path.dirname(files[name]));
+                const req = this.get(res.body.links[name]);
                 const w = fs.createWriteStream(files[name]);
-                await pipeRequest(this.get(res.body.links[name]), w, 60000, name);
+                try {
+                    await pipeRequest(req, w, 60000, name);
+                } catch (e) {
+                    w.destroy();
+                    throw e;
+                }
                 span.setStatus({ code: SpanStatusCode.OK });
-            });
+            }).catch(captureError);
         }
         await queue.onIdle();
-        if (error) throw error;
+        if (errorState.first) throw errorState.first;
         return null;
     }
 
@@ -161,7 +170,7 @@ export default class Hydro implements Session {
         const targetWs = boundWs !== undefined ? boundWs : this.ws;
         const next = (data: Partial<JudgeResultBody>) => {
             log.debug('Next: %o', data);
-            const performanceMode = getConfig('performance') || t.meta.rejudge || t.meta.hackRejudge;
+            const performanceMode = !t.meta?.hackRejudge && (getConfig('performance') || t.meta?.rejudge);
             if (performanceMode && data.case && !data.compilerText && !data.message) {
                 t.callbackCache ||= [];
                 t.callbackCache.push(data.case);

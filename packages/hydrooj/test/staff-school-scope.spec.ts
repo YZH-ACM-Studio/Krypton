@@ -183,4 +183,20 @@ describe('Staff school scope', { concurrency: false }, () => {
         expect(groups[2].ownerUid).to.equal(3);
         expect(Object.hasOwn(groups[2], 'teacherAttachable')).to.equal(false);
     });
+
+    it('reads parentSchoolId from _udoc for real User instances where instance.parentSchoolId is undefined (T01A-04)', async () => {
+        const schoolA = new ObjectId('66c3000000000000000000a1');
+        const directory = new InMemoryStudentDirectory({
+            schools: [{ _id: schoolA, domainId, name: '直属学校' }],
+        });
+        // Real User constructor sets this._udoc = udoc and leaves this.parentSchoolId undefined
+        const realStyleUser: StaffScopeActor = {
+            _id: 21,
+            _udoc: { parentSchoolId: [schoolA] },
+        };
+        expect(hexes(await scope(directory, realStyleUser))).to.deep.equal([schoolA.toHexString()]);
+        expect(await withStudentDirectory(directory, () => isSchoolInStaffScope(domainId, realStyleUser, schoolA))).to.equal(true);
+        // Plain { _id } lock (e.g. AdminGroupDetailHandler.postTransferOwner) stays empty when no student/staff match exists
+        expect(hexes(await scope(directory, { _id: 21 }))).to.deep.equal([]);
+    });
 });

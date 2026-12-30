@@ -74,6 +74,7 @@ describe('ClassSignin sync core engine, protocol, and migrateV5', () => {
     let schedulerMod: typeof import('../src/classsignin/scheduler');
 
     const sysSettings = new Map<string, unknown>();
+    const deletedUserCaches: unknown[] = [];
     let previousHydro: unknown;
 
     before(async () => {
@@ -99,7 +100,13 @@ describe('ClassSignin sync core engine, protocol, and migrateV5', () => {
             ...framework,
             db,
             ObjectId,
-            UserModel: { coll: usersColl },
+            UserModel: {
+                coll: usersColl,
+                _deleteUserCache: (target: unknown) => {
+                    deletedUserCaches.push(target);
+                    return true;
+                },
+            },
             oncePerSetting: async (flag: string, fn: () => Promise<void>) => {
                 if (sysSettings.get(flag)) return false;
                 await fn();
@@ -1478,5 +1485,193 @@ describe('ClassSignin sync core engine, protocol, and migrateV5', () => {
             global.setTimeout = origSetTimeout;
             global.clearTimeout = origClearTimeout;
         }
+    });
+
+    it('rejects incompatible resolveStudentConflict actions and calls UserModel._deleteUserCache during sync profile/group writes (T01-B-04 / T07B-08 / T01A-06)', async () => {
+        await dbMod.ensureIndexes(true);
+        const schoolId = new ObjectId();
+        await schoolsColl.insertOne({ _id: schoolId, domainId, name: '冲突校验学院', createdAt: new Date(), createdBy: 1 });
+        await storeMod.upsertSchoolMapping(domainId, {
+            sourceInstanceId: UUID_INSTANCE,
+            sourceSchoolId: UUID_SCHOOL_1,
+            localSchoolId: schoolId,
+            enabled: true,
+        });
+
+        await usersColl.insertMany([
+            { _id: 601, uname: 'bound_601', mail: 'b601@test.local', studentId: '202409001', realName: '本地绑定名' },
+            { _id: 602, uname: 'free_602', mail: 'f602@test.local' },
+            { _id: 603, uname: 'auto_603', mail: 'a603@test.local', studentId: '202409004', realName: '自动生' },
+        ]);
+        const boundRec: StudentRecord = {
+            _id: new ObjectId(),
+            domainId,
+            schoolId,
+            studentId: '202409001',
+            realName: '本地绑定名',
+            groupIds: [],
+            boundUserId: 601,
+            boundAt: new Date(),
+            enrollmentYear: 2024,
+            createdAt: new Date(),
+            createdBy: 1,
+        };
+        const collidingRec: StudentRecord = {
+            _id: new ObjectId(),
+            domainId,
+            schoolId,
+            studentId: '202409002',
+            realName: '旧号占位',
+            groupIds: [],
+            boundUserId: null,
+            boundAt: null,
+            enrollmentYear: 2024,
+            createdAt: new Date(),
+            createdBy: 1,
+            sourceBinding: {
+                sourceSystem: 'classsignin',
+                sourceInstanceId: UUID_INSTANCE,
+                sourceStudentId: UUID_STU_5,
+                sourceSchoolId: UUID_SCHOOL_1,
+                sourceRevision: '1',
+                sourceDisabled: false,
+                sourceArchived: false,
+                syncedAt: new Date(),
+            },
+        };
+        await studentsColl.insertMany([boundRec, collidingRec]);
+
+        const conflictNameMismatch: ClassSigninConflict = {
+            _id: new ObjectId(),
+            domainId,
+            sourceInstanceId: UUID_INSTANCE,
+            sourceSchoolId: UUID_SCHOOL_1,
+            localSchoolId: schoolId,
+            sourceStudentId: UUID_STU_1,
+            sourceStudentNumber: '202409001',
+            sourceRealName: '签到新名',
+            sourceRevision: '1',
+            kind: 'name_mismatch_bound',
+            reason: '姓名不一致',
+            status: 'open',
+            existingStudentRecordId: boundRec._id,
+            existingStudentId: '202409001',
+            existingRealName: '本地绑定名',
+            existingBoundUserId: 601,
+            candidateUserIds: [],
+            resolvedAction: null,
+            resolvedBy: null,
+            resolvedAt: null,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+        };
+        const conflictInvalidFields: ClassSigninConflict = {
+            ...conflictNameMismatch,
+            _id: new ObjectId(),
+            sourceStudentId: UUID_STU_2,
+            sourceStudentNumber: 'invalid student!',
+            sourceRealName: '',
+            kind: 'invalid_student_fields',
+            reason: '非法学号姓名',
+            existingStudentRecordId: null,
+            existingStudentId: null,
+            existingRealName: null,
+            existingBoundUserId: null,
+        };
+        const conflictCollision: ClassSigninConflict = {
+            ...conflictNameMismatch,
+            _id: new ObjectId(),
+            sourceStudentId: UUID_STU_3,
+            sourceStudentNumber: '202409002',
+            sourceRealName: '新冲突生',
+            kind: 'student_id_collision',
+            reason: '学号冲突',
+            existingStudentRecordId: collidingRec._id,
+            existingStudentId: '202409002',
+            existingRealName: '旧号占位',
+            existingBoundUserId: null,
+        };
+        await conflictsColl.insertMany([conflictNameMismatch, conflictInvalidFields, conflictCollision]);
+
+        const expectValidationReject = async (run: Promise<unknown>) => {
+            let err: any = null;
+            try {
+                await run;
+            } catch (e) {
+                err = e;
+            }
+            expect(err?.name).to.equal('ValidationError');
+        };
+
+        // keep_unbound must fail on name_mismatch_bound and leave User/StudentRecord parity intact
+        await expectValidationReject(
+            syncMod.resolveStudentConflict({ domainId, conflictId: conflictNameMismatch._id, action: 'keep_unbound', actorUid: 1 }),
+        );
+        expect((await studentsColl.findOne({ _id: boundRec._id }))?.realName).to.equal('本地绑定名');
+        expect((await usersColl.findOne({ _id: 601 }))?.realName).to.equal('本地绑定名');
+
+        // keep_unbound / bind_uid / accept_classsignin must fail on invalid_student_fields
+        await expectValidationReject(
+            syncMod.resolveStudentConflict({ domainId, conflictId: conflictInvalidFields._id, action: 'keep_unbound', actorUid: 1 }),
+        );
+        await expectValidationReject(
+            syncMod.resolveStudentConflict({
+                domainId,
+                conflictId: conflictInvalidFields._id,
+                action: 'bind_uid',
+                targetUid: 602,
+                actorUid: 1,
+            }),
+        );
+        await expectValidationReject(
+            syncMod.resolveStudentConflict({ domainId, conflictId: conflictInvalidFields._id, action: 'accept_classsignin', actorUid: 1 }),
+        );
+
+        // keep_unbound / bind_uid / accept_classsignin(different sourceStudentId) must fail on student_id_collision
+        await expectValidationReject(
+            syncMod.resolveStudentConflict({ domainId, conflictId: conflictCollision._id, action: 'keep_unbound', actorUid: 1 }),
+        );
+        await expectValidationReject(
+            syncMod.resolveStudentConflict({
+                domainId,
+                conflictId: conflictCollision._id,
+                action: 'bind_uid',
+                targetUid: 602,
+                actorUid: 1,
+            }),
+        );
+        await expectValidationReject(
+            syncMod.resolveStudentConflict({ domainId, conflictId: conflictCollision._id, action: 'accept_classsignin', actorUid: 1 }),
+        );
+
+        // Sync auto-bind + group reconcile must call UserModel._deleteUserCache for uid 603
+        deletedUserCaches.length = 0;
+        const snapEntities = [
+            makeStudentEntity({ id: UUID_STU_4, revision: '1', studentNumber: '202409004', realName: '自动生' }),
+            makeGroupEntity({ id: UUID_GROUP_1, name: '同步缓存组', studentIds: [UUID_STU_4] }),
+        ];
+        const snapBody = canonical(snapEntities);
+        const client = makeMockClient({
+            snapshotManifest: {
+                schemaVersion: 1,
+                sourceInstanceId: UUID_INSTANCE,
+                epoch: UUID_EPOCH_1,
+                snapshotId: UUID_SNAP_1,
+                scopeSchoolIds: [UUID_SCHOOL_1],
+                createdAt: '2026-12-01T00:00:00.000Z',
+                expiresAt: '2026-12-02T00:00:00.000Z',
+                resumeCursor: 'c0',
+                pages: [{ index: 0, sha256: sha256(snapBody), count: snapEntities.length }],
+                counts: { student: 1, group: 1 },
+            },
+            pages: { 0: { body: snapBody } },
+        });
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.mode, 'enabled');
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.baseUrl, 'https://signin.example.edu');
+        sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.pullToken, 'pull_secret_token_32_bytes_minimum_xx');
+        const syncRes = await syncMod.runClassSigninSync(domainId, { forceFullSnapshot: true, client });
+        expect(syncRes.status).to.equal('completed');
+        expect(syncRes.autoBoundStudents).to.equal(1);
+        expect(deletedUserCaches.some((entry: any) => entry?._id === 603)).to.equal(true);
     });
 });

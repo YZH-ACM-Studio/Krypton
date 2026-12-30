@@ -1535,4 +1535,70 @@ describe('set workspace page', () => {
     });
     expect(screen.getByText('截止前答案已保存，之后的修改请手动保存。')).toBeInTheDocument();
   });
+
+  it('navigates to overview on confirmed hand-in without throwing when an objective save failed earlier', async () => {
+    const ws = workspace({
+      kind: 'paper',
+      mode: 'client',
+      phase: 'answering',
+      codePolicy: 'highest',
+      startAt: STARTED_AT,
+      draftList: PAPER_DRAFT,
+      draftUpsert: PAPER_UPSERT,
+      canFinalize: true,
+      finalize: PAPER_FINALIZE,
+      officialRound: { id: 'round-multi', roundNo: 1, startedAt: STARTED_AT, closedAt: null },
+      urls: { saveAnswers: `/paper/${TID}/round/save-answers` },
+    });
+    const operationId = 'finish.unconfirmed.save';
+    const preview = { operationId, revision: 'f'.repeat(64), action: 'handIn', tid: TID, roundId: 'round-multi', mode: 'regular' };
+    const vigilPage = {
+      sessionTag: 'e'.repeat(64),
+      bindingEpoch: 3,
+      trace: 'a'.repeat(16),
+      page: 4,
+      domainId: 'system',
+      uid: 7,
+      tid: TID,
+      stage: 'roundOpened',
+    };
+    transport.getJson.mockResolvedValueOnce({
+      roundId: 'round-multi',
+      drafts: [{ pid: SINGLE_PID, answers: { main: 'A' }, version: 1 }],
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/visible')) return Response.json({ confirmed: true, trace: vigilPage.trace, page: 4 });
+      if (String(input).endsWith('/save-answers')) throw new Error('保存回执丢失');
+      expect(String(input)).toBe('/api/exam-mode/finish');
+      return String(init?.body).includes('"preview"')
+        ? Response.json({ preview })
+        : Response.json({ result: { operationId, state: 'accepted', next: 'overview' } });
+    });
+    restoreLocation();
+    restoreLocation = () => undefined;
+    history.replaceState({}, '', `/exam-mode/${TID}`);
+    try {
+      show(SetWorkspacePage, { ...pageData(ws), vigilPage }, '?section=problems&kind=single');
+      expect(await screen.findByDisplayValue('A')).toBeChecked();
+      fireEvent.click(choiceInput('B'));
+      fireEvent.click(screen.getByRole('button', { name: '保存本题型答案（1 道）' }));
+      await drain();
+
+      act(() => {
+        document.dispatchEvent(new Event('vigil:finish-request', { cancelable: true }));
+      });
+      const dialog = await screen.findByRole('dialog');
+      fireEvent.click(await within(dialog).findByRole('button', { name: '确认交卷' }));
+      await waitFor(() => expect(locationAssign()).toHaveBeenCalledWith(sectionHref(ws, 'overview')));
+
+      const unload = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(unload);
+      expect(unload.defaultPrevented).toBe(false);
+    } finally {
+      fetchSpy.mockRestore();
+      restoreLocation();
+      restoreLocation = () => undefined;
+      history.replaceState({}, '', '/');
+    }
+  });
 });

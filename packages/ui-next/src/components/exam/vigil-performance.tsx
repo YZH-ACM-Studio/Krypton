@@ -117,7 +117,7 @@ function Profile({ scope, target, view, send, busy }: RuntimeControls & { scope:
             const [min, max, name] = VIGIL_LIMITS[field];
             const range = (admin ? bounds : policy?.bounds)?.[field];
             const lo = range?.min ?? (vigilDimension(field) ? 0 : min);
-            const hi = Math.min(range?.max ?? max, view.record && field === 'camera.maxKbps' ? 1000 : max);
+            const hi = Math.min(range?.max ?? max, (permanent || view.record) && field === 'camera.maxKbps' ? 1000 : max);
             return (
               <label key={field} className="space-y-1 text-xs">
                 <span>{name}</span>

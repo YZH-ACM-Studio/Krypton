@@ -808,3 +808,96 @@ it('separates an admission wait from a non-blocking camera warning during an ope
   expect(() => parseStudentExamControl({ ...makeControl(),
     readiness: { blocking: ['unknown'], warnings: [], excepted: [] } })).toThrow();
 });
+
+describe('exam-mode subpage VigilFinishDialog wiring', () => {
+  it('threads round and overview redirect into VigilFinishDialog on bound contest subpages (regular & supplement)', async () => {
+    for (const scenario of [
+      {
+        mode: 'regular' as const,
+        roundId: 'round_sub_1',
+        buttonLabel: '确认交卷',
+        control: makeControl({ roundId: 'round_sub_1', entryStage: 'answering', roundState: 'open' }),
+      },
+      {
+        mode: 'supplement' as const,
+        roundId: 'round_sub_2',
+        buttonLabel: '确认交回',
+        control: makeControl({
+          roundId: 'round_sub_2',
+          entryStage: 'supplement_answering',
+          roundState: 'closed',
+          closeReason: 'student_hand_in',
+          supplementPids: [1002],
+        }),
+      },
+    ]) {
+      cleanup();
+      setLocation(`/d/lab2/exam-mode/${TID}/print`);
+      const operationId = `op.subpage.${scenario.mode}`;
+      const preview = {
+        operationId,
+        revision: 'b'.repeat(64),
+        action: 'handIn',
+        tid: TID,
+        roundId: scenario.roundId,
+        mode: scenario.mode,
+      };
+      const vigilPage = {
+        sessionTag: 'f'.repeat(64),
+        bindingEpoch: 4,
+        uid: 42,
+        domainId: 'lab2',
+        page: 11,
+        trace: 'a'.repeat(16),
+        tid: TID,
+        stage: 'roundOpened',
+      };
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        if (String(input).endsWith('/visible')) return Response.json({ confirmed: true, trace: vigilPage.trace, page: 11 });
+        expect(String(input)).toBe('/d/lab2/api/exam-mode/finish');
+        return String(init?.body).includes('"preview"')
+          ? Response.json({ preview })
+          : Response.json({ result: { operationId, state: 'accepted', next: 'overview' } });
+      });
+
+      const boot = makeExamContestBootstrap({ template: 'contest_print.html', control: scenario.control });
+      boot.domain = { ...boot.domain, id: 'lab2' };
+      const bootData = boot.page.data as Record<string, unknown>;
+      boot.page.data = {
+        ...bootData,
+        vigilPage,
+        examMode: {
+          ...(bootData.examMode as Record<string, unknown>),
+          clientRound: { id: scenario.roundId, mode: scenario.mode },
+          urls: {
+            ...((bootData.examMode as Record<string, unknown>).urls as Record<string, unknown>),
+            overview: `/paper/${TID}`,
+          },
+        },
+      };
+
+      try {
+        render(
+          <BootstrapProvider bootstrap={boot}>
+            <ExamContestPage />
+          </BootstrapProvider>,
+        );
+        await act(async () => { await flushMicrotasks(); });
+
+        act(() => {
+          document.dispatchEvent(new CustomEvent('vigil:finish-request', { cancelable: true }));
+        });
+        await act(async () => { await flushMicrotasks(); });
+
+        expect(screen.queryByText(/当前试卷或作答状态已变化/)).toBeNull();
+        const confirmBtn = screen.getByRole('button', { name: scenario.buttonLabel });
+        fireEvent.click(confirmBtn);
+        await act(async () => { await flushMicrotasks(); });
+
+        expect(window.location.assign).toHaveBeenCalledWith(`/d/lab2/paper/${TID}`);
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    }
+  });
+});

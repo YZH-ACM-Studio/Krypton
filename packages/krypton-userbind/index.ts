@@ -42,6 +42,7 @@ export function apply(ctx: Context) {
     registerStudentDirectory(userBindModel);
 
     ctx.inject(['setting'], (c) => {
+        const flagHidden = SettingModel.FLAG_HIDDEN ?? 1;
         c.setting.SystemSetting(
             Setting(
                 'setting_userbind',
@@ -58,6 +59,7 @@ export function apply(ctx: Context) {
                 { disabled: 'disabled', shadow: 'shadow', enabled: 'enabled' },
                 'userbind.classsignin.mode',
                 'ClassSignin integration sync mode (disabled | shadow | enabled)',
+                flagHidden,
             ),
             Setting(
                 'setting_userbind',
@@ -66,6 +68,7 @@ export function apply(ctx: Context) {
                 'boolean',
                 'userbind.classsignin.pushEnabled',
                 'Enable pushing local OJ user groups back to ClassSignin',
+                flagHidden,
             ),
             Setting(
                 'setting_userbind',
@@ -74,6 +77,7 @@ export function apply(ctx: Context) {
                 'text',
                 'userbind.classsignin.baseUrl',
                 'ClassSignin server base URL',
+                flagHidden,
             ),
             Setting(
                 'setting_userbind',
@@ -82,7 +86,7 @@ export function apply(ctx: Context) {
                 'text',
                 'userbind.classsignin.pullToken',
                 'ClassSignin integration pull bearer token',
-                SettingModel.FLAG_SECRET,
+                flagHidden | SettingModel.FLAG_SECRET,
             ),
             Setting(
                 'setting_userbind',
@@ -91,7 +95,7 @@ export function apply(ctx: Context) {
                 'text',
                 'userbind.classsignin.pushToken',
                 'ClassSignin integration push bearer token',
-                SettingModel.FLAG_SECRET,
+                flagHidden | SettingModel.FLAG_SECRET,
             ),
             Setting(
                 'setting_userbind',
@@ -100,6 +104,7 @@ export function apply(ctx: Context) {
                 'text',
                 'userbind.classsignin.sourceInstanceId',
                 'Expected ClassSignin sourceInstanceId UUID',
+                flagHidden,
             ),
             Setting(
                 'setting_userbind',
@@ -108,6 +113,7 @@ export function apply(ctx: Context) {
                 'text',
                 'userbind.classsignin.epoch',
                 'Expected ClassSignin epoch UUID',
+                flagHidden,
             ),
             Setting(
                 'setting_userbind',
@@ -116,6 +122,7 @@ export function apply(ctx: Context) {
                 'text',
                 'userbind.classsignin.tlsSpkiSha256',
                 'Optional expected TLS SPKI SHA-256 fingerprint for ClassSignin',
+                flagHidden,
             ),
             Setting(
                 'setting_userbind',
@@ -124,6 +131,7 @@ export function apply(ctx: Context) {
                 'number',
                 'userbind.classsignin.pollIntervalSeconds',
                 'ClassSignin background sync poll interval in seconds',
+                flagHidden,
             ),
         );
         // Addon SystemSetting runs after SystemModel.init, so seed cache when Mongo has no override.
@@ -169,6 +177,36 @@ export function apply(ctx: Context) {
 
     ctx.on('user/delcache', () => {
         clearAdminRecipientsCache?.();
+    });
+
+    ctx.on('domain/delete', async (domainId: string) => {
+        if (typeof domainId !== 'string' || !domainId) return;
+        // Lazy require keeps ./src/db out of top-level addon bootstrap when tests stub hydrooj without db.
+        const dbMod = require('./src/db') as typeof import('./src/db');
+        const collections = [
+            dbMod.schoolsColl,
+            dbMod.userGroupsColl,
+            dbMod.studentsColl,
+            dbMod.bindTokensColl,
+            dbMod.bindingRequestsColl,
+            dbMod.classSigninSchoolMappingsColl,
+            dbMod.classSigninSyncStateColl,
+            dbMod.classSigninMirrorsColl,
+            dbMod.classSigninConflictsColl,
+            dbMod.classSigninPushTombstonesColl,
+        ];
+        const results = await Promise.allSettled([
+            ...collections.map((coll) => Promise.resolve().then(() => coll.deleteMany({ domainId }))),
+            Promise.resolve().then(() => clearAdminRecipientsCache?.()),
+        ]);
+        const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
+        if (failures.length === 1) throw failures[0].reason;
+        if (failures.length > 1) {
+            throw new AggregateError(
+                failures.map((failure) => failure.reason),
+                `Multiple cleanup operations failed for domain ${domainId}`,
+            );
+        }
     });
 
     if (!process.env.HYDRO_CLI) {

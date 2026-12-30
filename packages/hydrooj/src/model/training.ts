@@ -18,6 +18,7 @@ import * as OplogModel from './oplog';
 import { isProblemBankAdmin, type ProblemAclUser } from './problem-access';
 import { courseNodePids } from '../lib/course-chapter';
 import { canonicalProblemSetAudience } from '../lib/problem-set-audience';
+import { orderDagNodesTopologically } from '../lib/problem-set-stage';
 import db from '../service/db';
 import * as teachCollaborator from './teach-collaborator';
 
@@ -70,7 +71,7 @@ export function buildScopedTrainingProgress(
     const nsdict: ScopedTrainingProgress['nsdict'] = {};
     let completedProblemCount = 0;
     let totalProblemCount = 0;
-    for (const node of tdoc.dag) {
+    for (const node of orderDagNodesTopologically(tdoc.dag)) {
         const nodePids = new Set(courseNodePids(node));
         totalProblemCount += nodePids.size;
         const scopedDonePids = nodePids.intersection(new Set(contextualDoneByScope.get(node._id) || []));

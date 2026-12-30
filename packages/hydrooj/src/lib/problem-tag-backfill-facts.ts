@@ -27,9 +27,10 @@ export interface ComputeProgrammingTagNormalizationPreviewInput {
     problemKind?: unknown;
     structureRevision?: number | null;
     currentTags: readonly string[];
-    currentKnowledgeMapId: ObjectId | string;
+    currentKnowledgeMapId?: ObjectId | string;
     currentKnowledgeNodeIds: readonly string[];
-    targetKnowledgeMapId: ObjectId | string;
+    targetKnowledgeMapId?: ObjectId | string;
+    targetKnowledgeMapIds?: readonly (ObjectId | string)[];
     knowledgeMapTitle: string;
     selectedNodeIds: readonly (ObjectId | string)[];
     knowledgeTags: readonly string[];
@@ -42,15 +43,6 @@ export function computeProgrammingTagNormalizationPreview(
     input: ComputeProgrammingTagNormalizationPreviewInput,
 ): ProgrammingTagNormalizationPreview {
     const currentTags = [...input.currentTags];
-    const currentKnowledgeMapId =
-        input.currentKnowledgeMapId instanceof ObjectId
-            ? input.currentKnowledgeMapId.toHexString()
-            : new ObjectId(String(input.currentKnowledgeMapId)).toHexString();
-    const targetKnowledgeMapObjectId =
-        input.targetKnowledgeMapId instanceof ObjectId
-            ? input.targetKnowledgeMapId
-            : new ObjectId(String(input.targetKnowledgeMapId));
-    const targetKnowledgeMapId = targetKnowledgeMapObjectId.toHexString();
     const selectedNodeObjectIds = input.selectedNodeIds.map((id) => (id instanceof ObjectId ? id : new ObjectId(String(id))));
     const selectedNodeIds = selectedNodeObjectIds.map((id) => id.toHexString());
     const currentKnowledgeNodeIds = [...input.currentKnowledgeNodeIds];
@@ -64,6 +56,55 @@ export function computeProgrammingTagNormalizationPreview(
     const retainedTags = currentTags.filter((tag) => nextSet.has(tag));
     const addedTags = nextTags.filter((tag) => !currentSet.has(tag));
     const removedTags = currentTags.filter((tag) => !nextSet.has(tag));
+
+    if (input.targetKnowledgeMapIds !== undefined) {
+        const targetMapObjectIds = input.targetKnowledgeMapIds.map((id) => (id instanceof ObjectId ? id : new ObjectId(String(id))));
+        const targetKnowledgeMapIds = targetMapObjectIds.map((id) => id.toHexString());
+        const mindmapPathVersion = input.mindmapPathVersion.map(({ id, mapId, parentId, topic, updatedAt }) => ({
+            id,
+            ...(mapId ? { mapId } : {}),
+            parentId,
+            topic,
+            updatedAt,
+        }));
+        const fingerprint = sha256(
+            JSON.stringify({
+                domainId: input.domainId,
+                docId: input.docId,
+                problemKind: input.problemKind ?? 'programming',
+                structureRevision: input.structureRevision ?? null,
+                currentTags,
+                currentKnowledgeNodeIds,
+                targetKnowledgeMapIds,
+                selectedNodeIds,
+                nextTags,
+                mindmapPathVersion,
+            }),
+        );
+        return {
+            ...(targetMapObjectIds.length === 1 ? { knowledgeMapId: targetMapObjectIds[0] } : {}),
+            knowledgeMapIds: targetMapObjectIds,
+            knowledgeMapTitle: input.knowledgeMapTitle,
+            sourceTags,
+            selectedNodeIds: selectedNodeObjectIds,
+            nextTags,
+            retainedTags,
+            addedTags,
+            removedTags,
+            fingerprint,
+            mindmapPathVersion,
+        };
+    }
+
+    const currentKnowledgeMapId =
+        input.currentKnowledgeMapId instanceof ObjectId
+            ? input.currentKnowledgeMapId.toHexString()
+            : new ObjectId(String(input.currentKnowledgeMapId)).toHexString();
+    const targetKnowledgeMapObjectId =
+        input.targetKnowledgeMapId instanceof ObjectId
+            ? input.targetKnowledgeMapId
+            : new ObjectId(String(input.targetKnowledgeMapId));
+    const targetKnowledgeMapId = targetKnowledgeMapObjectId.toHexString();
     const mindmapPathVersion = input.mindmapPathVersion.map(({ id, parentId, topic, updatedAt }) => ({
         id,
         parentId,
@@ -123,28 +164,39 @@ export function normalizeProblemTagBackfillMindmapRows(
     maps: Array<Record<string, any>>,
 ): ProblemTagBackfillMindmapFact[] {
     const mapById = new Map<string, { title: string; rootNodeId: string; visibility: 'public' | 'hidden' }>();
+    const teacherMapIds = new Set<string>();
     for (const map of maps) {
         const id = String(map._id ?? map.id ?? '').toLowerCase();
-        const rootNodeId = String(map.rootNodeId ?? '').toLowerCase();
         if (!OBJECT_ID.test(id)) throw new Error(`mindmap identity is malformed: ${id}`);
-        if (mapById.has(id)) throw new Error(`mindmap contains duplicate map ids: ${id}`);
+        if (mapById.has(id) || teacherMapIds.has(id)) throw new Error(`mindmap contains duplicate map ids: ${id}`);
+        if (map.kind === 'teacher') {
+            teacherMapIds.add(id);
+            continue;
+        }
+        if (map.kind !== 'public') {
+            throw new Error(`mindmap kind is malformed: ${id}`);
+        }
+        const rootNodeId = String(map.rootNodeId ?? '').toLowerCase();
         if (typeof map.title !== 'string' || !map.title.trim()) throw new Error(`mindmap title is malformed: ${id}`);
         if (!OBJECT_ID.test(rootNodeId)) throw new Error(`mindmap rootNodeId is malformed: ${id}`);
-        if (map.visibility !== 'public' && map.visibility !== 'hidden') {
+        if (map.publicVisibility !== 'public' && map.publicVisibility !== 'teachers_only' && map.publicVisibility !== 'draft') {
             throw new Error(`mindmap visibility is malformed: ${id}`);
         }
-        mapById.set(id, { title: map.title.trim(), rootNodeId, visibility: map.visibility });
+        const visibility: 'public' | 'hidden' = map.publicVisibility === 'draft' ? 'hidden' : 'public';
+        mapById.set(id, { title: map.title.trim(), rootNodeId, visibility });
     }
     return normalizeProblemTagBackfillMindmapFacts(
-        rows.map((row) => {
-            const map = mapById.get(String(row.mapId ?? '').toLowerCase());
-            return {
-                ...row,
-                mapTitle: map?.title,
-                mapRootNodeId: map?.rootNodeId,
-                mapVisibility: map?.visibility,
-            };
-        }),
+        rows
+            .filter((row) => !teacherMapIds.has(String(row.mapId ?? '').toLowerCase()))
+            .map((row) => {
+                const map = mapById.get(String(row.mapId ?? '').toLowerCase());
+                return {
+                    ...row,
+                    mapTitle: map?.title,
+                    mapRootNodeId: map?.rootNodeId,
+                    mapVisibility: map?.visibility,
+                };
+            }),
     );
 }
 
@@ -237,13 +289,13 @@ export function problemTagBackfillMindmapFingerprint(facts: ProblemTagBackfillMi
 export function knowledgeMindmapOptionsFromFacts(facts: ProblemTagBackfillMindmapFact[]): KnowledgeMindmapOption[] {
     const byId = new Map(facts.map((fact) => [fact.id, fact]));
     return facts
-        .filter((fact) => fact.mapVisibility === 'public' && fact.tags.some((tag) => tag.trim()))
+        .filter((fact) => fact.mapVisibility === 'public' && fact.parentId !== null && fact.id !== fact.mapRootNodeId && fact.tags.some((tag) => tag.trim()))
         .map((fact) => {
             let label: string;
             let pathError: string | undefined;
             try {
                 label = nodePath(fact, byId)
-                    .map((part) => part.topic)
+                    .map((part, index) => (index === 0 ? fact.mapTitle : part.topic))
                     .join(' / ');
             } catch (error) {
                 // Keep exact tag matching available so the per-problem preview can
@@ -295,33 +347,35 @@ export function previewProblemTagNormalizationFromFacts(
         throw new Error('stored problem knowledgeNodeIds is malformed');
     }
     const byId = new Map(facts.map((fact) => [fact.id, fact]));
-    const knowledgeMapId = String(snapshot.knowledgeMapId || '').trim().toLowerCase();
-    if (!OBJECT_ID.test(knowledgeMapId)) throw new Error('problem knowledgeMapId is missing or malformed');
-    const mapFacts = facts.filter((fact) => fact.mapId === knowledgeMapId);
-    const mapMeta = mapFacts[0];
-    if (
-        !mapMeta ||
-        mapFacts.some(
-            (fact) =>
-                fact.mapTitle !== mapMeta.mapTitle ||
-                fact.mapRootNodeId !== mapMeta.mapRootNodeId ||
-                fact.mapVisibility !== mapMeta.mapVisibility,
-        )
-    ) {
-        throw new Error('problem knowledge map is missing or malformed');
-    }
-    if (mapMeta.mapVisibility !== 'public') {
-        throw new Error(`problem knowledge map is not public: ${knowledgeMapId}`);
-    }
     const tags: string[] = [];
+    const targetMapIds = new Set<string>();
+    let firstMapTitle = '';
     const pathVersion = new Map<string, ProblemTagBackfillMindmapFact>();
     for (const id of selectedNodeIds) {
         const node = byId.get(id);
-        if (!node || node.mapId !== knowledgeMapId || !node.tags.some((tag) => tag.trim())) {
-            throw new Error(`mindmap node is missing, cross-map or not selectable: ${id}`);
+        if (!node || node.parentId === null || node.id === node.mapRootNodeId) {
+            throw new Error(`mindmap node is missing or not selectable: ${id}`);
         }
+        if (node.mapVisibility !== 'public') {
+            throw new Error(`problem knowledge map is not public: ${node.mapId}`);
+        }
+        const mapFacts = facts.filter((fact) => fact.mapId === node.mapId);
+        const mapMeta = mapFacts[0];
+        if (
+            !mapMeta ||
+            mapFacts.some(
+                (fact) =>
+                    fact.mapTitle !== mapMeta.mapTitle ||
+                    fact.mapRootNodeId !== mapMeta.mapRootNodeId ||
+                    fact.mapVisibility !== mapMeta.mapVisibility,
+            )
+        ) {
+            throw new Error('problem knowledge map is missing or malformed');
+        }
+        targetMapIds.add(node.mapId);
+        if (!firstMapTitle) firstMapTitle = mapMeta.mapTitle;
         for (const part of nodePath(node, byId)) {
-            if (part.mapId !== knowledgeMapId) throw new Error(`mindmap path crosses maps: ${id}`);
+            if (part.mapId !== node.mapId) throw new Error(`mindmap path crosses maps: ${id}`);
             pathVersion.set(part.id, part);
             for (const rawTag of part.tags) {
                 const tag = rawTag.trim();
@@ -330,7 +384,7 @@ export function previewProblemTagNormalizationFromFacts(
         }
     }
     const mindmapPathVersion = [...pathVersion.values()]
-        .map(({ id, parentId, topic, updatedAt }) => ({ id, parentId, topic, updatedAt }))
+        .map(({ id, mapId, parentId, topic, updatedAt }) => ({ id, mapId, parentId, topic, updatedAt }))
         .sort((left, right) => left.id.localeCompare(right.id));
     return computeProgrammingTagNormalizationPreview({
         domainId: snapshot.domainId,
@@ -338,10 +392,9 @@ export function previewProblemTagNormalizationFromFacts(
         problemKind: snapshot.nonTagFacts?.problemKindPresent ? snapshot.nonTagFacts.problemKind : undefined,
         structureRevision: snapshot.structureRevisionPresent ? Number(snapshot.structureRevision) : null,
         currentTags: snapshot.tag,
-        currentKnowledgeMapId: knowledgeMapId,
         currentKnowledgeNodeIds,
-        targetKnowledgeMapId: knowledgeMapId,
-        knowledgeMapTitle: mapMeta.mapTitle,
+        targetKnowledgeMapIds: [...targetMapIds].sort(),
+        knowledgeMapTitle: firstMapTitle,
         selectedNodeIds,
         knowledgeTags: tags,
         mindmapPathVersion,

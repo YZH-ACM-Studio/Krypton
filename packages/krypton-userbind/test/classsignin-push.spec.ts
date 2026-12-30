@@ -40,6 +40,8 @@ describe('ClassSignin group push & scheduler re-entrancy', () => {
     let storeMod: typeof import('../src/classsignin/store');
     let syncMod: typeof import('../src/classsignin/sync-engine');
     let schedulerMod: typeof import('../src/classsignin/scheduler');
+    let modelMod: typeof import('../src/model');
+    let bindingMod: typeof import('../src/binding');
 
     const sysSettings = new Map<string, unknown>();
     let previousHydro: unknown;
@@ -67,6 +69,9 @@ describe('ClassSignin group push & scheduler re-entrancy', () => {
             ...framework,
             db,
             ObjectId,
+            DocumentModel: { coll: db.collection('document') },
+            MessageModel: { FLAG_UNREAD: 1, FLAG_I18N: 16, send: async () => undefined },
+            PRIV: { PRIV_EDIT_SYSTEM: 1 },
             UserModel: { coll: usersColl },
         };
 
@@ -74,6 +79,12 @@ describe('ClassSignin group push & scheduler re-entrancy', () => {
         const originalLoad = Module._load;
         Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
             if (request === 'hydrooj') return hydroojMock;
+            if (request === 'hydrooj/src/model/record' || String(request).includes('hydrooj/src/model/record')) {
+                return { default: { coll: db.collection('record') }, coll: db.collection('record') };
+            }
+            if (request === './binding-notification' || String(request).replace(/\\/g, '/').endsWith('/binding-notification')) {
+                return { notifyBindingRequest: async () => true };
+            }
             return originalLoad.call(this, request, parent, isMain);
         };
         try {
@@ -82,6 +93,8 @@ describe('ClassSignin group push & scheduler re-entrancy', () => {
             storeMod = require('../src/classsignin/store');
             syncMod = require('../src/classsignin/sync-engine');
             schedulerMod = require('../src/classsignin/scheduler');
+            modelMod = require('../src/model');
+            bindingMod = require('../src/binding');
 
             schoolsColl = dbMod.schoolsColl;
             userGroupsColl = dbMod.userGroupsColl;
@@ -645,6 +658,22 @@ describe('ClassSignin group push & scheduler re-entrancy', () => {
                 );
                 return;
             }
+            if (url.startsWith('/api/integration/v1/changes')) {
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(
+                    JSON.stringify({
+                        schemaVersion: 1,
+                        sourceInstanceId: UUID_INSTANCE,
+                        epoch: '22222222-2222-4222-8222-222222222222',
+                        previousCursor: 'c0',
+                        nextCursor: 'c0',
+                        highWatermark: '1',
+                        hasMore: false,
+                        changes: [],
+                    }),
+                );
+                return;
+            }
             if (req.method === 'PUT' && url.startsWith('/api/integration/v1/oj-groups/')) {
                 putCalls += 1;
                 const chunks: Buffer[] = [];
@@ -718,6 +747,362 @@ describe('ClassSignin group push & scheduler re-entrancy', () => {
         } finally {
             releaseManifest();
             if (firstSyncPromise) await firstSyncPromise.catch(() => undefined);
+            await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+        }
+    });
+
+    it('serializes concurrent non-coalescing runSyncNow calls and guards lastSyncedRevision against out-of-order push regression (T07-C-01)', async () => {
+        await dbMod.ensureIndexes(true);
+        const schoolId = new ObjectId();
+        await schoolsColl.insertOne({ _id: schoolId, domainId, name: '并发校验学院', createdAt: new Date(), createdBy: 1 });
+        await storeMod.upsertSchoolMapping(domainId, {
+            sourceInstanceId: UUID_INSTANCE,
+            sourceSchoolId: UUID_SCHOOL_1,
+            localSchoolId: schoolId,
+            enabled: true,
+        });
+        const groupId = new ObjectId();
+        await userGroupsColl.insertOne({
+            _id: groupId,
+            domainId,
+            schoolId,
+            name: '并发推组',
+            origin: 'local',
+            syncRevision: 5,
+            lastSyncedRevision: 4,
+            createdAt: new Date(),
+            createdBy: 1,
+        });
+
+        let concurrentManifest = 0;
+        let maxConcurrentManifest = 0;
+        let manifestCalls = 0;
+        let releaseFirstManifest!: () => void;
+        const firstManifestGate = new Promise<void>((resolve) => {
+            releaseFirstManifest = resolve;
+        });
+        let notifyFirstArrived!: () => void;
+        const firstArrived = new Promise<void>((resolve) => {
+            notifyFirstArrived = resolve;
+        });
+
+        let releaseRev5Put!: () => void;
+        const rev5PutGate = new Promise<void>((resolve) => {
+            releaseRev5Put = resolve;
+        });
+        let notifyRev5InFlight!: () => void;
+        const rev5InFlight = new Promise<void>((resolve) => {
+            notifyRev5InFlight = resolve;
+        });
+        let holdRev5Put = false;
+
+        const httpServer = http.createServer(async (req, res) => {
+            const url = req.url || '';
+            if (url.startsWith('/api/integration/v1/snapshot')) {
+                manifestCalls += 1;
+                concurrentManifest += 1;
+                maxConcurrentManifest = Math.max(maxConcurrentManifest, concurrentManifest);
+                if (manifestCalls === 1) {
+                    notifyFirstArrived();
+                    await firstManifestGate;
+                }
+                concurrentManifest -= 1;
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(
+                    JSON.stringify({
+                        schemaVersion: 1,
+                        sourceInstanceId: UUID_INSTANCE,
+                        epoch: '22222222-2222-4222-8222-222222222222',
+                        snapshotId: '88888888-8888-4888-8888-888888888802',
+                        scopeSchoolIds: [UUID_SCHOOL_1],
+                        createdAt: '2026-12-01T00:00:00.000Z',
+                        expiresAt: '2026-12-02T00:00:00.000Z',
+                        resumeCursor: 'c0',
+                        pages: [],
+                        counts: { student: 0, group: 0, course: 0, roster: 0 },
+                    }),
+                );
+                return;
+            }
+            if (url.startsWith('/api/integration/v1/changes')) {
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(
+                    JSON.stringify({
+                        schemaVersion: 1,
+                        sourceInstanceId: UUID_INSTANCE,
+                        epoch: '22222222-2222-4222-8222-222222222222',
+                        previousCursor: 'c0',
+                        nextCursor: 'c0',
+                        highWatermark: '1',
+                        hasMore: false,
+                        changes: [],
+                    }),
+                );
+                return;
+            }
+            if (req.method === 'PUT' && url.startsWith('/api/integration/v1/oj-groups/')) {
+                const chunks: Buffer[] = [];
+                req.on('data', (c: Buffer) => chunks.push(c));
+                req.on('end', async () => {
+                    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                    if (holdRev5Put && body.revision === 5) {
+                        notifyRev5InFlight();
+                        await rev5PutGate;
+                    }
+                    res.writeHead(200, { 'content-type': 'application/json' });
+                    res.end(
+                        JSON.stringify({
+                            groupId: UUID_EXT_GROUP,
+                            externalGroupId: body.externalGroupId,
+                            revision: body.revision,
+                            stale: false,
+                            archived: body.archived,
+                            appliedCount: body.memberSourceStudentIds.length,
+                            unresolvedStudentIds: [],
+                        }),
+                    );
+                });
+                return;
+            }
+            res.writeHead(404);
+            res.end('{}');
+        });
+
+        await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+        const port = (httpServer.address() as { port: number }).port;
+        try {
+            sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.mode, 'enabled');
+            sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.pushEnabled, true);
+            sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.baseUrl, `http://127.0.0.1:${port}`);
+            sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.pullToken, 'pull_secret_token_32_bytes_minimum_xx');
+            sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.pushToken, 'push_secret_token_32_bytes_minimum_xx');
+
+            // 1. Fire 3 concurrent non-coalescing runSyncNow calls: all must run serially (maxConcurrentManifest === 1)
+            const p1 = schedulerMod.runSyncNow(domainId, { forceFullSnapshot: true });
+            await firstArrived;
+            const p2 = schedulerMod.runSyncNow(domainId, { forceFullSnapshot: true });
+            const p3 = schedulerMod.runSyncNow(domainId, { forceFullSnapshot: true });
+            releaseFirstManifest();
+            const results = await Promise.all([p1, p2, p3]);
+            expect(results.every((r) => r.status === 'completed')).to.equal(true);
+            expect(manifestCalls).to.equal(3);
+            expect(maxConcurrentManifest).to.equal(1);
+
+            // 2. Interleave slow rev-5 push with faster rev-6 push: rev-5 completion must NOT regress lastSyncedRevision 6 -> 5
+            holdRev5Put = true;
+            await userGroupsColl.updateOne({ _id: groupId }, { $set: { syncRevision: 5, lastSyncedRevision: 4, lastSyncStatus: 'pending' } });
+            const client5 = new clientMod.ClassSigninClient({
+                baseUrl: `http://127.0.0.1:${port}`,
+                pullToken: 'pull_secret_token_32_bytes_minimum_xx',
+                pushToken: 'push_secret_token_32_bytes_minimum_xx',
+            });
+            const rev5Promise = syncMod.pushChangedGroupsForDomain(domainId, { client: client5, groupId });
+            await rev5InFlight;
+
+            await userGroupsColl.updateOne({ _id: groupId }, { $set: { syncRevision: 6, lastSyncStatus: 'pending' } });
+            const client6 = new clientMod.ClassSigninClient({
+                baseUrl: `http://127.0.0.1:${port}`,
+                pullToken: 'pull_secret_token_32_bytes_minimum_xx',
+                pushToken: 'push_secret_token_32_bytes_minimum_xx',
+            });
+            const rev6Direct = await (async () => {
+                // Simulate direct rev-6 push completing while rev-5 HTTP PUT is still in flight
+                await client6.pushOjGroup(groupId.toHexString(), {
+                    schemaVersion: 1,
+                    externalSourceInstance: UUID_INSTANCE,
+                    externalGroupId: groupId.toHexString(),
+                    schoolId: UUID_SCHOOL_1,
+                    name: '并发推组',
+                    archived: false,
+                    revision: 6,
+                    memberSourceStudentIds: [],
+                    skippedLocalCount: 0,
+                });
+                await userGroupsColl.updateOne(
+                    { _id: groupId, domainId },
+                    { $set: { lastSyncedRevision: 6, lastSyncStatus: 'synced', lastSyncedAt: new Date() } },
+                );
+                return true;
+            })();
+            expect(rev6Direct).to.equal(true);
+
+            releaseRev5Put();
+            await rev5Promise;
+            const afterGroup = await userGroupsColl.findOne({ _id: groupId });
+            expect(afterGroup?.lastSyncedRevision).to.equal(6);
+            expect(afterGroup?.lastSyncStatus).to.equal('synced');
+        } finally {
+            releaseFirstManifest();
+            releaseRev5Put();
+            await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+        }
+    });
+
+    it('bumps syncRevision and defers initial createUserGroup push until bind/join/export/reconcile attach members (T01-B-03 / T07B-07)', async () => {
+        await dbMod.ensureIndexes(true);
+        const schoolId = new ObjectId();
+        await schoolsColl.insertOne({ _id: schoolId, domainId, name: '推组成员学院', createdAt: new Date(), createdBy: 1 });
+        await storeMod.upsertSchoolMapping(domainId, {
+            sourceInstanceId: UUID_INSTANCE,
+            sourceSchoolId: UUID_SCHOOL_1,
+            localSchoolId: schoolId,
+            enabled: true,
+        });
+
+        const pushedPayloads: Array<{ externalGroupId: string; revision: number; memberSourceStudentIds: string[] }> = [];
+        const httpServer = http.createServer((req, res) => {
+            if (req.method === 'PUT' && (req.url || '').startsWith('/api/integration/v1/oj-groups/')) {
+                const chunks: Buffer[] = [];
+                req.on('data', (c: Buffer) => chunks.push(c));
+                req.on('end', () => {
+                    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                    pushedPayloads.push({
+                        externalGroupId: body.externalGroupId,
+                        revision: body.revision,
+                        memberSourceStudentIds: body.memberSourceStudentIds,
+                    });
+                    res.writeHead(200, { 'content-type': 'application/json' });
+                    res.end(
+                        JSON.stringify({
+                            groupId: UUID_EXT_GROUP,
+                            externalGroupId: body.externalGroupId,
+                            revision: body.revision,
+                            stale: false,
+                            archived: body.archived,
+                            appliedCount: body.memberSourceStudentIds.length,
+                            unresolvedStudentIds: [],
+                        }),
+                    );
+                });
+                return;
+            }
+            res.writeHead(404);
+            res.end('{}');
+        });
+        await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+        const port = (httpServer.address() as { port: number }).port;
+        try {
+            sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.mode, 'enabled');
+            sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.pushEnabled, true);
+            sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.baseUrl, `http://127.0.0.1:${port}`);
+            sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.pullToken, 'pull_secret_token_32_bytes_minimum_xx');
+            sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.pushToken, 'push_secret_token_32_bytes_minimum_xx');
+
+            const stu1: StudentRecord = {
+                _id: new ObjectId(),
+                domainId,
+                schoolId,
+                studentId: '202408001',
+                realName: '推一生',
+                groupIds: [],
+                boundUserId: 801,
+                boundAt: new Date(),
+                enrollmentYear: 2024,
+                createdAt: new Date(),
+                createdBy: 1,
+                sourceBinding: {
+                    sourceSystem: 'classsignin',
+                    sourceInstanceId: UUID_INSTANCE,
+                    sourceStudentId: UUID_STU_1,
+                    sourceSchoolId: UUID_SCHOOL_1,
+                    sourceRevision: '1',
+                    sourceDisabled: false,
+                    sourceArchived: false,
+                    syncedAt: new Date(),
+                },
+            };
+            const stu2: StudentRecord = {
+                ...stu1,
+                _id: new ObjectId(),
+                studentId: '202408002',
+                realName: '推二生',
+                boundUserId: null,
+                boundAt: null,
+                sourceBinding: {
+                    ...stu1.sourceBinding!,
+                    sourceStudentId: UUID_STU_2,
+                },
+            };
+            await studentsColl.insertMany([stu1, stu2]);
+            await usersColl.insertMany([{ _id: 801 }, { _id: 802 }]);
+
+            // 1. Existing already-synced local group G: joinUserGroup & bindMatchedStudent(extraGroupId) must bump syncRevision > 1
+            sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.pushEnabled, false);
+            const syncedLocal = await modelMod.createUserGroup(domainId, schoolId, '已同步本地组', 1, new ObjectId(), { deferPush: true });
+            await userGroupsColl.updateOne(
+                { _id: syncedLocal._id },
+                { $set: { syncRevision: 1, lastSyncedRevision: 1, lastSyncStatus: 'synced' } },
+            );
+
+            await bindingMod.joinUserGroup(801, stu1, syncedLocal._id);
+            expect((await userGroupsColl.findOne({ _id: syncedLocal._id }))?.syncRevision).to.equal(2);
+
+            await bindingMod.bindMatchedStudent(stu2, 802, syncedLocal._id);
+            expect((await userGroupsColl.findOne({ _id: syncedLocal._id }))?.syncRevision).to.equal(3);
+
+            sysSettings.set(storeMod.CLASSSIGNIN_SETTING_KEYS.pushEnabled, true);
+            const pushExisting = await syncMod.pushChangedGroupsForDomain(domainId);
+            expect(pushExisting.pushed).to.equal(1);
+            expect(pushedPayloads.at(-1)?.memberSourceStudentIds).to.have.members([UUID_STU_1, UUID_STU_2]);
+
+            // 2. createGroupFromBoundUsers must NOT prematurely push empty rev-1 before members are attached
+            pushedPayloads.length = 0;
+            const exported = await modelMod.createGroupFromBoundUsers(
+                domainId,
+                '任务导出组',
+                1,
+                [{ userId: 801, username: 'u801' }],
+                { taskId: 'task-1' },
+                async () => undefined,
+            );
+            const exportedDeadline = Date.now() + 2000;
+            while (Date.now() < exportedDeadline) {
+                const g = await userGroupsColl.findOne({ _id: exported.group._id });
+                if (g?.lastSyncedRevision === 1 && pushedPayloads.some((p) => p.externalGroupId === exported.group._id.toHexString())) break;
+                await new Promise((r) => setTimeout(r, 20));
+            }
+            expect(pushedPayloads.filter((p) => p.externalGroupId === exported.group._id.toHexString())).to.deep.equal([
+                {
+                    externalGroupId: exported.group._id.toHexString(),
+                    revision: 1,
+                    memberSourceStudentIds: [UUID_STU_1],
+                },
+            ]);
+
+            // 3. reconcilePlannedGroupFromBoundUsers must bump & push after crash-repairing an empty synced group
+            const plannedId = new ObjectId();
+            await modelMod.createUserGroup(domainId, schoolId, '崩溃修复组', 1, plannedId, { deferPush: true });
+            await userGroupsColl.updateOne(
+                { _id: plannedId },
+                { $set: { syncRevision: 1, lastSyncedRevision: 1, lastSyncStatus: 'synced' } },
+            );
+            pushedPayloads.length = 0;
+            const reconciled = await modelMod.reconcilePlannedGroupFromBoundUsers(
+                domainId,
+                plannedId,
+                schoolId,
+                '崩溃修复组',
+                1,
+                [{ userId: 801, username: 'u801' }],
+                { taskId: 'task-2', plannedGroupId: plannedId },
+                async () => undefined,
+            );
+            expect(reconciled.status).to.equal('repaired_existing');
+            expect((await userGroupsColl.findOne({ _id: plannedId }))?.syncRevision).to.equal(2);
+            const repairedDeadline = Date.now() + 2000;
+            while (Date.now() < repairedDeadline) {
+                const g = await userGroupsColl.findOne({ _id: plannedId });
+                if (g?.lastSyncedRevision === 2 && pushedPayloads.some((p) => p.externalGroupId === plannedId.toHexString())) break;
+                await new Promise((r) => setTimeout(r, 20));
+            }
+            expect(pushedPayloads.filter((p) => p.externalGroupId === plannedId.toHexString())).to.deep.equal([
+                {
+                    externalGroupId: plannedId.toHexString(),
+                    revision: 2,
+                    memberSourceStudentIds: [UUID_STU_1],
+                },
+            ]);
+        } finally {
             await new Promise<void>((resolve) => httpServer.close(() => resolve()));
         }
     });

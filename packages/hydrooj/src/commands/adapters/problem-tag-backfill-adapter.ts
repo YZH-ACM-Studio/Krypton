@@ -61,16 +61,16 @@ export default class HydroProblemTagBackfillAdapter implements ProblemTagBackfil
     private readonly actorByDomain = new Map<string, any>();
 
     private async loadMindmapFacts() {
-        const [rows, maps] = await Promise.all([
-            db
-                .collection<Record<string, any>>('mindmap.nodes')
-                .find({}, { projection: { _id: 1, mapId: 1, parentId: 1, topic: 1, tags: 1, updatedAt: 1 } })
-                .toArray(),
-            db
-                .collection<Record<string, any>>('mindmap.maps')
-                .find({}, { projection: { _id: 1, title: 1, rootNodeId: 1, visibility: 1 } })
-                .toArray(),
-        ]);
+        const maps = await db
+            .collection<Record<string, any>>('mindmap.maps')
+            .find({ kind: 'public' }, { projection: { _id: 1, title: 1, rootNodeId: 1, kind: 1, publicVisibility: 1 } })
+            .toArray();
+        const rows = maps.length
+            ? await db
+                  .collection<Record<string, any>>('mindmap.nodes')
+                  .find({ mapId: { $in: maps.map((map) => map._id) } }, { projection: { _id: 1, mapId: 1, parentId: 1, topic: 1, tags: 1, updatedAt: 1 } })
+                  .toArray()
+            : [];
         return normalizeProblemTagBackfillMindmapRows(rows, maps);
     }
 
@@ -117,9 +117,7 @@ export default class HydroProblemTagBackfillAdapter implements ProblemTagBackfil
             problemKind: snapshot.nonTagFacts.problemKindPresent ? snapshot.nonTagFacts.problemKind : undefined,
             structureRevision: snapshot.structureRevisionPresent ? Number(snapshot.structureRevision) : undefined,
             currentTags: snapshot.tag,
-            currentKnowledgeMapId: snapshot.knowledgeMapId,
             currentKnowledgeNodeIds: snapshot.knowledgeNodeIdsPresent ? snapshot.knowledgeNodeIds : [],
-            targetKnowledgeMapId: snapshot.knowledgeMapId,
             selectedNodeIds,
         });
     }
@@ -149,7 +147,7 @@ export default class HydroProblemTagBackfillAdapter implements ProblemTagBackfil
         const nodeIds = Array.isArray(current.knowledgeNodeIds) ? current.knowledgeNodeIds.map(String).sort() : [];
         return (
             current.nonTagFingerprint === entry.snapshot.nonTagFingerprint &&
-            String(current.knowledgeMapId || '') === String(entry.snapshot.knowledgeMapId || '') &&
+            (current.knowledgeMapId == null || current.knowledgeMapId === '') &&
             current.structureRevisionPresent &&
             current.structureRevision === entry.expectedStructureRevisionAfterApply &&
             isDeepStrictEqual(current.tag, entry.nextTags) &&
@@ -289,10 +287,9 @@ export default class HydroProblemTagBackfillAdapter implements ProblemTagBackfil
                         claim,
                         {
                             tag: preview.nextTags,
-                            knowledgeMapId: preview.knowledgeMapId,
                             knowledgeNodeIds: preview.selectedNodeIds,
                         } as any,
-                        {},
+                        { knowledgeMapId: '' },
                         'tag',
                         {
                             ...(current.structureRevisionPresent

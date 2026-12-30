@@ -1976,6 +1976,34 @@ async function examView(handler: Handler, domainId: string, tid: ObjectId, tdoc:
     return (await ensureExamModeAccess(handler, domainId, tid, tdoc)).view;
 }
 
+function resolveClientRoundForExamMode(
+    tdoc: any,
+    tsdoc: any,
+    examControl: StudentExamControlProjection | null | undefined,
+    previewMode: boolean,
+    isAdminBypass: boolean,
+): { id: string; mode: 'regular' | 'supplement' } | null {
+    if (previewMode || isAdminBypass) return null;
+    if (storedSetConfigOrNull(tdoc) !== null) {
+        if (examControl?.roundId && (examControl.roundState === 'open' || examControl.entryStage === 'supplement_answering')) {
+            return {
+                id: examControl.roundId,
+                mode: examControl.entryStage === 'supplement_answering' ? 'supplement' : 'regular',
+            };
+        }
+        return null;
+    }
+    if (tdoc?.rule === 'exam') {
+        if ((examControl && examControl.roundState !== 'open')
+            || !isExamPaperStarted(tsdoc)
+            || isExamPaperFinalized(tsdoc)
+            || isExamDraftsClearing(tsdoc)) return null;
+        const roundId = legacyExamRoundId(tsdoc);
+        return roundId ? { id: roundId, mode: 'regular' } : null;
+    }
+    return null;
+}
+
 async function decorateExamMode(
     handler: Handler,
     tdoc: any,
@@ -2024,6 +2052,7 @@ async function decorateExamMode(
         ctx.examControl = resolvedExamControl;
         if (resolvedExamControl.effectiveDeadlineAt) ctx.endAt = resolvedExamControl.effectiveDeadlineAt;
     }
+    ctx.clientRound = resolveClientRoundForExamMode(tdoc, tsdoc, resolvedExamControl, previewMode, isAdminBypass);
     ctx.student = await resolveExamModeStudent(handler, tdoc.domainId);
     ctx.switchContests = handler.request?.json === true || section === 'print'
         ? []

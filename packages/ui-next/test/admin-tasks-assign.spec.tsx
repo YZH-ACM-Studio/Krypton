@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap.tsx';
@@ -1313,5 +1313,137 @@ describe('task.1: admin tasks assign page search, multi-source preview, capacity
 
     expect(screen.getByRole('link', { name: '编辑任务' })).toHaveAttribute('href', `/d/cauc/admin/tasks/${taskId}/edit`);
     expect(screen.getByRole('link', { name: /返回列表/ })).toHaveAttribute('href', '/d/cauc/admin/tasks');
+  });
+
+  it('switches group_membership target picker between userGroups and schools and clears stale targetId on scope change', async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap('admin_tasks_edit.html', {
+          task: makeTask({
+            access: { type: 'public' },
+            graph: {
+              nodes: [
+                { id: 'start', type: 'start', position: { x: 0, y: 0 } },
+                {
+                  id: 'gm1',
+                  type: 'task',
+                  position: { x: 0, y: 100 },
+                  presetId: 'group_membership',
+                  name: '归属检查',
+                  params: { scope: 'user_group', targetId: groupA1 },
+                },
+                { id: 'end', type: 'end', position: { x: 0, y: 200 } },
+              ],
+              edges: [
+                { id: 'e1', from: 'start', to: 'gm1' },
+                { id: 'e2', from: 'gm1', to: 'end' },
+              ],
+            },
+          }),
+          isEdit: true,
+          presets: [
+            {
+              id: 'group_membership',
+              name: '属于指定 user_group / school',
+              category: 'condition',
+              description: '用户当前是指定 user_group 或 school 的成员',
+              params: [
+                {
+                  name: 'scope',
+                  type: 'select',
+                  label: '范围',
+                  required: true,
+                  default: 'user_group',
+                  options: [
+                    { value: 'user_group', label: 'User Group' },
+                    { value: 'school', label: 'School' },
+                  ],
+                },
+                { name: 'targetId', type: 'user_group', label: '目标', required: true },
+              ],
+            },
+          ],
+          schools: [{ _id: schoolA, name: '一中' }],
+          userGroups: [{ _id: groupA1, schoolId: schoolA, name: '一中集训一班' }],
+          contests: [],
+          homeworks: [],
+          trainings: [],
+        })}
+      >
+        <AdminTasksEditPage />
+      </BootstrapProvider>,
+    );
+
+    const graphInput = () => container.querySelector('input[name="graph"]') as HTMLInputElement;
+    const nodeEl = document.querySelector('.react-flow__node[data-id="gm1"]');
+    expect(nodeEl).not.toBeNull();
+    fireEvent.click(nodeEl!);
+
+    const heading = await screen.findByText('编辑任务点');
+    const sidebar = () => heading.closest('aside')!;
+    const scopeTrigger = () => within(sidebar()).getAllByRole('combobox')[0];
+    const targetTrigger = () => within(sidebar()).getAllByRole('combobox')[1];
+    expect(targetTrigger()).toHaveTextContent('一中集训一班');
+
+    await user.click(scopeTrigger());
+    await user.click(await screen.findByRole('option', { name: 'School' }));
+
+    const afterSchoolGraph = JSON.parse(graphInput().value);
+    const gmAfterSchool = afterSchoolGraph.nodes.find((n: { id: string }) => n.id === 'gm1');
+    expect(gmAfterSchool.params.scope).toBe('school');
+    expect(gmAfterSchool.params.targetId).toBe('');
+
+    await user.click(targetTrigger());
+    expect(await screen.findByRole('option', { name: '一中' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: '一中集训一班' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('option', { name: '一中' }));
+
+    const withSchoolGraph = JSON.parse(graphInput().value);
+    expect(withSchoolGraph.nodes.find((n: { id: string }) => n.id === 'gm1').params.targetId).toBe(schoolA);
+
+    await user.click(scopeTrigger());
+    await user.click(await screen.findByRole('option', { name: 'User Group' }));
+    const afterGroupGraph = JSON.parse(graphInput().value);
+    expect(afterGroupGraph.nodes.find((n: { id: string }) => n.id === 'gm1').params).toEqual({
+      scope: 'user_group',
+      targetId: '',
+    });
+  });
+
+  it('clears stale accessTargetId when switching access tabs between user_group and school', async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap('admin_tasks_edit.html', {
+          task: makeTask({
+            access: { type: 'user_group', targetId: groupA1 },
+          }),
+          isEdit: true,
+          presets: [],
+          schools: [{ _id: schoolA, name: '一中' }],
+          userGroups: [{ _id: groupA1, schoolId: schoolA, name: '一中集训一班' }],
+          contests: [],
+          homeworks: [],
+          trainings: [],
+        })}
+      >
+        <AdminTasksEditPage />
+      </BootstrapProvider>,
+    );
+
+    const accessInput = () => container.querySelector('input[name="access"]') as HTMLInputElement;
+    expect(JSON.parse(accessInput().value)).toEqual({ type: 'user_group', targetId: groupA1 });
+
+    await user.click(screen.getByRole('tab', { name: '学校' }));
+    expect(JSON.parse(accessInput().value)).toEqual({ type: 'school', targetId: '' });
+
+    const accessPanel = screen.getByText('可见范围').closest('section') ?? screen.getByText('选择学校').parentElement!.parentElement!;
+    await user.click(within(accessPanel).getByRole('combobox'));
+    await user.click(await screen.findByRole('option', { name: '一中' }));
+    expect(JSON.parse(accessInput().value)).toEqual({ type: 'school', targetId: schoolA });
+
+    await user.click(screen.getByRole('tab', { name: '用户组' }));
+    expect(JSON.parse(accessInput().value)).toEqual({ type: 'user_group', targetId: '' });
   });
 });

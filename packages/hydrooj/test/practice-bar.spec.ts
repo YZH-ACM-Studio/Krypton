@@ -288,6 +288,12 @@ const problemApi = {
     canEditProblemTags() {
         return false;
     },
+    canEditProblemMetadata() {
+        return false;
+    },
+    canManageProblemCollaborators() {
+        return false;
+    },
     canManageProblemContributions() {
         return false;
     },
@@ -592,9 +598,11 @@ function handlerStub(request: string): unknown {
     if (request === '../model/practice-integrity-access') return practiceAccessStub;
     if (request === '../model/contextual-completion') return contextualStub;
     if (request === '../model/problem-set-access') return problemSetAccessStub;
+    if (request === '../model/problem-access') return { __esModule: true, canViewProblemData: () => false };
     if (request === '../model/discussion') return discussionStub;
     if (request === '../model/solution') return solutionStub;
     if (request === '../model/record') return recordStub;
+    if (request === '../model/virtual-account') return { __esModule: true, async getVirtualAccountByUid() { return null; } };
     if (request === '../model/builtin') return null;
     if (request === './problem-reference') return problemReferenceStub;
     if (request === '../lib/problem-attachment') return throwingModule(request);
@@ -605,6 +613,8 @@ function handlerStub(request: string): unknown {
     return null;
 }
 
+const busPath = require.resolve('../src/service/bus.ts');
+const dbPath = require.resolve('../src/service/db.ts');
 const problemPath = require.resolve('../src/handler/problem.ts');
 const trainingPath = require.resolve('../src/handler/training.ts');
 const originalLoad = Module._load;
@@ -612,6 +622,37 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
     if (parent?.filename === problemPath || parent?.filename === trainingPath) {
         const stub = handlerStub(request);
         if (stub) return stub;
+    }
+    if (typeof request === 'string') {
+        try {
+            const resolved = require.resolve(request, { paths: [parent?.filename ? require('path').dirname(parent.filename) : __dirname] });
+            if (resolved === busPath) {
+                return { parallel: async () => undefined, emit: () => undefined, on: () => () => undefined, once: () => undefined };
+            }
+            if (resolved === dbPath) {
+                return {
+                    collection: () => ({
+                        createIndex: async () => undefined,
+                        findOne: async () => null,
+                        find() {
+                    return {
+                        project() {
+                            return this;
+                        },
+                        sort() {
+                            return this;
+                        },
+                        async toArray() {
+                            return [];
+                        },
+                    };
+                },
+                    }),
+                };
+            }
+        } catch {
+            // keep default loader
+        }
     }
     return originalLoad.call(this, request, parent, isMain);
 };
@@ -831,6 +872,57 @@ describe('practice bar payload', { concurrency: false }, () => {
                 doneCount: completed,
                 totalCount: total,
             });
+        });
+
+        it('exposes canManage=true, canDelete=false for manager collaborators and canDelete=true for owners on TrainingDetailHandler.get (#57:T07-D-09)', async () => {
+            const teachCollab = require('../src/model/teach-collaborator.ts') as typeof import('../src/model/teach-collaborator');
+            const collabRow = {
+                _id: new ObjectId(),
+                domainId: DOMAIN,
+                docType: 40,
+                docId: TRAINING_ID,
+                uid: 42,
+                capabilities: ['view_set', 'edit_content', 'view_roster'],
+                active: true,
+            };
+            teachCollab.setTeachCollaboratorCollectionForTest({
+                async findOne(filter: Record<string, unknown>) {
+                    if (filter.uid === 42 && String(filter.docId) === String(TRAINING_ID)) return collabRow;
+                    return null;
+                },
+                find() {
+                    return {
+                        project() {
+                            return this;
+                        },
+                        sort() {
+                            return this;
+                        },
+                        async toArray() {
+                            return [];
+                        },
+                    };
+                },
+            } as never);
+            try {
+                const collabDetail = await openTraining();
+                expect(collabDetail.response.body.canManage).to.equal(true);
+                expect(collabDetail.response.body.canDelete).to.equal(false);
+
+                const { PERM } = require('../src/model/builtin.ts') as typeof import('../src/model/builtin');
+                const ownerHandler = bindContext(new TrainingDetailHandler());
+                ownerHandler.user = {
+                    ...actor(),
+                    _id: 7,
+                    hasPerm: (...perms: bigint[]) => perms.includes(PERM.PERM_EDIT_TRAINING_SELF),
+                    own: (doc) => doc.owner === 7,
+                };
+                await ownerHandler.get('forged', TRAINING_ID);
+                expect(ownerHandler.response.body.canManage).to.equal(true);
+                expect(ownerHandler.response.body.canDelete).to.equal(true);
+            } finally {
+                teachCollab.setTeachCollaboratorCollectionForTest(null);
+            }
         });
     });
 });

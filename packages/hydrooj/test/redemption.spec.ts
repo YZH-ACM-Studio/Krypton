@@ -465,6 +465,135 @@ describe('P3.6 redemption codes', () => {
             expect(error.name).to.equal('ForbiddenError');
         }
     });
+
+    it('resets stageId to 0 when editing an unfrozen problem_set_stage batch to problem_set or course (#57:T07-D-08)', async () => {
+        const redemption = service();
+        const created = await redemption.createBatch({
+            domainId,
+            user: actor(),
+            targetKind: 'problem_set_stage',
+            targetId: setId,
+            stageId: 1,
+            kind: 'single',
+            allowedGroupIds: ['g1', 'g2'],
+            manualCodes: ['StageReset1'],
+        });
+        expect(created.batch.stageId).to.equal(1);
+
+        const edited = await redemption.editBatch({
+            domainId,
+            user: actor(),
+            batchId: created.batch._id,
+            targetKind: 'problem_set',
+            targetId: setId,
+        });
+        expect(edited.batch.targetKind).to.equal('problem_set');
+        expect(edited.batch.stageId).to.equal(0);
+
+        // Handler postEdit clears allowedGroupIds when empty string is explicitly submitted on unfrozen batch,
+        // while preserving allowedGroupIds when omitted from body.
+        const Module = require('module');
+        const serverPath = require.resolve('../src/service/server.ts');
+        const busPath = require.resolve('../src/service/bus.ts');
+        const oplogPath = require.resolve('../src/model/oplog.ts');
+        const handlerPath = require.resolve('../src/handler/redemption.ts');
+        const { Types } = require('@hydrooj/framework/validator') as typeof import('@hydrooj/framework/validator');
+        const decorators = require('@hydrooj/framework/decorators') as typeof import('@hydrooj/framework/decorators');
+        class StubHandler {
+            domain: any;
+            user: any;
+            request: any;
+            response: any;
+            checkPerm() {}
+            checkPriv() {}
+            back() {}
+            url() { return ''; }
+        }
+        const serverStub = {
+            __esModule: true,
+            Handler: StubHandler,
+            ...decorators,
+            Types,
+        };
+        const beforeKeys = new Set(Object.keys(require.cache));
+        const cacheSnap = new Map<string, NodeModule | undefined>();
+        for (const p of [handlerPath, serverPath, busPath, oplogPath]) {
+            cacheSnap.set(p, require.cache[p]);
+            delete require.cache[p];
+        }
+        const origLoad = Module._load;
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (typeof request === 'string') {
+                try {
+                    const resolved = Module._resolveFilename(request, parent, isMain);
+                    if (resolved === serverPath) return serverStub;
+                    if (resolved === busPath) return { parallel: async () => undefined, emit: () => undefined, on: () => () => undefined, once: () => () => undefined };
+                    if (resolved === oplogPath) return { log: async () => undefined };
+                } catch {
+                    // ignore
+                }
+            }
+            return origLoad.call(this, request, parent, isMain);
+        };
+        let ManageHandler!: any;
+        try {
+            const handlerMod = require(handlerPath) as {
+                apply: (ctx: { Route: (name: string, path: string, ctor: any) => void }) => Promise<void> | void;
+            };
+            const routeMap: Record<string, any> = {};
+            void handlerMod.apply({
+                Route(name, _path, ctor) {
+                    routeMap[name] = ctor;
+                },
+            });
+            ManageHandler = routeMap.manage_redemption_codes;
+        } finally {
+            Module._load = origLoad;
+            for (const key of Object.keys(require.cache)) {
+                if (!beforeKeys.has(key)) delete require.cache[key];
+            }
+            for (const [p, snap] of cacheSnap) {
+                if (snap) require.cache[p] = snap;
+                else delete require.cache[p];
+            }
+        }
+        const { redemptionService: singleton } = require('../src/model/redemption.ts') as typeof import('../src/model/redemption');
+        const originalEdit = singleton.editBatch;
+        const receivedInputs: Array<Record<string, unknown>> = [];
+        singleton.editBatch = (async (input: any) => {
+            receivedInputs.push(input);
+            return edited;
+        }) as typeof singleton.editBatch;
+        try {
+            const makeManage = (body: Record<string, unknown>) => {
+                const instance = new ManageHandler();
+                instance.domain = { _id: domainId };
+                instance.user = actor();
+                instance.request = { body, headers: {} };
+                instance.response = { addHeader: () => undefined, body: {} };
+                return instance;
+            };
+            await makeManage({ batchId: created.batch._id, targetKind: 'problem_set', allowedGroupIds: '' }).postEdit(
+                domainId,
+                created.batch._id,
+                undefined,
+                'problem_set',
+                undefined,
+                undefined,
+                undefined,
+            );
+            expect(receivedInputs[0]?.allowedGroupIds).to.deep.equal([]);
+
+            await makeManage({ batchId: created.batch._id, note: 'only note' }).postEdit(
+                domainId,
+                created.batch._id,
+                'only note',
+            );
+            expect(receivedInputs[1]?.allowedGroupIds).to.equal(undefined);
+        } finally {
+            singleton.editBatch = originalEdit;
+        }
+    });
 });
 
 async function expectReject(work: Promise<unknown>) {

@@ -16,12 +16,9 @@ import system from '../model/system';
 import * as training from '../model/training';
 import { Handler, param, post, Types } from '../service/server';
 import { assertCourseAccessible, canManageCourse, isCourseHidden } from '../lib/course-access';
-import {
-    assertCourseFileRoom,
-    chapterFileStoragePath,
-    isPptxFilename,
-} from '../lib/course-chapter-file';
+import { assertCourseFileRoom, chapterFileStoragePath, isPptxFilename } from '../lib/course-chapter-file';
 import { isCourseKind } from '../lib/training-kind';
+import { updateCourseFieldWithoutUpsert } from './course-video';
 import type { FileInfo } from '@hydrooj/common/types';
 import type { TrainingDoc, TrainingNode } from '../interface';
 
@@ -91,27 +88,49 @@ class CourseChapterFilesHandler extends Handler {
     @post('filename', Types.Filename)
     async postUploadFile(_domainId: string, tid: ObjectId, chapterId: number, filename: string) {
         const node = chapterNode(this.tdoc, chapterId);
-        const current = node.files || [];
-        const previous = current.find((item) => item.name === filename);
+        const initialCurrent = node.files || [];
+        const initialPrevious = initialCurrent.find((item) => item.name === filename);
         const upload = this.request.files?.file;
         if (!upload) throw new ValidationError('file');
         assertCourseFileRoom(this.tdoc.files, this.tdoc.dag, {
             size: upload.size,
-            replacing: Boolean(previous),
-            replacedSize: previous?.size || 0,
+            replacing: Boolean(initialPrevious),
+            replacedSize: initialPrevious?.size || 0,
         }, courseFileLimits());
         const target = chapterFileStoragePath(this.domainId, String(tid), chapterId, filename);
-        await storage.put(target, upload.filepath, this.user._id);
-        const meta = await storage.getMeta(target);
-        if (!meta) throw new FileUploadError();
-        const payload: FileInfo = {
-            _id: filename,
-            name: filename,
-            ...pickFileMeta(meta),
-        };
-        const files = current.filter((item) => item.name !== filename).concat(payload);
-        const dag = replaceChapterFiles(this.tdoc.dag, chapterId, files);
-        await training.edit(this.domainId, tid, { dag });
+        let uploaded = false;
+        let payload!: FileInfo;
+        try {
+            await storage.put(target, upload.filepath, this.user._id);
+            uploaded = true;
+            const meta = await storage.getMeta(target);
+            if (!meta) throw new FileUploadError();
+            payload = {
+                _id: filename,
+                name: filename,
+                ...pickFileMeta(meta),
+            };
+            await updateCourseFieldWithoutUpsert(this, this.domainId, tid, 'dag', (latestTdoc) => {
+                const latestNode = chapterNode(latestTdoc, chapterId);
+                const current = latestNode.files || [];
+                const previous = current.find((item) => item.name === filename);
+                assertCourseFileRoom(latestTdoc.files, latestTdoc.dag, {
+                    size: upload.size,
+                    replacing: Boolean(previous),
+                    replacedSize: previous?.size || 0,
+                }, courseFileLimits());
+                const files = current.filter((item) => item.name !== filename).concat(payload);
+                return {
+                    value: replaceChapterFiles(latestTdoc.dag, chapterId, files),
+                    result: undefined,
+                };
+            });
+        } catch (error) {
+            if (uploaded) {
+                await storage.del([target], this.user._id).catch(() => undefined);
+            }
+            throw error;
+        }
         await oplog.log(this, 'course.chapter.file.upload', { tid, chapterId, filename, size: payload.size });
         this.response.body = { file: payload };
     }
@@ -120,21 +139,25 @@ class CourseChapterFilesHandler extends Handler {
     @param('chapterId', Types.PositiveInt)
     @post('files', Types.ArrayOf(Types.Filename))
     async postDeleteFiles(_domainId: string, tid: ObjectId, chapterId: number, files: string[]) {
-        const node = chapterNode(this.tdoc, chapterId);
-        const current = node.files || [];
-        for (const filename of files) {
-            if (!current.some((item) => item.name === filename)) throw new NotFoundError(localizedErrorText`file`);
-        }
+        await updateCourseFieldWithoutUpsert(this, this.domainId, tid, 'dag', (latestTdoc) => {
+            const node = chapterNode(latestTdoc, chapterId);
+            const current = node.files || [];
+            for (const filename of files) {
+                if (!current.some((item) => item.name === filename)) throw new NotFoundError(localizedErrorText`file`);
+            }
+            return {
+                value: replaceChapterFiles(
+                    latestTdoc.dag,
+                    chapterId,
+                    current.filter((item) => !files.includes(item.name)),
+                ),
+                result: undefined,
+            };
+        });
         await storage.del(
             files.map((filename) => chapterFileStoragePath(this.domainId, String(tid), chapterId, filename)),
             this.user._id,
         );
-        const dag = replaceChapterFiles(
-            this.tdoc.dag,
-            chapterId,
-            current.filter((item) => !files.includes(item.name)),
-        );
-        await training.edit(this.domainId, tid, { dag });
         await oplog.log(this, 'course.chapter.file.delete', { tid, chapterId, files });
         this.response.body = { deleted: files };
     }

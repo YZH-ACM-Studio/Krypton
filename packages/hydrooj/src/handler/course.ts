@@ -91,6 +91,7 @@ import {
     removedChapterFilePaths,
 } from '../lib/course-chapter-file';
 import { registerCourseChapterFileRoutes, sendInlineFile } from './course-chapter-file';
+import { updateCourseFieldWithoutUpsert } from './course-video';
 import { computePrerequisiteClosure, ProblemSetStageGraphError } from '../lib/problem-set-stage';
 import { canManageProblemSet, problemSetAccessService } from '../model/problem-set-access';
 import { getVisibleReferencedProblems, normalizeProblemDocIds } from './problem-reference';
@@ -1399,6 +1400,7 @@ interface CollectCourseQueryModule {
     ) => Promise<unknown>;
     existsByCourse?: (domainId: string, courseId: ObjectId) => Promise<boolean>;
     existsRequiringCourseExam?: (domainId: string, courseId: ObjectId) => Promise<boolean>;
+    listReferencedChapterIdsByCourse?: (domainId: string, courseId: ObjectId | string) => Promise<unknown>;
 }
 
 function isNodeModuleNotFound(error: unknown): boolean {
@@ -1420,6 +1422,15 @@ function loadCollectCourseQuery(): CollectCourseQueryModule | null {
     }
     const collect = global.Hydro?.model && (global.Hydro.model as { collect?: CollectCourseQueryModule }).collect;
     return collect || null;
+}
+
+function loadDirectCollectCourseQuery(): CollectCourseQueryModule | null {
+    try {
+        return require('@hydrooj/krypton-collect/src/course-query') as CollectCourseQueryModule;
+    } catch (error) {
+        if (!isNodeModuleNotFound(error)) throw error;
+        return null;
+    }
 }
 
 function asCourseCollectRequestView(value: unknown, index: number): CourseCollectRequestView {
@@ -1514,7 +1525,7 @@ class CourseDetailHandler extends Handler {
                       activeView === 'overview' && allTids.length
                           ? contest
                                 .getMulti(domainId, { docId: { $in: allTids } })
-                                .project({ docId: 1, title: 1, rule: 1, beginAt: 1, endAt: 1, hidden: 1 })
+                                .project({ docId: 1, title: 1, rule: 1, beginAt: 1, endAt: 1, hidden: 1, 'setConfig.purpose': 1 })
                                 .toArray()
                           : [],
                   ])
@@ -1548,7 +1559,9 @@ class CourseDetailHandler extends Handler {
         const videoProgressByKey = new Map(videoProgressDocs.map((doc) => [`${doc.videoId}:${doc.contentRevision}`, doc] as const));
         const canDownloadFiles = this.user.hasPriv(PRIV.PRIV_USER_PROFILE);
         const cdict: Record<string, any> = {};
-        for (const c of ctdocs) cdict[String(c.docId)] = c;
+        for (const c of ctdocs) {
+            if (canManage || c.hidden !== true) cdict[String(c.docId)] = c;
+        }
         // 逐章节进度（线性，无先修）。
         const donePids = new Set<number>();
         for (const pid in psdict) {
@@ -1648,7 +1661,18 @@ class CourseDetailHandler extends Handler {
                           term: tdoc.term || '',
                           courseGroupIds: tdoc.courseGroupIds || [],
                       }
-                    : tdoc,
+                    : canManage
+                      ? tdoc
+                      : {
+                            _id: tdoc._id,
+                            docId: tdoc.docId,
+                            kind: tdoc.kind,
+                            title: tdoc.title,
+                            ...(tdoc.term !== undefined ? { term: tdoc.term } : {}),
+                            ...(tdoc.content !== undefined ? { content: tdoc.content } : {}),
+                            ...(tdoc.courseGroupIds ? { courseGroupIds: tdoc.courseGroupIds } : {}),
+                            ...(tdoc.courseExam ? { courseExam: tdoc.courseExam } : {}),
+                        },
             chapters,
             pdict,
             psdict,
@@ -2480,16 +2504,28 @@ class CourseEditHandler extends Handler {
             protectedChapterIds.add(fresh.courseExam.chapterId);
         }
         const collect = loadCollectCourseQuery();
-        const listByCourse = collect?.listByCourse;
-        if (typeof listByCourse !== 'function') {
-            logger.error('Course chapter generate cannot read collect references domain=%s tid=%s', domainId, tid);
-            throw new TypeError(`collect course query is unavailable domain=${domainId} tid=${tid}`);
-        }
-        const listed = await listByCourse(domainId, tid, { includeDraft: true, viewer: this.user });
-        if (!Array.isArray(listed)) throw new TypeError('listByCourse must return an array');
-        for (const [index, item] of listed.entries()) {
-            const view = asCourseCollectRequestView(item, index);
-            if (view.chapterId !== null) protectedChapterIds.add(view.chapterId);
+        const directCollect =
+            typeof collect?.listReferencedChapterIdsByCourse === 'function' ? collect : loadDirectCollectCourseQuery();
+        if (typeof directCollect?.listReferencedChapterIdsByCourse === 'function') {
+            const referenced = await directCollect.listReferencedChapterIdsByCourse(domainId, tid);
+            if (!Array.isArray(referenced)) throw new TypeError('listReferencedChapterIdsByCourse must return an array');
+            for (const chapterId of referenced) {
+                if (typeof chapterId === 'number' && Number.isSafeInteger(chapterId)) {
+                    protectedChapterIds.add(chapterId);
+                }
+            }
+        } else {
+            const listByCourse = collect?.listByCourse;
+            if (typeof listByCourse !== 'function') {
+                logger.error('Course chapter generate cannot read collect references domain=%s tid=%s', domainId, tid);
+                throw new TypeError(`collect course query is unavailable domain=${domainId} tid=${tid}`);
+            }
+            const listed = await listByCourse(domainId, tid, { includeDraft: true, viewer: this.user });
+            if (!Array.isArray(listed)) throw new TypeError('listByCourse must return an array');
+            for (const [index, item] of listed.entries()) {
+                const view = asCourseCollectRequestView(item, index);
+                if (view.chapterId !== null) protectedChapterIds.add(view.chapterId);
+            }
         }
         let result;
         try {
@@ -2619,26 +2655,51 @@ class CourseFilesHandler extends Handler {
     @param('tid', Types.ObjectId)
     @post('filename', Types.Filename)
     async postUploadFile(_domainId: string, tid: ObjectId, filename: string) {
-        const files = this.tdoc.files || [];
-        const previous = files.find((item) => item.name === filename);
+        const initialFiles = this.tdoc.files || [];
+        const initialPrevious = initialFiles.find((item) => item.name === filename);
         const file = this.request.files?.file;
         if (!file) throw new ValidationError('file');
-        assertCourseFileRoom(files, this.tdoc.dag, {
-            size: file.size,
-            replacing: Boolean(previous),
-            replacedSize: previous?.size || 0,
-        }, {
+        const limits = {
             count: system.get('limit.contest_files'),
             size: system.get('limit.contest_files_size'),
-        });
+        };
+        assertCourseFileRoom(initialFiles, this.tdoc.dag, {
+            size: file.size,
+            replacing: Boolean(initialPrevious),
+            replacedSize: initialPrevious?.size || 0,
+        }, limits);
         const target = `${courseFilePrefix(this.domainId, tid)}${filename}`;
-        await storage.put(target, file.filepath, this.user._id);
-        const meta = await storage.getMeta(target);
-        if (!meta) throw new FileUploadError();
-        const payload = { _id: filename, name: filename, ...pick(meta, ['size', 'lastModified', 'etag']) };
-        await training.edit(this.domainId, tid, {
-            files: files.filter((item) => item.name !== filename).concat(payload),
-        });
+        let uploaded = false;
+        let payload!: Record<string, unknown> & { _id: string; name: string; size: number };
+        try {
+            await storage.put(target, file.filepath, this.user._id);
+            uploaded = true;
+            const meta = await storage.getMeta(target);
+            if (!meta) throw new FileUploadError();
+            payload = { _id: filename, name: filename, ...pick(meta, ['size', 'lastModified', 'etag']) } as Record<string, unknown> & {
+                _id: string;
+                name: string;
+                size: number;
+            };
+            await updateCourseFieldWithoutUpsert(this, this.domainId, tid, 'files', (latestTdoc) => {
+                const current = latestTdoc.files || [];
+                const previous = current.find((item) => item.name === filename);
+                assertCourseFileRoom(current, latestTdoc.dag, {
+                    size: file.size,
+                    replacing: Boolean(previous),
+                    replacedSize: previous?.size || 0,
+                }, limits);
+                return {
+                    value: current.filter((item) => item.name !== filename).concat(payload as any),
+                    result: undefined,
+                };
+            });
+        } catch (error) {
+            if (uploaded) {
+                await storage.del([target], this.user._id).catch(() => undefined);
+            }
+            throw error;
+        }
         await oplog.log(this, 'course.file.upload', { tid, filename, size: payload.size });
         this.response.body = { file: payload };
     }
@@ -2646,16 +2707,17 @@ class CourseFilesHandler extends Handler {
     @param('tid', Types.ObjectId)
     @post('files', Types.ArrayOf(Types.Filename))
     async postDeleteFiles(_domainId: string, tid: ObjectId, files: string[]) {
-        for (const filename of files) listedCourseFile(this.tdoc, filename);
-        await Promise.all([
-            storage.del(
-                files.map((filename) => `${courseFilePrefix(this.domainId, tid)}${filename}`),
-                this.user._id,
-            ),
-            training.edit(this.domainId, tid, {
-                files: (this.tdoc.files || []).filter((item) => !files.includes(item.name)),
-            }),
-        ]);
+        await updateCourseFieldWithoutUpsert(this, this.domainId, tid, 'files', (latestTdoc) => {
+            for (const filename of files) listedCourseFile(latestTdoc, filename);
+            return {
+                value: (latestTdoc.files || []).filter((item) => !files.includes(item.name)),
+                result: undefined,
+            };
+        });
+        await storage.del(
+            files.map((filename) => `${courseFilePrefix(this.domainId, tid)}${filename}`),
+            this.user._id,
+        );
         await oplog.log(this, 'course.file.delete', { tid, files });
         this.response.body = { deleted: files };
     }

@@ -4,7 +4,7 @@ import { context, SpanStatusCode, trace } from '@opentelemetry/api';
 import { CompilableSource, FileInfo, JudgeMeta, JudgeResultBody, STATUS, TestCase } from '@hydrooj/common';
 import { sourceLanguageIds } from '@hydrooj/common/cases';
 import { findFileSync, fs } from '@hydrooj/utils';
-import readCases from './cases';
+import readCases, { strictestDetail } from './cases';
 import checkers from './checkers';
 import compile from './compile';
 import { getConfig } from './config';
@@ -254,7 +254,7 @@ export class JudgeTask {
                 // Config-only judges (objective / text program_fill) never read
                 // subtasks, so the authored shape is carried through unnormalized.
                 subtasks: (this.request.config.subtasks || []) as unknown as ParsedConfig['subtasks'],
-                detail: this.session.config.detail,
+                detail: strictestDetail(this.session.config.detail, this.request.config?.detail) ?? 'full',
             } as ParsedConfig;
         } else {
             this.folder = await this.cacheOpen(this.source, this.data);
@@ -267,8 +267,8 @@ export class JudgeTask {
             this.config = await readCases(
                 this.folder,
                 {
-                    detail: this.session.config.detail,
                     ...this.request.config,
+                    detail: strictestDetail(this.session.config.detail, this.request.config?.detail) ?? 'full',
                 },
                 {
                     next: this.next,

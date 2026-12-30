@@ -67,6 +67,7 @@ interface EditCall {
     description: unknown;
     pin: unknown;
     dag: StageNode[];
+    files?: unknown;
 }
 
 interface TrainingEditor {
@@ -212,7 +213,11 @@ const trainingApi = {
             description: set.description,
             pin: set.pin,
             dag: Array.isArray(set.dag) ? (set.dag as StageNode[]) : [],
+            files: set.files,
         });
+        if (currentTraining && Array.isArray(set.files)) {
+            (currentTraining as unknown as { files?: unknown[] }).files = set.files;
+        }
     },
     async get(readDomain: string, tid: ObjectId) {
         if (readDomain !== domainId || !currentTraining || String(currentTraining.docId) !== String(tid)) {
@@ -232,6 +237,33 @@ const documentApi = {
     TYPE_PROBLEM: 10,
     getMulti(_readDomain: string, _docType: number, query: unknown) {
         return problemCursor(readDocIds(query));
+    },
+};
+
+const storageCalls: Array<{ op: 'put' | 'del'; path: string | string[] }> = [];
+const storageFiles = new Map<string, { size: number; lastModified: Date; etag: string }>();
+let limitContestFiles = 0;
+let limitContestFilesSize = 0;
+
+const storageApi = {
+    async put(target: string, _filepath: string) {
+        storageCalls.push({ op: 'put', path: target });
+        storageFiles.set(target, { size: 120, lastModified: new Date('2026-10-18T00:00:00Z'), etag: 'etag-1' });
+    },
+    async getMeta(target: string) {
+        return storageFiles.get(target) ?? null;
+    },
+    async del(paths: string[] | string) {
+        storageCalls.push({ op: 'del', path: paths });
+        for (const p of Array.isArray(paths) ? paths : [paths]) storageFiles.delete(p);
+    },
+};
+
+const systemApi = {
+    get(key: string) {
+        if (key === 'limit.contest_files') return limitContestFiles;
+        if (key === 'limit.contest_files_size') return limitContestFilesSize;
+        return 0;
     },
 };
 
@@ -262,13 +294,19 @@ function trainingStub(request: string): unknown | undefined {
     if (request === '../model/contextual-completion') return { __esModule: true, contextualCompletionService: {} };
     if (request === '../model/oplog') return { __esModule: true, async log() { return undefined; } };
     if (request === '../model/practice-integrity') return { __esModule: true, practiceIntegrityService: { getLatestPublished: async () => null } };
-    if (request === '../model/storage') return { __esModule: true, default: {} };
-    if (request === '../model/system') return { __esModule: true, default: { get: () => 0 } };
+    if (request === '../model/storage') return { __esModule: true, default: storageApi };
+    if (request === '../model/system') return { __esModule: true, default: systemApi };
     if (request === '../model/user') return { __esModule: true, default: { getListForRender: async () => ({ 10: { uname: 'user-10' } }) } };
     if (request === '../service/server') {
         return {
             __esModule: true,
-            Handler: class Handler {},
+            Handler: class Handler {
+                redirected?: boolean;
+
+                back() {
+                    this.redirected = true;
+                }
+            },
             param,
             post: postParam,
             Types,
@@ -409,6 +447,10 @@ beforeEach(() => {
         { docId: trueFalseDocId, pid: 'T4', title: '判断', problemKind: 'true_false' },
     ];
     currentTraining = null;
+    storageCalls.length = 0;
+    storageFiles.clear();
+    limitContestFiles = 0;
+    limitContestFilesSize = 0;
 });
 
 after(() => {
@@ -653,5 +695,69 @@ describe('training edit handler', () => {
         }));
         expect(diamond, failureDetail(diamond)).to.equal(undefined);
         expect(addCalls.length).to.equal(1);
+    });
+});
+
+describe('TrainingFilesHandler upload filename & null-files guard (#37:T07-C-03 & #57:T07-D-01)', () => {
+    it('falls back to originalFilename when filename is omitted, overwrites without duplicate, and handles undefined files on delete', async () => {
+        const { NotFoundError } = requireFromTest('../src/error.ts') as typeof import('../src/error');
+        limitContestFiles = 5;
+        limitContestFilesSize = 10_000;
+        const FilesHandler = routes.get('training_files');
+        if (!FilesHandler) throw new TypeError('training_files handler missing');
+
+        currentTraining = {
+            docId: keptId,
+            kind: 'problem_set',
+            owner: ownerUid,
+            pin: 0,
+            title: '课件练习',
+            content: '',
+            description: '',
+            dag: [stage()],
+        };
+
+        const makeFilesHandler = (originalFilename: string, size = 120) => {
+            const h = new FilesHandler() as TrainingEditor & {
+                request: Record<string, unknown>;
+                postUploadFile: (domainId: string, tid: ObjectId, filename?: string) => Promise<void>;
+                postDeleteFiles: (domainId: string, tid: ObjectId, files: string[]) => Promise<void>;
+            };
+            h.user = makeUser();
+            h.domain = { _id: domainId };
+            h.response = {};
+            h.request = {
+                files: {
+                    file: { originalFilename, filepath: '/tmp/slides.pdf', size },
+                },
+            };
+            h.checkPerm = () => undefined;
+            h.checkPriv = () => undefined;
+            return h;
+        };
+
+        const hDeleteMissing = makeFilesHandler('slides.pdf');
+        await hDeleteMissing.prepare({ domainId, tid: keptId.toHexString() });
+        const deleteErr = await capture(hDeleteMissing.postDeleteFiles(domainId, keptId, ['slides.pdf']));
+        expect(deleteErr).to.be.instanceOf(NotFoundError);
+
+        const h1 = makeFilesHandler('slides.pdf', 120);
+        await h1.prepare({ domainId, tid: keptId.toHexString() });
+        await h1.postUploadFile(domainId, keptId, undefined);
+        expect(storageCalls[0]).to.deep.equal({
+            op: 'put',
+            path: `training/${domainId}/${keptId.toHexString()}/slides.pdf`,
+        });
+        expect((editCalls[0]?.files as Array<{ _id: string; name: string }>)?.[0]).to.include({
+            _id: 'slides.pdf',
+            name: 'slides.pdf',
+        });
+
+        // Re-uploading same filename replaces rather than duplicating
+        const h2 = makeFilesHandler('slides.pdf', 120);
+        await h2.prepare({ domainId, tid: keptId.toHexString() });
+        await h2.postUploadFile(domainId, keptId, 'slides.pdf');
+        const storedAfterSecond = (currentTraining as unknown as { files?: Array<{ name: string }> }).files;
+        expect(storedAfterSecond?.map((f) => f.name)).to.deep.equal(['slides.pdf']);
     });
 });

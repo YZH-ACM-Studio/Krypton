@@ -44,6 +44,7 @@ import {
     ProblemModel,
     requireAuthToken,
     resolveStaffSchoolScope,
+    TrainingModel,
     Types,
     UserModel,
     ValidationError,
@@ -107,6 +108,8 @@ import type {
 import { emptyTaskGraph } from './types';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
+
+const STATS_FILTER_STATUSES = new Set(['pending', 'qualified', 'admitted', 'completed']);
 
 async function loadTaskDirectoryCatalog(domainId: string): Promise<{ schools: unknown[]; userGroups: unknown[] }> {
     const [schools, userGroups] = await Promise.all([
@@ -392,6 +395,13 @@ async function assertTaskGroupsForSave(
     access: TaskAccess,
     graph: TaskGraph,
 ): Promise<void> {
+    if (access?.type === 'school') {
+        const schools = (await userBindModel.listSchools(domainId)) as Array<{ _id: ObjectId }>;
+        const targetHex = access.targetId.toHexString();
+        if (!schools.some((school) => objectIdHex(school?._id).trim().toLowerCase() === targetHex)) {
+            throw new ValidationError('access', null, localizedErrorText`所选学校不存在或不属于当前域`);
+        }
+    }
     const nextAccess = access?.type === 'user_group' ? [access.targetId] : [];
     const nextGraph = graphUserGroupIds(graph, true);
     if (!nextAccess.length && !nextGraph.length) return;
@@ -441,6 +451,17 @@ async function taskEditorUserGroups(domainId: string, actor: TaskGroupActor, tas
     return selected;
 }
 
+function requireSchoolId(field: string, value: unknown): ObjectId {
+    if (value instanceof ObjectId) return value;
+    const hex = hexStringOf(value);
+    if (hex !== null) return requireSchoolId(field, hex);
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (/^[0-9a-fA-F]{24}$/.test(trimmed)) return new ObjectId(trimmed);
+    }
+    throw new ValidationError(field, null, localizedErrorText`学校参数无效`);
+}
+
 function parseTaskAccessJson(json: string): TaskAccess {
     if (!json) return { type: 'public' };
     let parsed: any;
@@ -452,8 +473,8 @@ function parseTaskAccessJson(json: string): TaskAccess {
     if (parsed?.type === 'user_group') {
         return { type: 'user_group', targetId: requireGroupId('access', parsed.targetId) };
     }
-    if (parsed?.type === 'school' && parsed.targetId) {
-        return { type: 'school', targetId: new ObjectId(String(parsed.targetId)) };
+    if (parsed?.type === 'school') {
+        return { type: 'school', targetId: requireSchoolId('access', parsed.targetId) };
     }
     if (parsed?.type === 'grade' && Array.isArray(parsed.years)) {
         const years = parsed.years.map((y: any) => +y).filter((y: number) => Number.isInteger(y) && y >= 1900 && y <= 2099);
@@ -939,6 +960,10 @@ export class AdminTasksEditHandler extends Handler {
         // Bootstrap small-cardinality picker sources so the right-side editor
         // can use dropdowns (no manual ObjectId entry). Problems are too many
         // to bootstrap — see admin_tasks_api_problems for autocomplete.
+        const problemSetClause =
+            typeof TrainingModel?.problemSetKindClause === 'function'
+                ? TrainingModel.problemSetKindClause()
+                : { $or: [{ kind: { $exists: false } }, { kind: null }, { kind: { $in: ['training', 'problem_set'] } }] };
         const [{ schools, userGroups: directoryGroups }, contestDocs, homeworkDocs, trainingDocs, tagOptions] = await Promise.all([
             loadTaskDirectoryCatalog(authoritativeDomainId),
             DocumentModel.coll
@@ -948,13 +973,20 @@ export class AdminTasksEditHandler extends Handler {
                 .limit(500)
                 .toArray(),
             DocumentModel.coll
-                .find({ domainId: authoritativeDomainId, docType: DocumentModel.TYPE_CONTEST, rule: 'homework' })
+                .find({
+                    domainId: authoritativeDomainId,
+                    docType: DocumentModel.TYPE_CONTEST,
+                    $or: [
+                        { 'setConfig.purpose': 'homework' },
+                        { setConfig: { $exists: false }, rule: 'homework' },
+                    ],
+                })
                 .project({ docId: 1, title: 1, beginAt: 1 })
                 .sort({ beginAt: -1 })
                 .limit(500)
                 .toArray(),
             DocumentModel.coll
-                .find({ domainId: authoritativeDomainId, docType: DocumentModel.TYPE_TRAINING })
+                .find({ domainId: authoritativeDomainId, docType: DocumentModel.TYPE_TRAINING, ...problemSetClause })
                 .project({ docId: 1, title: 1 })
                 .limit(500)
                 .toArray(),
@@ -2911,11 +2943,16 @@ export class AdminTasksStatsHandler extends Handler {
 
     @param('tid', Types.ObjectId)
     @param('format', Types.String, true)
-    async get({ domainId }: { domainId: string }, tid: ObjectId, format = '') {
+    @param('status', Types.String, true)
+    async get({ domainId }: { domainId: string }, tid: ObjectId, format = '', status = '') {
         const task = await taskModel.getTask(domainId, tid);
         if (!task) throw taskNotFound();
         if (!canModifyTask(this.user as any, task)) {
             throw taskNotFound();
+        }
+        const normalizedStatus = (status || '').trim();
+        if (normalizedStatus && !STATS_FILTER_STATUSES.has(normalizedStatus)) {
+            throw new ValidationError('status', null, localizedErrorText`状态筛选参数无效`);
         }
         const { assignments: fresh } = await loadAssignmentsWithProgress(
             domainId,
@@ -2926,8 +2963,9 @@ export class AdminTasksStatsHandler extends Handler {
         const [udict, studentByUid] = await Promise.all([UserModel.getList(domainId, uids), userBindModel.findStudentsByUserIds(domainId, uids)]);
         const taskNodes = task.graph.nodes.filter((n) => n.type === 'task');
         if (format === 'csv') {
+            const exportRows = normalizedStatus ? fresh.filter((a) => a.status === normalizedStatus) : fresh;
             const csv = buildTaskStatsCsv(
-                fresh.map((a) => {
+                exportRows.map((a) => {
                     const completedNodes = taskNodes.filter((n) => a.progress?.[n.id]?.completed).length;
                     const u = udict[a.userId];
                     const student = studentByUid[String(a.userId)];

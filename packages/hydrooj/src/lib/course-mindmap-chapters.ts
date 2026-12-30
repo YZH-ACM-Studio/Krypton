@@ -200,7 +200,14 @@ function sectionHasTeacherContent(section: TrainingSection): boolean {
 }
 
 function chapterHasTeacherContent(chapter: TrainingNode): boolean {
-    if (chapter.videos?.length || chapter.pids?.length || chapter.tids?.length || chapter.problemSetId || chapter.stageIds?.length) return true;
+    if (
+        chapter.videos?.length
+        || chapter.files?.length
+        || chapter.pids?.length
+        || chapter.tids?.length
+        || chapter.problemSetId
+        || chapter.stageIds?.length
+    ) return true;
     if (chapter.requireNids?.length) return true;
     const current = chapter.content || '';
     const stored = chapter.sourceMindmapBody || '';
@@ -228,6 +235,7 @@ function cloneChapter(chapter: TrainingNode): TrainingNode {
         pids: [...chapter.pids],
         requireNids: [...(chapter.requireNids || [])],
         ...(chapter.videos ? { videos: chapter.videos.map((video) => ({ ...video })) } : {}),
+        ...(chapter.files ? { files: chapter.files.map((file) => ({ ...file })) } : {}),
         ...(chapter.tids ? { tids: [...chapter.tids] } : {}),
         ...(chapter.stageIds ? { stageIds: [...chapter.stageIds] } : {}),
         ...(chapter.sections ? { sections: chapter.sections.map(cloneSection) } : {}),

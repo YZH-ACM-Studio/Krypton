@@ -61,14 +61,14 @@ export class ReadonlyProblemTagBackfillAdapter implements ProblemTagBackfillPlan
     }
 
     private async loadMindmapFacts(): Promise<ProblemTagBackfillMindmapFact[]> {
-        const [rows, maps] = await Promise.all([
-            this.collection('mindmap.nodes')
-                .find({}, { projection: { _id: 1, mapId: 1, parentId: 1, topic: 1, tags: 1, updatedAt: 1 } })
-                .toArray(),
-            this.collection('mindmap.maps')
-                .find({}, { projection: { _id: 1, title: 1, rootNodeId: 1, visibility: 1 } })
-                .toArray(),
-        ]);
+        const maps = await this.collection('mindmap.maps')
+            .find({ kind: 'public' }, { projection: { _id: 1, title: 1, rootNodeId: 1, kind: 1, publicVisibility: 1 } })
+            .toArray();
+        const rows = maps.length
+            ? await this.collection('mindmap.nodes')
+                  .find({ mapId: { $in: maps.map((map) => map._id) } }, { projection: { _id: 1, mapId: 1, parentId: 1, topic: 1, tags: 1, updatedAt: 1 } })
+                  .toArray()
+            : [];
         return normalizeProblemTagBackfillMindmapRows(rows, maps);
     }
 

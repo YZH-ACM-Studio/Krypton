@@ -303,6 +303,7 @@ class TrainingDetailHandler extends Handler {
             integrityControlled: !!publishedIntegrity,
             access,
             canManage: practiceAccess.canEditContent,
+            canDelete: practiceAccess.canDelete,
             canViewRoster: practiceAccess.canViewRoster || this.user.hasPerm(PERM.PERM_USERBIND_MANAGE_STUDENTS),
         };
         this.response.body.tdoc.description = this.response.body.tdoc.description
@@ -481,7 +482,8 @@ export class TrainingFilesHandler extends Handler {
     tdoc: TrainingDoc;
 
     @param('tid', Types.ObjectId)
-    async prepare(domainId: string, tid: ObjectId) {
+    async prepare(_domainId: string, tid: ObjectId) {
+        const domainId = String(this.domain?._id);
         this.tdoc = await training.get(domainId, tid);
         assertProblemSet(this.tdoc);
         const access = await resolveTeachCapabilities(domainId, this.user, 'practice', this.tdoc);
@@ -492,7 +494,8 @@ export class TrainingFilesHandler extends Handler {
     }
 
     @param('tid', Types.ObjectId)
-    async get(domainId: string, tid: ObjectId) {
+    async get(_domainId: string, tid: ObjectId) {
+        const domainId = String(this.domain?._id);
         const tsdoc = await training.getStatus(domainId, this.tdoc.docId, this.user._id);
         const publishedIntegrity = await practiceIntegrityService.getLatestPublished(domainId, 'problemSet', this.tdoc.docId);
         const contextualProgress = publishedIntegrity
@@ -514,34 +517,49 @@ export class TrainingFilesHandler extends Handler {
 
     @param('tid', Types.ObjectId)
     @post('filename', Types.Filename, true)
-    async postUploadFile(domainId: string, tid: ObjectId, filename: string) {
-        if ((this.tdoc.files?.length || 0) >= system.get('limit.contest_files')) {
-            throw new FileLimitExceededError('count');
-        }
+    async postUploadFile(_domainId: string, tid: ObjectId, filename?: string) {
+        const domainId = String(this.domain?._id);
+        const files = this.tdoc.files || [];
         const file = this.request.files?.file;
         if (!file) throw new ValidationError('file');
-        const size = Math.sum((this.tdoc.files || []).map((i) => i.size)) + file.size;
+        let targetName = filename;
+        if (!targetName) {
+            const raw = typeof file.originalFilename === 'string' ? file.originalFilename : '';
+            if (!raw || !Types.Filename[1](raw)) throw new ValidationError('filename');
+            targetName = Types.Filename[0](raw);
+        }
+        const previous = files.find((i) => i.name === targetName);
+        if (!previous && files.length >= system.get('limit.contest_files')) {
+            throw new FileLimitExceededError('count');
+        }
+        const size = Math.sum(files.map((i) => i.size || 0)) - (previous?.size || 0) + file.size;
         if (size >= system.get('limit.contest_files_size')) {
             throw new FileLimitExceededError('size');
         }
-        await storage.put(`training/${domainId}/${tid}/${filename}`, file.filepath, this.user._id);
-        const meta = await storage.getMeta(`training/${domainId}/${tid}/${filename}`);
-        const payload = { _id: filename, name: filename, ...pick(meta, ['size', 'lastModified', 'etag']) };
+        const target = `training/${domainId}/${tid}/${targetName}`;
+        await storage.put(target, file.filepath, this.user._id);
+        const meta = await storage.getMeta(target);
         if (!meta) throw new FileUploadError();
-        await training.edit(domainId, tid, { files: [...(this.tdoc.files || []), payload] });
+        const payload = { _id: targetName, name: targetName, ...pick(meta, ['size', 'lastModified', 'etag']) };
+        await training.edit(domainId, tid, {
+            files: files.filter((i) => i.name !== targetName).concat(payload),
+        });
         this.back();
     }
 
     @param('tid', Types.ObjectId)
     @post('files', Types.ArrayOf(Types.Filename))
-    async postDeleteFiles(domainId: string, tid: ObjectId, files: string[]) {
-        await Promise.all([
-            storage.del(
-                files.map((t) => `training/${domainId}/${tid}/${t}`),
-                this.user._id,
-            ),
-            training.edit(domainId, tid, { files: this.tdoc.files.filter((i) => !files.includes(i.name)) }),
-        ]);
+    async postDeleteFiles(_domainId: string, tid: ObjectId, files: string[]) {
+        const domainId = String(this.domain?._id);
+        const current = this.tdoc.files || [];
+        for (const filename of files) {
+            if (!current.some((i) => i.name === filename)) throw new NotFoundError(localizedErrorText`file`);
+        }
+        await training.edit(domainId, tid, { files: current.filter((i) => !files.includes(i.name)) });
+        await storage.del(
+            files.map((t) => `training/${domainId}/${tid}/${t}`),
+            this.user._id,
+        );
         this.back();
     }
 }

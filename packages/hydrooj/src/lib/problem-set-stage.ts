@@ -114,6 +114,56 @@ function introNodeIsInvalid(node: TrainingNode, doneNids: Set<number> | number[]
     return !new Set(doneNids).isSupersetOf(new Set(node.requireNids));
 }
 
+/**
+ * Orders DAG stages topologically with prerequisites first while preserving original relative order
+ * for independent stages and appending any cyclic legacy stages at the end.
+ */
+export function orderDagNodesTopologically(dag: readonly TrainingNode[]): TrainingNode[] {
+    if (dag.length <= 1) return [...dag];
+    const indexById = new Map<number, number>();
+    for (let i = 0; i < dag.length; i++) {
+        if (!indexById.has(dag[i]._id)) indexById.set(dag[i]._id, i);
+    }
+    const inDegree = Array.from({ length: dag.length }, () => 0);
+    const dependents: number[][] = Array.from({ length: dag.length }, () => []);
+    for (let i = 0; i < dag.length; i++) {
+        const seenDeps = new Set<number>();
+        for (const reqId of dag[i].requireNids || []) {
+            const depIndex = indexById.get(reqId);
+            if (depIndex === undefined || depIndex === i || seenDeps.has(depIndex)) continue;
+            seenDeps.add(depIndex);
+            inDegree[i]++;
+            dependents[depIndex].push(i);
+        }
+    }
+    const ready: number[] = [];
+    for (let i = 0; i < dag.length; i++) {
+        if (inDegree[i] === 0) ready.push(i);
+    }
+    const visited = Array.from({ length: dag.length }, () => false);
+    const ordered: TrainingNode[] = [];
+    while (ready.length > 0) {
+        const current = ready.shift()!;
+        visited[current] = true;
+        ordered.push(dag[current]);
+        let added = false;
+        for (const next of dependents[current]) {
+            inDegree[next]--;
+            if (inDegree[next] === 0) {
+                ready.push(next);
+                added = true;
+            }
+        }
+        if (added) ready.sort((a, b) => a - b);
+    }
+    if (ordered.length < dag.length) {
+        for (let i = 0; i < dag.length; i++) {
+            if (!visited[i]) ordered.push(dag[i]);
+        }
+    }
+    return ordered;
+}
+
 /** Student intro dump keeps every published DAG node, including inaccessible titles/pids. */
 export function serializeProblemSetIntro(
     tdoc: Pick<TrainingDoc, 'dag'>,
@@ -138,7 +188,7 @@ export function serializeProblemSetIntro(
     const ndict: Record<number, TrainingNode> = {};
     const doneNids = new Set<number>();
     let completedProblemCount = 0;
-    for (const node of tdoc.dag) {
+    for (const node of orderDagNodesTopologically(tdoc.dag)) {
         ndict[node._id] = node;
         const nodePids = new Set(courseNodePids(node));
         const totalCount = nodePids.size;

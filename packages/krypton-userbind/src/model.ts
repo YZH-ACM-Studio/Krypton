@@ -23,6 +23,7 @@ import {
 import type { ListStudentsFilter } from './student-filter';
 import { buildStudentsMongoFilter, escapeRegexLiteral, listStudentsFromCollection } from './student-filter';
 import { withStudentWrites } from './student-writes';
+import { invalidateUserCacheByUids } from './user-cache';
 import { loadExamRosterUserbindSnapshotWithDependencies } from './exam-roster-source';
 import type {
     BindingRequest,
@@ -227,6 +228,7 @@ export async function writeBoundProfile(record: StudentRecord, uid: number) {
             },
         },
     );
+    await invalidateUserCacheByUids([uid], record.domainId);
 }
 
 // ─── Schools ──────────────────────────────────────────────────────────────
@@ -326,7 +328,7 @@ async function isPushPendingEligible(
     return isSchoolSynced(domainId, group.schoolId);
 }
 
-async function bumpLocalGroupRevision(
+export async function bumpLocalGroupRevision(
     domainId: string,
     group: UserGroup,
     extra: { $set?: Record<string, unknown>; $unset?: Record<string, unknown> } = {},
@@ -356,7 +358,7 @@ export async function createUserGroup(
     name: string,
     createdBy: number,
     groupId = new ObjectId(),
-    options: { ownerUid?: number; syncToClassSignin?: boolean } = {},
+    options: { ownerUid?: number; syncToClassSignin?: boolean; deferPush?: boolean } = {},
 ): Promise<UserGroup> {
     name = name.trim();
     if (!name) throw new ValidationError('name');
@@ -383,7 +385,7 @@ export async function createUserGroup(
         if (e?.code === 11000) throw new ValidationError('name', null, localizedErrorText`Group name already exists in this school`);
         throw e;
     }
-    enqueueGroupPush(domainId, doc._id);
+    if (!options.deferPush) enqueueGroupPush(domainId, doc._id);
     return doc;
 }
 
@@ -448,11 +450,15 @@ export async function reconcilePlannedGroupFromBoundUsers(
             },
             addUserMembership: async (userIds, groupId) => {
                 const result = await UserModel.coll.updateMany({ _id: { $in: userIds } } as any, { $addToSet: { parentUserGroupId: groupId as any } });
+                if (result.matchedCount > 0) await invalidateUserCacheByUids(userIds, domainId);
                 return result.matchedCount;
             },
             countStudentMembership: (targetDomainId, recordIds, groupId) =>
                 studentsColl.countDocuments({ domainId: targetDomainId, _id: { $in: recordIds }, groupIds: groupId }),
             countUserMembership: (userIds, groupId) => UserModel.coll.countDocuments({ _id: { $in: userIds }, parentUserGroupId: groupId } as any),
+            onGroupRepaired: async (targetDomainId, group) => {
+                await bumpLocalGroupRevision(targetDomainId, group);
+            },
             recordSuccess,
             logError: (message, logContext) => console.error(message, logContext),
         },
@@ -473,7 +479,8 @@ export async function createGroupFromBoundUsers(
             const users = await UserModel.coll.find({ _id: { $in: userIds } } as any, { projection: { _id: 1 } }).toArray();
             return users.map((user) => user._id);
         },
-        createGroup: createUserGroup,
+        createGroup: (targetDomainId, schoolId, groupName, actorUid, groupId) =>
+            createUserGroup(targetDomainId, schoolId, groupName, actorUid, groupId, { deferPush: true }),
         addStudentMembership: async (targetDomainId, schoolId, recordIds, userIds, groupId) => {
             const result = await studentsColl.updateMany(
                 {
@@ -488,16 +495,20 @@ export async function createGroupFromBoundUsers(
         },
         addUserMembership: async (userIds, groupId) => {
             const result = await UserModel.coll.updateMany({ _id: { $in: userIds } } as any, { $addToSet: { parentUserGroupId: groupId as any } });
+            if (result.matchedCount > 0) await invalidateUserCacheByUids(userIds, domainId);
             return result.matchedCount;
         },
         countStudentMembership: (targetDomainId, recordIds, groupId) =>
             studentsColl.countDocuments({ domainId: targetDomainId, _id: { $in: recordIds }, groupIds: groupId }),
         countUserMembership: (userIds, groupId) => UserModel.coll.countDocuments({ _id: { $in: userIds }, parentUserGroupId: groupId } as any),
+        onGroupPopulated: async (targetDomainId, group) => {
+            enqueueGroupPush(targetDomainId, group._id);
+        },
         recordSuccess,
         removeStudentMembership: async (targetDomainId, recordIds, groupId) => {
             await studentsColl.updateMany({ domainId: targetDomainId, _id: { $in: recordIds } }, { $pull: { groupIds: groupId } as any });
         },
-        removeUserMembership: removeBoundGroupMembership,
+        removeUserMembership: (userIds, groupId) => removeBoundGroupMembership(userIds, groupId, domainId),
         deleteGroup: async (targetDomainId, groupId) => {
             const result = await userGroupsColl.deleteOne({ domainId: targetDomainId, _id: groupId });
             return result.deletedCount === 1;
@@ -580,15 +591,24 @@ export async function deleteUserGroup(domainId: string, id: ObjectId): Promise<v
     // participantGroupIds. Query raw collections to avoid cross-plugin
     // import cycles.
     const hex = id.toHexString();
-    const [taskRefs, courseRefs, contestRefs, collectRefs] = await Promise.all([
+    const [taskRefs, courseRefs, contestRefs, collectRefs, redemptionRefs] = await Promise.all([
         // $or 保证同一任务的图节点 + 可见范围双引用只计一次。
         db.collection('tasks.tasks' as any).countDocuments({
             domainId,
             $or: [{ 'graph.nodes.params.targetId': hex }, { 'access.type': 'user_group', 'access.targetId': id }],
         }),
-        db.collection('document' as any).countDocuments({ domainId, docType: 40, courseGroupIds: id }),
-        db.collection('document' as any).countDocuments({ domainId, docType: 30, participantGroupIds: id }),
+        db.collection('document' as any).countDocuments({
+            domainId,
+            docType: 40,
+            $or: [{ courseGroupIds: id }, { 'problemSetAudience.groupIds': id }],
+        }),
+        db.collection('document' as any).countDocuments({
+            domainId,
+            docType: 30,
+            $or: [{ participantGroupIds: id }, { 'setConfig.settings.authorization.groups.groupId': hex }],
+        }),
         db.collection('collect.requests' as any).countDocuments({ domainId, groupIds: id }),
+        db.collection('redemption.batches' as any).countDocuments({ domainId, allowedGroupIds: hex }),
     ]);
     if (taskRefs > 0) {
         throw new ValidationError('groupId', null, localizedErrorText`该用户组被 ${taskRefs} 个任务引用（图节点或可见范围），请先在任务中移除`);
@@ -601,6 +621,9 @@ export async function deleteUserGroup(domainId: string, id: ObjectId): Promise<v
     }
     if (collectRefs > 0) {
         throw new ValidationError('groupId', null, localizedErrorText`该用户组被 ${collectRefs} 个文件收集引用，请先在其中移除`);
+    }
+    if (redemptionRefs > 0) {
+        throw new ValidationError('groupId', null, localizedErrorText`该用户组被 ${redemptionRefs} 个兑换码批次引用，请先在其中移除`);
     }
     const lastSyncedRevision = group.lastSyncedRevision ?? 0;
     const syncRev = group.syncRevision ?? 1;
@@ -663,6 +686,7 @@ export async function copyGroupToLocal(
     const created = await createUserGroup(domainId, source.schoolId, targetName, actorUid, new ObjectId(), {
         ownerUid: options.ownerUid,
         syncToClassSignin: options.syncToClassSignin,
+        deferPush: true,
     });
     const members = await studentsColl
         .find({ domainId, schoolId: source.schoolId, groupIds: source._id }, { projection: { _id: 1 } })
@@ -673,6 +697,8 @@ export async function copyGroupToLocal(
             created._id,
             members.map((m) => m._id),
         );
+    } else {
+        enqueueGroupPush(domainId, created._id);
     }
     return (await userGroupsColl.findOne({ domainId, _id: created._id })) ?? created;
 }
@@ -972,6 +998,7 @@ async function attachGroupMembers(group: UserGroup, selected: Pick<StudentRecord
         const uids = members.map((row) => row.boundUserId).filter((uid): uid is number => typeof uid === 'number');
         if (uids.length) {
             await UserModel.coll.updateMany({ _id: { $in: uids } }, { $addToSet: { parentUserGroupId: group._id } });
+            await invalidateUserCacheByUids(uids, group.domainId);
         }
         if (members.length !== matchedCount) {
             throw new ValidationError('student', null, localizedErrorText`学生记录刚刚被修改，请刷新后重试`);
@@ -1371,16 +1398,8 @@ export async function updateStudent(
                 } as any,
                 { $set: { realName: $set.realName } },
             );
-            if (userUpdate.matchedCount > 0 && typeof UserModel._deleteUserCache === 'function') {
-                const updatedUser = await UserModel.coll.findOne(
-                    { _id: doc.boundUserId },
-                    { projection: { _id: 1, uname: 1, mail: 1, unameLower: 1, mailLower: 1 } },
-                );
-                if (updatedUser && typeof updatedUser.uname === 'string' && typeof updatedUser.mail === 'string') {
-                    UserModel._deleteUserCache(updatedUser);
-                } else {
-                    UserModel._deleteUserCache(domainId);
-                }
+            if (userUpdate.matchedCount > 0) {
+                await invalidateUserCacheByUids([doc.boundUserId], domainId);
             }
         }
     });
@@ -1457,9 +1476,10 @@ export async function assignStudentsToGroup(domainId: string, groupId: ObjectId,
     };
 }
 
-async function removeBoundGroupMembership(uids: number[], groupId: ObjectId) {
+async function removeBoundGroupMembership(uids: number[], groupId: ObjectId, domainId?: string) {
     if (!uids.length) return;
     await UserModel.coll.updateMany({ _id: { $in: uids } }, { $pull: { parentUserGroupId: groupId } as any });
+    await invalidateUserCacheByUids(uids, domainId);
 }
 
 export async function removeStudentsFromGroup(domainId: string, groupId: ObjectId, studentRecordIds: ObjectId[]): Promise<void> {
@@ -1473,7 +1493,7 @@ export async function removeStudentsFromGroup(domainId: string, groupId: ObjectI
         modified = res.modifiedCount ?? 0;
         const records = await studentsColl.find(filter, { projection: { boundUserId: 1 } }).toArray();
         const uids = records.map((row) => row.boundUserId).filter((uid): uid is number => typeof uid === 'number');
-        await removeBoundGroupMembership(uids, groupId);
+        await removeBoundGroupMembership(uids, groupId, domainId);
     });
     if (group && modified > 0) {
         await bumpLocalGroupRevision(domainId, group);

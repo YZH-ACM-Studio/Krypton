@@ -1060,4 +1060,85 @@ describe('teacherUserGroups sync UI', () => {
       }),
     ).toThrow(/lastSyncStatus/);
   });
+
+  it('hides incompatible conflict resolution forms for name_mismatch_bound, invalid_student_fields, and student_id_collision (T01-B-04)', () => {
+    const overview = baseClassSigninOverview({
+      conflicts: [
+        {
+          _id: 'c-name-bound',
+          sourceInstanceId: '11111111-1111-4111-8111-111111111111',
+          sourceSchoolId: '33333333-3333-4333-8333-333333333333',
+          localSchoolId: 'school-1',
+          localSchoolName: '中国民航大学',
+          sourceStudentId: 'src-nb',
+          sourceStudentNumber: '20240011',
+          sourceRealName: '签到新名',
+          kind: 'name_mismatch_bound',
+          reason: '已绑定姓名不一致',
+          status: 'open',
+          existingStudentRecordId: 'rec-11',
+          existingStudentId: '20240011',
+          existingRealName: '本地旧名',
+          existingBoundUserId: 201,
+          candidateUserIds: [],
+          resolvedAction: null,
+          resolvedBy: null,
+          resolvedAt: null,
+          createdAt: '2026-12-14T03:00:00.000Z',
+        },
+        {
+          _id: 'c-invalid',
+          sourceInstanceId: '11111111-1111-4111-8111-111111111111',
+          sourceSchoolId: '33333333-3333-4333-8333-333333333333',
+          localSchoolId: 'school-1',
+          localSchoolName: '中国民航大学',
+          sourceStudentId: 'src-inv',
+          sourceStudentNumber: 'bad id!',
+          sourceRealName: '',
+          kind: 'invalid_student_fields',
+          reason: '非法学号或姓名',
+          status: 'open',
+          existingStudentRecordId: null,
+          existingStudentId: null,
+          existingRealName: null,
+          existingBoundUserId: null,
+          candidateUserIds: [],
+          resolvedAction: null,
+          resolvedBy: null,
+          resolvedAt: null,
+          createdAt: '2026-12-14T03:00:00.000Z',
+        },
+        {
+          _id: 'c-collision',
+          sourceInstanceId: '11111111-1111-4111-8111-111111111111',
+          sourceSchoolId: '33333333-3333-4333-8333-333333333333',
+          localSchoolId: 'school-1',
+          localSchoolName: '中国民航大学',
+          sourceStudentId: 'src-col',
+          sourceStudentNumber: '20240012',
+          sourceRealName: '冲突生',
+          kind: 'student_id_collision',
+          reason: '学号冲突',
+          status: 'open',
+          existingStudentRecordId: 'rec-12',
+          existingStudentId: '20240012',
+          existingRealName: '旧记录',
+          existingBoundUserId: null,
+          candidateUserIds: [],
+          resolvedAction: null,
+          resolvedBy: null,
+          resolvedAt: null,
+          createdAt: '2026-12-14T03:00:00.000Z',
+        },
+      ],
+      conflictTotal: 3,
+    });
+
+    renderWithBootstrap('admin_userbind_classsignin.html', <AdminUserbindClasssigninPage />, overview);
+    expect(screen.queryByRole('button', { name: '暂保持未绑定' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '指定 UID 绑定' })).toBeNull();
+    expect(screen.getAllByRole('button', { name: '采用签到资料' })).toHaveLength(2);
+    expect(screen.getAllByRole('button', { name: '保留本地记录' })).toHaveLength(3);
+    expect(screen.getAllByRole('button', { name: '忽略' })).toHaveLength(3);
+  });
 });

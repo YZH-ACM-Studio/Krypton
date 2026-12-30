@@ -112,7 +112,11 @@ describe('pathIsForceBindAllowed', () => {
         expect(pathIsForceBindAllowed('/logout')).to.equal(true);
         expect(pathIsForceBindAllowed('/register')).to.equal(true);
         expect(pathIsForceBindAllowed('/lostpass/reset')).to.equal(true);
-        expect(pathIsForceBindAllowed('/sudo')).to.equal(true);
+        expect(pathIsForceBindAllowed('/user/sudo')).to.equal(true);
+        expect(pathIsForceBindAllowed('/user/sudo/verify')).to.equal(true);
+        expect(pathIsForceBindAllowed('/sudo')).to.equal(false);
+        expect(pathIsForceBindAllowed('/admin/accounts/return')).to.equal(true);
+        expect(pathIsForceBindAllowed('/admin/accounts/return/extra')).to.equal(false);
         expect(pathIsForceBindAllowed('/oauth/github')).to.equal(true);
         expect(pathIsForceBindAllowed('/paper/42')).to.equal(true);
         expect(pathIsForceBindAllowed('/client-required-notice')).to.equal(true);

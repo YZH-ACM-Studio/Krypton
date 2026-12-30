@@ -29,13 +29,14 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { ToastProvider } from '@/components/ui/toast';
 import { SimpleTooltip } from '@/components/ui/tooltip';
 import { useBootstrap } from '@/lib/bootstrap';
-import { examModeTidFromPath } from '@/lib/exam-mode-path';
+import { examModeTidFromPath, isExamModeSelectorPath, paperTidFromPath } from '@/lib/exam-mode-path';
 import { makeInitials, replaceRouteTokens } from '@/lib/format';
 import { useThemePreference, type ThemePreference } from '@/lib/theme';
 import { AUTH_PAGES, PageContent, PageResolver } from '@/pages/resolver';
 
 const AuthShell = lazy(() => import('@/components/layout/auth-shell'));
 const ExamContestShell = lazy(() => import('@/components/layout/exam-shell').then((mod) => ({ default: mod.ExamContestShell })));
+const ExamHomeShell = lazy(() => import('@/components/layout/exam-shell').then((mod) => ({ default: mod.ExamHomeShell })));
 // A rejected form POST renders a shared error template at its original URL.
 const AUTH_PATH = /^\/(?:d\/[^/]+\/)?(?:login|logout|(?:register|lostpass)(?:\/[^/]+)?|oauth\/[^/]+\/(?:login|callback))\/?$/;
 
@@ -244,12 +245,22 @@ export function AppShell() {
   const pathname = typeof window === 'undefined' ? '' : window.location.pathname;
   const isError = bs.page.templateName === 'error.html' || bs.page.templateName === 'bsod.html';
   const examTid = examModeTidFromPath(pathname);
+  const paperTid = bs.examClientSession ? paperTidFromPath(pathname) : null;
   if (examTid && isError) {
     return (
       <Suspense fallback={<div className="h-full bg-bg" aria-busy="true" />}>
         <ExamContestShell>
           <PageResolver />
         </ExamContestShell>
+      </Suspense>
+    );
+  }
+  if (isError && (isExamModeSelectorPath(pathname) || paperTid)) {
+    return (
+      <Suspense fallback={<div className="h-full bg-bg" aria-busy="true" />}>
+        <ExamHomeShell tid={paperTid ?? ''}>
+          <PageResolver />
+        </ExamHomeShell>
       </Suspense>
     );
   }

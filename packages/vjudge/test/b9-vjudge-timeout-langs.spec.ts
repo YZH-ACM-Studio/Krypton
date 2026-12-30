@@ -547,4 +547,170 @@ describe('ARCH-090 & ARCH-091 vjudge HTTP timeouts, bounded polling, judge timeo
         const afterRecovery = yaml.load(env.systemState.store.get('hydrooj.langs')) as Record<string, any>;
         assert.equal(afterRecovery.kotlin.validAs.recovered, '88', 'queue must continue cleanly after an error');
     });
+
+    it('cancels pending AccountService startup on stop() and cleans up timer, consumer, api, and pool entry on effect dispose (#49:T04C-7)', async () => {
+        const indexPath = require.resolve('../src/index.ts');
+        const originalLoad = Module._load;
+        const prevCache = new Map<string, NodeModule | undefined>();
+        const cachePaths = [
+            '../src/fetch.ts',
+            '../src/index.ts',
+            '../src/verdict.ts',
+            '../src/providers/index.ts',
+            '../src/providers/codeforces.ts',
+            '../src/providers/hduoj.ts',
+            '../src/providers/spoj.ts',
+            '../src/providers/yacs.ts',
+            '../src/providers/hustoj.ts',
+            '../src/providers/csgoj.ts',
+            '../src/providers/poj.ts',
+            '../src/providers/uoj.ts',
+        ].map((p) => require.resolve(p));
+        for (const p of cachePaths) prevCache.set(p, require.cache[p]);
+        const prevHydro = (global as any).Hydro;
+
+        const origSetInterval = global.setInterval;
+        const origClearInterval = global.clearInterval;
+        const intervals = new Map<number, () => void>();
+        let nextIntervalId = 1;
+        let clearedCount = 0;
+        let consumeCalls = 0;
+        let destroyCalls = 0;
+        let apiStopCalls = 0;
+        let loginRejectsOnInterval = false;
+
+        const hydroojStub = {
+            _: { defaultsDeep: (target: any, ...sources: any[]) => Object.assign({}, target, ...sources) },
+            buildContent: (v: any) => JSON.stringify(v),
+            Context: class {},
+            db: { collection: () => ({ find: () => ({ toArray: async () => [] }), updateOne: async () => ({}) }) },
+            DomainModel: { coll: { find: () => ({ toArray: async () => [] }), updateMany: async () => ({}) } },
+            htmlEncode: (s: string) => s,
+            JudgeResultCallbackContext: class {},
+            Logger: class { debug() {} info() {} warn() {} error() {} },
+            md5: (s: string) => s,
+            parseMemoryMB: (v: any) => Number.parseFloat(String(v)) || 0,
+            parseTimeMS: (v: any) => Number.parseFloat(String(v)) || 0,
+            ProblemModel: {},
+            randomstring: () => 'abcdefgh',
+            RecordModel: { coll: { updateMany: async () => ({}) } },
+            Service: class {
+                constructor(public ctx: any) {}
+            },
+            SettingModel: { langs: {} },
+            sleep: async () => undefined,
+            SolutionModel: {},
+            STATUS,
+            SystemModel: { get: () => '', set: async () => undefined },
+            superagent: { get: () => ({}), post: () => ({}) },
+            TaskModel: {
+                consume() {
+                    consumeCalls += 1;
+                    return { destroy() { destroyCalls += 1; } };
+                },
+            },
+            Time: { hour: 3600_000, week: 7 * 24 * 3600_000 },
+            yaml,
+        };
+
+        let loginGate = Promise.withResolvers<boolean>();
+        class LifecycleProvider {
+            async ensureLogin() {
+                if (loginRejectsOnInterval) throw new Error('periodic login boom');
+                return await loginGate.promise;
+            }
+
+            async stop() {
+                apiStopCalls += 1;
+            }
+        }
+
+        const unhandled: unknown[] = [];
+        const onUnhandled = (err: unknown) => { unhandled.push(err); };
+        process.on('unhandledRejection', onUnhandled);
+
+        (global as any).setInterval = ((fn: () => void) => {
+            const id = nextIntervalId++;
+            intervals.set(id, fn);
+            return id;
+        }) as unknown as typeof setInterval;
+        (global as any).clearInterval = ((id: number) => {
+            clearedCount += 1;
+            intervals.delete(id);
+        }) as unknown as typeof clearInterval;
+
+        try {
+            (global as any).Hydro = { version: { hydrooj: '5.0.0-test', vjudge: '1.0.0-test' } };
+            Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+                if (request === 'hydrooj') return hydroojStub;
+                if (request === 'superagent-proxy' || request === 'superagent-charset') return () => {};
+                return originalLoad.call(this, request, parent, isMain);
+            };
+            for (const p of cachePaths) delete require.cache[p];
+            const indexMod = require(indexPath) as typeof import('../src/index');
+            Module._load = originalLoad;
+
+            // 1. Calling stop() before ensureLogin resolves prevents spawning interval/consumer/working
+            const earlySvc = new indexMod.AccountService(
+                LifecycleProvider as any,
+                { _id: 'a1', type: 'life', handle: 'h1', password: 'p' },
+                {} as any,
+            );
+            await earlySvc.stop();
+            loginGate.resolve(true);
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(earlySvc.stopped, true);
+            assert.equal(earlySvc.working, false);
+            assert.equal(consumeCalls, 0, 'stopped service must not consume tasks after late login');
+            assert.equal(intervals.size, 0, 'stopped service must not create hourly interval after late login');
+
+            // 2. Effect disposer stops service (clearing interval, destroying consumer, calling api.stop),
+            // resets working=false, and deletes pool[key] so checkStatus()/sync() stop invoking it.
+            loginGate = Promise.withResolvers<boolean>();
+            const disposers: Array<() => void> = [];
+            const fakeCtx: any = {
+                effect(fn: () => () => void) {
+                    const dispose = fn();
+                    if (typeof dispose === 'function') disposers.push(dispose);
+                },
+                interval() {},
+            };
+            const vjudge = new indexMod.VJudgeService(fakeCtx);
+            vjudge.accounts = [{ _id: 'a2', type: 'life', handle: 'h2', password: 'p' }];
+            vjudge.addProvider('life', LifecycleProvider as any);
+
+            loginGate.resolve(true);
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(consumeCalls, 1);
+            assert.equal(intervals.size, 1);
+
+            // Triggering periodic login rejection must not leak unhandledRejection
+            loginRejectsOnInterval = true;
+            for (const fn of [...intervals.values()]) fn();
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            assert.equal(unhandled.length, 0, 'hourly login interval rejection must be caught');
+
+            const apiCallsBeforeDispose = apiStopCalls;
+            for (const dispose of disposers) dispose();
+            await new Promise((resolve) => setImmediate(resolve));
+
+            assert.equal(clearedCount, 1, 'disposer must clear hourly login interval');
+            assert.equal(intervals.size, 0);
+            assert.equal(destroyCalls, 1, 'disposer must destroy TaskModel consumer');
+            assert.equal(apiStopCalls, apiCallsBeforeDispose + 1, 'disposer must call api.stop() even after main() started');
+            const poolEntries = await vjudge.checkStatus();
+            assert.deepEqual(poolEntries, {}, 'disposer must remove service from VJudgeService pool');
+        } finally {
+            process.removeListener('unhandledRejection', onUnhandled);
+            Module._load = originalLoad;
+            global.setInterval = origSetInterval;
+            global.clearInterval = origClearInterval;
+            (global as any).Hydro = prevHydro;
+            for (const p of cachePaths) {
+                const prev = prevCache.get(p);
+                if (prev) require.cache[p] = prev;
+                else delete require.cache[p];
+            }
+        }
+    });
 });

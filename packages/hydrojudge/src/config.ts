@@ -63,15 +63,6 @@ let config = global.Hydro
     ? JudgeSettings({})
     : (() => {
           const base: any = {};
-          if (process.env.TEMP_DIR || argv.options.tmp) {
-              base.tmp_dir = path.resolve(process.env.TEMP_DIR || argv.options.tmp);
-          }
-          if (process.env.CACHE_DIR || argv.options.cache) {
-              base.cache_dir = path.resolve(process.env.CACHE_DIR || argv.options.cache);
-          }
-          if (process.env.EXECUTION_HOST || argv.options.sandbox) {
-              base.sandbox_host = path.resolve(process.env.EXECUTION_HOST || argv.options.sandbox);
-          }
           const configFilePath =
               process.env.CONFIG_FILE || argv.options.config
                   ? path.resolve(process.env.CONFIG_FILE || argv.options.config)
@@ -85,6 +76,15 @@ let config = global.Hydro
                   const overrideConfigFile = fs.readFileSync(process.env.OVERRIDE_CONFIG, 'utf-8');
                   Object.assign(base, yaml.load(overrideConfigFile) as any);
               } else console.warn('Override config file not found');
+          }
+          if (process.env.TEMP_DIR || argv.options.tmp) {
+              base.tmp_dir = path.resolve(process.env.TEMP_DIR || argv.options.tmp);
+          }
+          if (process.env.CACHE_DIR || argv.options.cache) {
+              base.cache_dir = path.resolve(process.env.CACHE_DIR || argv.options.cache);
+          }
+          if (process.env.EXECUTION_HOST || argv.options.sandbox) {
+              base.sandbox_host = String(process.env.EXECUTION_HOST || argv.options.sandbox);
           }
           const cfg = JudgeSettings(base);
           return JudgeSettings(cfg);

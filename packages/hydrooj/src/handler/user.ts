@@ -1116,6 +1116,7 @@ export class ContestModeHandler extends Handler {
             await user.coll.updateMany({}, { $unset: { loginip: 1 } });
             deleteUserCache(true);
         }
+        this.back();
     }
 }
 

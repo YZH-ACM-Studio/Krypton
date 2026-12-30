@@ -491,11 +491,16 @@ async function assertFileSet(batch: ValidatedProblemBatch, entry: ValidatedProbl
     }
 }
 
+function plannedKnowledgeMapIds(planned: { knowledgeMapId?: string; knowledgeMapIds?: string[] }): string[] {
+    if (Array.isArray(planned.knowledgeMapIds) && planned.knowledgeMapIds.length) return [...planned.knowledgeMapIds];
+    return planned.knowledgeMapId ? [planned.knowledgeMapId] : [];
+}
+
 async function assertDraftReady(
     batch: ValidatedProblemBatch,
     entry: ValidatedProblemBatchEntry,
     pdoc: ProblemDoc,
-    plannedKnowledgeMapId: string,
+    plannedMapIds: string | readonly string[],
 ): Promise<void> {
     const statement = await fs.readFile(entry.statementFile.path, 'utf8');
     const config = await fs.readFile(entry.configFile.path, 'utf8');
@@ -519,7 +524,7 @@ async function assertDraftReady(
     if (!pdoc.structureRevision || pdoc.structureLockedAt || pdoc.archivedAt) {
         fail(`${entry.sourceProblemCode}: draft structure is not writable`, 'BATCH_IMPORT_STRUCTURE_CONFLICT');
     }
-    assertProblemBatchMindmapState(pdoc, plannedKnowledgeMapId, entry.mindmapNodeIds, entry.sourceProblemCode);
+    assertProblemBatchMindmapState(pdoc, plannedMapIds, entry.mindmapNodeIds, entry.sourceProblemCode);
     ProblemModel.assertProblemReadyForUse(pdoc, { actor: batch.manifest.actor, stage: 'batch-import-draft-ready' });
     assertProgrammingTestcasesConfigured(pdoc.config, pdoc.data);
     await loadAuthorPermit(batch.manifest.domain, pdoc.docId, batch.manifest.author.uid);
@@ -530,10 +535,11 @@ async function verifyImportedProblem(
     batch: ValidatedProblemBatch,
     entry: ValidatedProblemBatchEntry,
     plannedPid: string,
-    plannedKnowledgeMapId: string,
+    plannedMapIdsInput: string | readonly string[],
 ) {
     const pdoc = await loadIdentityProblem(batch, entry);
     if (!pdoc) fail(`${entry.sourceProblemCode}: imported problem is missing`, 'BATCH_IMPORT_VERIFY_FAILED');
+    const plannedMapIds = Array.isArray(plannedMapIdsInput) ? plannedMapIdsInput : [plannedMapIdsInput];
     const expectedPidNamespaceId = (await getManagedSourceTemplate(batch.manifest.domain, batch.manifest.source.template)).pidNamespaceId;
     let canonicalKnowledgeNodeIds: string[];
     try {
@@ -543,6 +549,11 @@ async function verifyImportedProblem(
             cause: error instanceof Error ? error.message : String(error),
         });
     }
+    const legacyKnowledgeMapDrifted =
+        pdoc.knowledgeMapId !== undefined &&
+        pdoc.knowledgeMapId !== null &&
+        String(pdoc.knowledgeMapId) !== '' &&
+        (plannedMapIds.length !== 1 || String(pdoc.knowledgeMapId) !== plannedMapIds[0]);
     // Title, difficulty, hidden, and canonical tags are admin-operational after import.
     if (
         pdoc.pid !== plannedPid ||
@@ -553,7 +564,7 @@ async function verifyImportedProblem(
         pdoc.managedAuthoring?.approvedBy !== batch.manifest.actor ||
         !(pdoc.managedAuthoring?.approvedAt instanceof Date) ||
         pdoc.managedAuthoring?.pendingTrainingPlacement !== undefined ||
-        String(pdoc.knowledgeMapId || '') !== plannedKnowledgeMapId ||
+        legacyKnowledgeMapDrifted ||
         !equal(canonicalKnowledgeNodeIds, [...entry.mindmapNodeIds].sort()) ||
         pdoc.hasBatchImportIdentity !== true ||
         !isDeepStrictEqual(
@@ -579,7 +590,7 @@ async function verifyImportedProblem(
     if ((pdoc as ProblemDoc & { aclWriteClaim?: unknown }).aclWriteClaim) {
         fail(`${entry.sourceProblemCode}: a durable write claim remains`, 'BATCH_IMPORT_VERIFY_FAILED');
     }
-    await assertDraftReady(batch, entry, pdoc, plannedKnowledgeMapId);
+    await assertDraftReady(batch, entry, pdoc, plannedMapIds);
     return {
         sourceProblemCode: entry.sourceProblemCode,
         docId: pdoc.docId,
@@ -603,7 +614,7 @@ async function verifyBatch(batch: ValidatedProblemBatch, plan: ProblemBatchImpor
     for (const entry of batch.problems) {
         const planned = plannedByCode.get(entry.sourceProblemCode);
         if (!planned) fail(`${entry.sourceProblemCode}: missing preflight problem plan`, 'BATCH_IMPORT_VERIFY_FAILED');
-        problems.push(await verifyImportedProblem(batch, entry, planned.pid, planned.knowledgeMapId));
+        problems.push(await verifyImportedProblem(batch, entry, planned.pid, plannedKnowledgeMapIds(planned)));
     }
     if (batch.manifest.training === null) {
         return { ok: true, batchId: batch.manifest.batchId, problems, training: null };
@@ -687,7 +698,7 @@ export class HydroProblemBatchImportAdapter implements ProblemBatchImportAdapter
                         difficulty: entry.difficulty,
                         pidNamespaceId: (await getManagedSourceTemplate(batch.manifest.domain, batch.manifest.source.template)).pidNamespaceId,
                         sourceMeta: batch.manifest.source,
-                        knowledgeMapId: planned.knowledgeMapId,
+                        ...(planned.knowledgeMapId ? { knowledgeMapId: planned.knowledgeMapId } : {}),
                         mindmapNodeIds: entry.mindmapNodeIds,
                         authorUid: batch.manifest.author.uid,
                         batchImport: {
@@ -711,24 +722,26 @@ export class HydroProblemBatchImportAdapter implements ProblemBatchImportAdapter
             } else if (pdoc.pid !== planned.pid) {
                 fail(`${entry.sourceProblemCode}: existing identity PID differs from approved plan`, 'BATCH_IMPORT_PID_CONFLICT');
             }
-            assertProblemBatchMindmapState(pdoc, planned.knowledgeMapId, entry.mindmapNodeIds, entry.sourceProblemCode);
+            assertProblemBatchMindmapState(pdoc, plannedKnowledgeMapIds(planned), entry.mindmapNodeIds, entry.sourceProblemCode);
         }
 
         for (const entry of batch.problems) {
+            const planned = plannedByCode.get(entry.sourceProblemCode)!;
+            const plannedMapIds = plannedKnowledgeMapIds(planned);
             let pdoc = await loadIdentityProblem(batch, entry);
             if (!pdoc) fail(`${entry.sourceProblemCode}: draft disappeared before upload`);
             if (problemBatchDocumentState(pdoc, problemBatchFinalHidden(batch.manifest, entry)) === 'published') {
                 await verifyImportedProblem(
                     batch,
                     entry,
-                    plannedByCode.get(entry.sourceProblemCode)!.pid,
-                    plannedByCode.get(entry.sourceProblemCode)!.knowledgeMapId,
+                    planned.pid,
+                    plannedMapIds,
                 );
                 continue;
             }
             assertProblemBatchMindmapState(
                 pdoc,
-                plannedByCode.get(entry.sourceProblemCode)!.knowledgeMapId,
+                plannedMapIds,
                 entry.mindmapNodeIds,
                 entry.sourceProblemCode,
             );
@@ -736,7 +749,7 @@ export class HydroProblemBatchImportAdapter implements ProblemBatchImportAdapter
             pdoc = (await loadIdentityProblem(batch, entry))!;
             await setOriginalStatistics(batch, entry, pdoc, actor);
             pdoc = (await loadIdentityProblem(batch, entry))!;
-            await assertDraftReady(batch, entry, pdoc, plannedByCode.get(entry.sourceProblemCode)!.knowledgeMapId);
+            await assertDraftReady(batch, entry, pdoc, plannedMapIds);
             await progress({ stage: 'draft-ready', sourceProblemCode: entry.sourceProblemCode, docId: pdoc.docId, pid: pdoc.pid });
         }
 
@@ -770,7 +783,7 @@ export class HydroProblemBatchImportAdapter implements ProblemBatchImportAdapter
             let pdoc = await loadIdentityProblem(batch, entry);
             if (!pdoc) fail(`${entry.sourceProblemCode}: draft disappeared before publication`);
             if (problemBatchDocumentState(pdoc, problemBatchFinalHidden(batch.manifest, entry)) === 'published') continue;
-            await assertDraftReady(batch, entry, pdoc, planned.knowledgeMapId);
+            await assertDraftReady(batch, entry, pdoc, plannedKnowledgeMapIds(planned));
             if (!Number.isSafeInteger(pdoc.structureRevision)) fail(`${entry.sourceProblemCode}: structure revision is missing`);
             const placement = pdoc.managedAuthoring?.pendingTrainingPlacement;
             if (batch.manifest.training !== null) {

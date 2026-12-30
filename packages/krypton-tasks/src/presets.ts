@@ -19,15 +19,19 @@ import {
     type CanonicalProblemTagOption,
     ContestModel,
     ContestNotFoundError,
+    db,
     type LocalizedErrorText,
     DocumentModel,
     listCanonicalProblemTagOptions,
     localizedErrorText,
     ObjectId,
+    ProblemModel,
     RecordModel,
     STATUS,
+    TrainingModel,
     ValidationError,
 } from 'hydrooj';
+import { comparePaperScores, storedSetConfigOrNull } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { userBindModel } from '@hydrooj/krypton-userbind';
 import { bestCaccScore, caccAwardAtLeast, CACC_AWARD_LABELS, CACC_AWARD_OPTIONS, CACC_STAGE_LABELS, CACC_STAGE_OPTIONS, isCaccAward, isCaccStage, isCaccYear } from './cacc';
@@ -245,6 +249,91 @@ async function getCachedUserGroup(domainId: string, id: ObjectId, batchCache?: T
     );
 }
 
+const PROBLEM_SET_KIND_CLAUSE = {
+    $or: [{ kind: { $exists: false } }, { kind: null }, { kind: { $in: ['training', 'problem_set'] } }],
+};
+
+function isValidDate(value: unknown): value is Date {
+    return value instanceof Date && !Number.isNaN(value.getTime());
+}
+
+function isProblemSetDocKind(kind: unknown): boolean {
+    if (typeof TrainingModel?.isProblemSetKind === 'function') {
+        return TrainingModel.isProblemSetKind(kind);
+    }
+    return kind === undefined || kind === null || kind === 'training' || kind === 'problem_set';
+}
+
+function problemSetKindFilter(): Record<string, unknown> {
+    if (typeof TrainingModel?.problemSetKindClause === 'function') {
+        return TrainingModel.problemSetKindClause();
+    }
+    return PROBLEM_SET_KIND_CLAUSE;
+}
+
+function trainingDagNodePids(node: { pids?: unknown[]; sections?: Array<{ pids?: unknown[] }> }): number[] {
+    const out: number[] = [];
+    const seen = new Set<number>();
+    const push = (raw: unknown) => {
+        const pid = Number(raw);
+        if (!Number.isSafeInteger(pid) || pid <= 0 || seen.has(pid)) return;
+        seen.add(pid);
+        out.push(pid);
+    };
+    for (const raw of node.pids || []) push(raw);
+    for (const section of node.sections || []) {
+        for (const raw of section.pids || []) push(raw);
+    }
+    return out;
+}
+
+function orderDagNodes(dag: any[]): any[] {
+    if (dag.length <= 1) return [...dag];
+    const indexById = new Map<number, number>();
+    for (let i = 0; i < dag.length; i++) {
+        const id = Number(dag[i]?._id);
+        if (!indexById.has(id)) indexById.set(id, i);
+    }
+    const inDegree = Array.from({ length: dag.length }, () => 0);
+    const dependents: number[][] = Array.from({ length: dag.length }, () => []);
+    for (let i = 0; i < dag.length; i++) {
+        const seenDeps = new Set<number>();
+        for (const reqId of dag[i]?.requireNids || []) {
+            const depIndex = indexById.get(Number(reqId));
+            if (depIndex === undefined || depIndex === i || seenDeps.has(depIndex)) continue;
+            seenDeps.add(depIndex);
+            inDegree[i]++;
+            dependents[depIndex].push(i);
+        }
+    }
+    const ready: number[] = [];
+    for (let i = 0; i < dag.length; i++) {
+        if (inDegree[i] === 0) ready.push(i);
+    }
+    const visited = Array.from({ length: dag.length }, () => false);
+    const ordered: any[] = [];
+    while (ready.length > 0) {
+        const current = ready.shift()!;
+        visited[current] = true;
+        ordered.push(dag[current]);
+        let added = false;
+        for (const next of dependents[current]) {
+            inDegree[next]--;
+            if (inDegree[next] === 0) {
+                ready.push(next);
+                added = true;
+            }
+        }
+        if (added) ready.sort((a, b) => a - b);
+    }
+    if (ordered.length < dag.length) {
+        for (let i = 0; i < dag.length; i++) {
+            if (!visited[i]) ordered.push(dag[i]);
+        }
+    }
+    return ordered;
+}
+
 async function getCachedTraining(domainId: string, id: ObjectId, batchCache?: TaskBatchCache) {
     return cachedPromise(
         batchCache?.trainings,
@@ -252,8 +341,9 @@ async function getCachedTraining(domainId: string, id: ObjectId, batchCache?: Ta
         async () =>
             DocumentModel.coll.findOne({
                 domainId,
-                docType: DocumentModel.TYPE_TRAINING,
+                docType: DocumentModel.TYPE_TRAINING ?? 40,
                 docId: id,
+                ...problemSetKindFilter(),
             }),
     );
 }
@@ -493,7 +583,7 @@ async function findContest(domainId: string, id: ObjectId, batchCache?: TaskBatc
         try {
             return await ContestModel.get(domainId, id);
         } catch (error) {
-            if (error instanceof ContestNotFoundError) return null;
+            if (ContestNotFoundError && error instanceof ContestNotFoundError) return null;
             throw error;
         }
     });
@@ -523,6 +613,62 @@ async function loadContestRankTable(domainId: string, id: ObjectId, batchCache?:
     return cachedPromise(batchCache?.contestRanks, `${domainId}:${id.toHexString()}`, async () => {
         const tdoc = await findContest(domainId, id, batchCache);
         if (!tdoc) return null;
+        const setConfig = storedSetConfigOrNull(tdoc);
+        if (setConfig) {
+            const codePolicy = setConfig.settings.codePolicy;
+            const statuses = await DocumentModel.collStatus
+                .find(
+                    {
+                        domainId,
+                        docType: DocumentModel.TYPE_CONTEST,
+                        docId: id,
+                        attend: 1,
+                    },
+                    { projection: { uid: 1, unrank: 1, score: 1, maxPoints: 1, accept: 1, time: 1 } },
+                )
+                .toArray();
+            interface SetRankRow {
+                uid: number;
+                score: number;
+                maxPoints?: number;
+                time: number;
+            }
+            const rows: SetRankRow[] = [];
+            for (const ts of statuses as Array<Record<string, any>>) {
+                if (ts.unrank) continue;
+                const rawScore =
+                    typeof ts.score === 'number' && Number.isFinite(ts.score)
+                        ? ts.score
+                        : codePolicy === 'acm' && typeof ts.accept === 'number' && Number.isFinite(ts.accept)
+                            ? ts.accept
+                            : 0;
+                const maxPoints =
+                    typeof ts.maxPoints === 'number' && Number.isFinite(ts.maxPoints) && ts.maxPoints > 0
+                        ? ts.maxPoints
+                        : undefined;
+                const time = typeof ts.time === 'number' && Number.isFinite(ts.time) && ts.time >= 0 ? ts.time : 0;
+                rows.push({
+                    uid: ts.uid,
+                    score: rawScore,
+                    ...(maxPoints !== undefined ? { maxPoints } : {}),
+                    time,
+                });
+            }
+            const compareSetRows = (left: SetRankRow, right: SetRankRow): number => {
+                if (codePolicy === 'acm') return (right.score - left.score) || (left.time - right.time);
+                return comparePaperScores(left, right);
+            };
+            rows.sort((a, b) => compareSetRows(a, b) || a.uid - b.uid);
+            const rankByUid = new Map<number, number>();
+            let currentRank = 1;
+            for (let i = 0; i < rows.length; i++) {
+                if (i > 0 && compareSetRows(rows[i - 1], rows[i]) < 0) {
+                    currentRank = i + 1;
+                }
+                rankByUid.set(rows[i].uid, currentRank);
+            }
+            return { total: rows.length, rankByUid };
+        }
         const rule = ContestModel.RULES[tdoc.rule];
         if (!rule) throw new PresetParameterError(localizedErrorText`该赛制不支持比赛排名任务点`);
         const statuses = await DocumentModel.collStatus
@@ -724,17 +870,18 @@ const examFinalizedPreset: TaskPointPreset = {
     async checker(ctx, params) {
         if (!params.contestId) return pct(0, 1, false, '未配置 exam');
         const id = typeof params.contestId === 'string' ? new ObjectId(params.contestId) : params.contestId;
-        // exam-rule contests track finalize via paper_draft.finalized — but the simplest
-        // cross-rule heuristic is journal+attended. We accept either signal.
+        const tdoc = await findContest(ctx.domainId, id, ctx.batchCache);
+        if (!tdoc) return pct(0, 1, false, '考试不存在');
         const tsdoc = await DocumentModel.collStatus.findOne({
             domainId: ctx.domainId,
             uid: ctx.userId,
             docType: DocumentModel.TYPE_CONTEST,
             docId: id,
         });
-        const finalized = !!(tsdoc?.attend && (tsdoc as any).finalized);
-        const journalSubmitted = !!(tsdoc?.attend && tsdoc.journal && tsdoc.journal.length);
-        const done = finalized || journalSubmitted;
+        const setConfig = storedSetConfigOrNull(tdoc);
+        const done = setConfig
+            ? Boolean(tsdoc?.setRoundId != null && isValidDate((tsdoc as any).setRoundClosedAt))
+            : Boolean(tsdoc?.attend && isValidDate((tsdoc as any).paperFinalizedAt));
         return pct(done ? 1 : 0, 1, done, done ? '已最终提交' : '未最终提交');
     },
 };
@@ -823,19 +970,99 @@ const trainingProgressPreset: TaskPointPreset = {
         if (!params.trainingId) return pct(0, 1, false, '未配置 training');
         const id = typeof params.trainingId === 'string' ? new ObjectId(params.trainingId) : params.trainingId;
         const tdoc = await getCachedTraining(ctx.domainId, id, ctx.batchCache);
-        if (!tdoc) return pct(0, 1, false, 'Training 不存在');
-        const totalStages = (tdoc as any).dag?.length || 0;
+        if (!tdoc || !isProblemSetDocKind((tdoc as any).kind)) return pct(0, 1, false, 'Training 不存在');
+        const rawDag = (tdoc as { dag?: unknown }).dag;
+        const dag: Array<{ _id?: number; pids?: unknown[]; sections?: Array<{ pids?: unknown[] }>; requireNids?: unknown[] }> =
+            Array.isArray(rawDag) ? rawDag : [];
+        const totalStages = dag.length;
         const target = params.stages == null || params.stages === '' ? totalStages : +params.stages;
         const tsdoc = await DocumentModel.collStatus.findOne({
             domainId: ctx.domainId,
             uid: ctx.userId,
-            docType: DocumentModel.TYPE_TRAINING,
+            docType: DocumentModel.TYPE_TRAINING ?? 40,
             docId: id,
         });
         const enrolled = (tsdoc as any)?.enroll === 1;
-        const doneStages = (tsdoc as any)?.done?.length || 0;
-        const detail = enrolled ? `已完成 ${doneStages}/${totalStages} 阶段` : '尚未加入此 training';
-        return pct(doneStages, target, doneStages >= target, detail);
+        if (!enrolled) {
+            return pct(0, target, false, '尚未加入此 training');
+        }
+        const integritySvc = (global as any).Hydro?.model?.practiceIntegrity?.practiceIntegrityService;
+        const publishedIntegrity = integritySvc?.getLatestPublished
+            ? await integritySvc.getLatestPublished(ctx.domainId, 'problemSet', id)
+            : db?.collection
+                ? await db
+                      .collection('practice.integrityRevisions')
+                      .find({ domainId: ctx.domainId, containerKind: 'problemSet', containerId: id, state: 'published' })
+                      .sort({ revision: -1 })
+                      .limit(1)
+                      .next()
+                : null;
+
+        let contextualDoneByScope: Map<number, Set<number>> | null = null;
+        const acceptedPids = new Set<number>();
+        if (publishedIntegrity) {
+            const completionSvc = (global as any).Hydro?.model?.contextualCompletion?.contextualCompletionService;
+            if (completionSvc?.getCompletedByScope) {
+                contextualDoneByScope = await completionSvc.getCompletedByScope(ctx.domainId, ctx.userId, 'problemSet', id);
+            } else if (db?.collection) {
+                contextualDoneByScope = new Map<number, Set<number>>();
+                const docs = await db
+                    .collection('practice.contextualCompletions')
+                    .find({ domainId: ctx.domainId, uid: ctx.userId, containerKind: 'problemSet', containerId: id })
+                    .project({ scopeId: 1, pid: 1 })
+                    .toArray();
+                for (const doc of docs) {
+                    const scopeId = Number(doc.scopeId);
+                    const pid = Number(doc.pid);
+                    if (!Number.isSafeInteger(scopeId) || !Number.isSafeInteger(pid)) continue;
+                    let set = contextualDoneByScope.get(scopeId);
+                    if (!set) {
+                        set = new Set<number>();
+                        contextualDoneByScope.set(scopeId, set);
+                    }
+                    set.add(pid);
+                }
+            } else {
+                contextualDoneByScope = new Map<number, Set<number>>();
+            }
+        } else {
+            const allPids = Array.from(new Set(dag.flatMap((node: any) => trainingDagNodePids(node))));
+            if (allPids.length) {
+                if (typeof ProblemModel?.getListStatus === 'function') {
+                    const psdict = await ProblemModel.getListStatus(ctx.domainId, ctx.userId, allPids);
+                    for (const [pidKey, psdoc] of Object.entries(psdict || {})) {
+                        if ((psdoc as any)?.status === STATUS.STATUS_ACCEPTED) acceptedPids.add(+pidKey);
+                    }
+                } else if (DocumentModel.collStatus) {
+                    const psdocs = await DocumentModel.collStatus
+                        .find(
+                            {
+                                domainId: ctx.domainId,
+                                docType: DocumentModel.TYPE_PROBLEM ?? 10,
+                                uid: ctx.userId,
+                                docId: { $in: allPids },
+                                status: STATUS.STATUS_ACCEPTED,
+                            },
+                            { projection: { docId: 1 } },
+                        )
+                        .toArray();
+                    for (const psdoc of psdocs) acceptedPids.add(Number(psdoc.docId));
+                }
+            }
+        }
+
+        const doneNids = new Set<number>();
+        for (const node of orderDagNodes(dag)) {
+            const reqs: number[] = Array.isArray(node.requireNids) ? node.requireNids.map(Number) : [];
+            if (!reqs.every((reqId) => doneNids.has(reqId))) continue;
+            const nodePids = trainingDagNodePids(node);
+            const scopedDone = contextualDoneByScope ? (contextualDoneByScope.get(Number(node._id)) || new Set<number>()) : acceptedPids;
+            if (nodePids.every((pid) => scopedDone.has(pid))) {
+                doneNids.add(Number(node._id));
+            }
+        }
+        const doneStages = doneNids.size;
+        return pct(doneStages, target, doneStages >= target, `已完成 ${doneStages}/${totalStages} 阶段`);
     },
 };
 

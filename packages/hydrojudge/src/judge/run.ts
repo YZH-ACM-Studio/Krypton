@@ -51,6 +51,7 @@ const judgeCase = (c: NormalizedCase) => async (ctx: Context) => {
 };
 
 export const judge = async (ctx: Context) => {
+    ctx.config.count = ctx.input.length;
     ctx.config.subtasks = [
         {
             id: 1,

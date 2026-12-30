@@ -1078,6 +1078,7 @@ export function SetWorkspacePage(): ReactElement {
   const attendLock = useRef(false);
   const switchLock = useRef(false);
   const objectiveAnswers = useRef<ObjectiveAnswerActions | null>(null);
+  const finishingRedirectRef = useRef(false);
   const preservedObjectiveRef = useRef<ObjectivePreservedState | null>(null);
   const preservedTextRef = useRef<TextFillMemory | null>(null);
   const [objectiveRegSeq, setObjectiveRegSeq] = useState(0);
@@ -1104,7 +1105,7 @@ export function SetWorkspacePage(): ReactElement {
   }, []);
   useEffect(() => {
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      if (!objectiveAnswers.current?.hasUnsaved()) return;
+      if (finishingRedirectRef.current || !objectiveAnswers.current?.hasUnsaved()) return;
       event.preventDefault();
       event.returnValue = '';
     };
@@ -1512,7 +1513,7 @@ export function SetWorkspacePage(): ReactElement {
           edit={`${expectedControlVersion}:${paperSyncKey(controlSnapshot?.status)}:${ws.phase}`}
           blocked={ws.phase === 'answering' && (waitingForDrafts || controlReadOnly)}
           onContinue={() => {
-            objectiveAnswers.current?.discard();
+            finishingRedirectRef.current = true;
             window.location.assign(domainPath(sectionHref(ws, 'overview')));
           }}
         />

@@ -353,7 +353,7 @@ class CoursePortraitHandler extends Handler {
 
         let identitiesByUid: Map<number, StudentIdentityView>;
         if (isPortraitResultStale(doc, now)) {
-            let latestIdentities = new Map<number, StudentIdentityView>();
+            let latestIdentities: Map<number, StudentIdentityView> | null = null;
             doc = await refreshCoursePortraitResult({
                 domainId,
                 courseId: tid,
@@ -365,7 +365,8 @@ class CoursePortraitHandler extends Handler {
                     return computed.result;
                 },
             });
-            identitiesByUid = latestIdentities;
+            identitiesByUid = latestIdentities
+                ?? await loadStudentIdentitiesByUids(domainId, doc.result.students.map((s) => s.uid));
         } else {
             identitiesByUid = await loadStudentIdentitiesByUids(
                 domainId,
@@ -444,7 +445,7 @@ class CoursePortraitConfigHandler extends Handler {
         }
 
         const now = new Date();
-        let latestIdentities = new Map<number, StudentIdentityView>();
+        let latestIdentities: Map<number, StudentIdentityView> | null = null;
         const saved = await saveCoursePortraitCas({
             domainId,
             courseId: tid,
@@ -482,6 +483,9 @@ class CoursePortraitConfigHandler extends Handler {
             },
         });
 
+        const identitiesByUid = latestIdentities
+            ?? await loadStudentIdentitiesByUids(domainId, saved.result.students.map((s) => s.uid));
+
         await oplog.log(this, 'course.portrait.config', {
             tid,
             revision: saved.config.revision,
@@ -497,7 +501,7 @@ class CoursePortraitConfigHandler extends Handler {
             persisted: true,
             config: saved.config,
             result: saved.result,
-            identitiesByUid: latestIdentities,
+            identitiesByUid,
             candidateSources: candidates,
         });
     }
@@ -515,7 +519,7 @@ class CoursePortraitRefreshHandler extends Handler {
 
         const now = new Date();
         const candidates = await listCandidatePortraitSources(domainId, this.user, course, now);
-        let latestIdentities = new Map<number, StudentIdentityView>();
+        let latestIdentities: Map<number, StudentIdentityView> | null = null;
 
         const refreshed = await refreshCoursePortraitResult({
             domainId,
@@ -530,6 +534,9 @@ class CoursePortraitRefreshHandler extends Handler {
             },
         });
 
+        const identitiesByUid = latestIdentities
+            ?? await loadStudentIdentitiesByUids(domainId, refreshed.result.students.map((s) => s.uid));
+
         await oplog.log(this, 'course.portrait.refresh', {
             tid,
             revision: refreshed.config.revision,
@@ -542,7 +549,7 @@ class CoursePortraitRefreshHandler extends Handler {
             persisted: true,
             config: refreshed.config,
             result: refreshed.result,
-            identitiesByUid: latestIdentities,
+            identitiesByUid,
             candidateSources: candidates,
         });
     }

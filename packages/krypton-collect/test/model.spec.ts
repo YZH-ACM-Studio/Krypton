@@ -54,6 +54,7 @@ function matches(doc: AnyDoc, query: Record<string, unknown>): boolean {
         }
         const actual = doc[key];
         if (isPlainObject(expected)) {
+            if ('$ne' in expected) return !idsEqual(actual, expected.$ne);
             if ('$in' in expected) {
                 const list = expected.$in as unknown[];
                 if (Array.isArray(actual)) return actual.some((item) => list.some((itemExpected) => idsEqual(item, itemExpected)));
@@ -182,6 +183,7 @@ const storage = {
 };
 const usersById = new Map<number, { _id: number; hasPerm(perm: bigint): boolean; hasPriv(priv: number): boolean }>();
 let nanoidSeq = 0;
+const coursesById = new Map<string, { _id: ObjectId; docId: ObjectId; domainId: string; kind: string; owner: number; maintainer?: number[]; title: string; dag?: Array<{ _id: number; title?: string }> }>();
 let students: Array<{
     _id?: ObjectId;
     domainId: string;
@@ -284,6 +286,22 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
             ObjectId,
             PERM,
             PRIV,
+            TrainingNotFoundError: class TrainingNotFoundError extends Error {
+                name = 'TrainingNotFoundError';
+            },
+            TrainingModel: {
+                async get(targetDomain: string, id: ObjectId) {
+                    const found = coursesById.get(String(id));
+                    if (!found || found.domainId !== targetDomain) {
+                        throw Object.assign(new Error('training not found'), { name: 'TrainingNotFoundError' });
+                    }
+                    return clone(found);
+                },
+                getMulti(targetDomain: string, query: Record<string, unknown> = {}) {
+                    const list = [...coursesById.values()].filter((course) => course.domainId === targetDomain && (!query.kind || course.kind === query.kind));
+                    return { limit: (n: number) => ({ toArray: async () => clone(list.slice(0, n)) }) };
+                },
+            },
             nanoid: (len = 21) => `f${String(++nanoidSeq).padStart(Math.max(len - 1, 1), '0')}`,
             StorageModel: storage,
             UserModel: {
@@ -428,6 +446,7 @@ beforeEach(() => {
     usersById.clear();
     usersById.set(collaborator._id, collaborator);
     usersById.set(teacher._id, teacher);
+    coursesById.clear();
     nanoidSeq = 0;
     userbindMissing = false;
     userbindNoGroups = false;
@@ -932,6 +951,15 @@ describe('krypton-collect requests', () => {
             '须先关联课程',
         );
         const courseId = new ObjectId();
+        coursesById.set(String(courseId), {
+            _id: courseId,
+            docId: courseId,
+            domainId,
+            kind: 'course',
+            owner: teacher._id,
+            title: '教师自建课程',
+            dag: [{ _id: 1, title: '第一章' }],
+        });
         const gated = await createDraft({
             requireCourseExamComplete: true,
             courseRef: { courseId, chapterId: 1 },
@@ -954,6 +982,15 @@ describe('krypton-collect requests', () => {
 
     it('accepts a courseRef without chapterId as a whole-course attach', async () => {
         const courseId = new ObjectId();
+        coursesById.set(String(courseId), {
+            _id: courseId,
+            docId: courseId,
+            domainId,
+            kind: 'course',
+            owner: teacher._id,
+            title: '整课绑定课程',
+            dag: [{ _id: 1, title: '第一章' }],
+        });
         const created = await createDraft({ courseRef: { courseId } });
         expect(String(created.courseRef?.courseId)).to.equal(String(courseId));
         expect(created.courseRef?.chapterId).to.equal(undefined);
@@ -962,6 +999,49 @@ describe('krypton-collect requests', () => {
             courseRef: { courseId },
         });
         expect(gated.requireCourseExamComplete).to.equal(true);
+    });
+
+    it('rejects attaching another teacher unmanaged course, missing course, or missing chapterId', async () => {
+        const otherTeacherCourseId = new ObjectId();
+        coursesById.set(String(otherTeacherCourseId), {
+            _id: otherTeacherCourseId,
+            docId: otherTeacherCourseId,
+            domainId,
+            kind: 'course',
+            owner: 99,
+            title: '他人隐藏课程',
+            dag: [{ _id: 1, title: '第一章' }],
+        });
+        const ownCourseId = new ObjectId();
+        coursesById.set(String(ownCourseId), {
+            _id: ownCourseId,
+            docId: ownCourseId,
+            domainId,
+            kind: 'course',
+            owner: teacher._id,
+            title: '本人课程',
+            dag: [{ _id: 1, title: '第一章' }],
+        });
+
+        await expectReject(
+            () => createDraft({ courseRef: { courseId: otherTeacherCourseId, chapterId: 1 } }),
+            'CollectForbiddenError',
+        );
+        await expectReject(
+            () => createDraft({ courseRef: { courseId: new ObjectId(), chapterId: 1 } }),
+            'CollectForbiddenError',
+        );
+        await expectReject(
+            () => createDraft({ courseRef: { courseId: ownCourseId, chapterId: 999 } }),
+            'CollectForbiddenError',
+        );
+        const cleanDraft = await createDraft();
+        await expectReject(
+            () => model.updateRequest(domainId, cleanDraft._id, teacher, cleanDraft.revision, {
+                courseRef: { courseId: otherTeacherCourseId, chapterId: 1 },
+            }),
+            'CollectForbiddenError',
+        );
     });
 });
 
@@ -1591,5 +1671,103 @@ describe('krypton-collect naming Rev.2', () => {
             .filter((file) => file.sha256 === digest);
         expect(files).to.have.length(2);
         expect(files.every((file) => file.duplicateCount >= 2)).to.equal(true);
+    });
+
+    it('registers domain/delete cleanup on krypton-collect index to purge domain docs and stored blobs', async () => {
+        const indexPath = require.resolve('../index.ts');
+        const dbPath = require.resolve('../src/db.ts');
+        const signingHandlerPath = require.resolve('../src/signing-handler.ts');
+        const migrationPath = require.resolve('../src/migration.ts');
+        const handlerFilePath = require.resolve('../src/handler.ts');
+        const deletedStorage: string[] = [];
+        const listeners = new Map<string, Array<(...args: any[]) => unknown>>();
+
+        const collectStorageMock = {
+            async list(prefix: string) {
+                return [...stored.keys()]
+                    .filter((path) => path.startsWith(prefix))
+                    .map((path) => ({ path }));
+            },
+            async del(paths: string[]) {
+                deletedStorage.push(...paths);
+                for (const path of paths) stored.delete(path);
+            },
+        };
+
+        const reqTmp = {
+            _id: new ObjectId(),
+            domainId: 'd_tmp',
+            kind: 'signing',
+            signing: { templateAsset: { storagePath: 'collect/d_tmp/template.pdf', sha256: 'a'.repeat(64), size: 10 } },
+        };
+        const reqKeep = { _id: new ObjectId(), domainId: 'd_keep', kind: 'files' };
+        requestsColl.docs.push(reqTmp as any, reqKeep as any);
+        submissionsColl.docs.push(
+            { _id: new ObjectId(), domainId: 'd_tmp', requestId: reqTmp._id, uid: 101 } as any,
+            { _id: new ObjectId(), domainId: 'd_keep', requestId: reqKeep._id, uid: 101 } as any,
+        );
+        filesColl.docs.push(
+            { _id: new ObjectId(), domainId: 'd_tmp', requestId: reqTmp._id, uid: 101, fileId: 'f-tmp', storagePath: 'collect/d_tmp/f-tmp.pdf' } as any,
+            { _id: new ObjectId(), domainId: 'd_keep', requestId: reqKeep._id, uid: 101, fileId: 'f-keep', storagePath: 'collect/d_keep/f-keep.pdf' } as any,
+        );
+        stored.set('collect/d_tmp/template.pdf', Buffer.from('tpl'));
+        stored.set('collect/d_tmp/f-tmp.pdf', Buffer.from('file'));
+        stored.set('collect/d_keep/f-keep.pdf', Buffer.from('keep'));
+
+        const prevIndex = require.cache[indexPath];
+        const prevHydro = (globalThis as any).Hydro;
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === indexPath) {
+                if (request === 'hydrooj') return { StorageModel: collectStorageMock };
+                if (request === './src/db') return { ensureIndexes: async () => undefined, requestsColl, submissionsColl, filesColl };
+                if (request === './src/handler') return { applyHandlers: () => undefined };
+                if (request === './src/signing-handler') return { applySigningHandlers: () => undefined };
+                if (request === './src/migration') return { migrationScripts: [] };
+                if (request === './src/model') return model;
+                if (request === './src/auth') return {};
+                if (request === './src/course-query') return {};
+                if (request === './src/name-format') return {};
+                if (request === './src/types') return {};
+            }
+            if (parent?.filename && [signingHandlerPath, migrationPath, handlerFilePath].includes(parent.filename)) {
+                return {};
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+
+        try {
+            delete require.cache[indexPath];
+            (globalThis as any).Hydro = { model: {} };
+            const collectPlugin = require(indexPath) as typeof import('../index');
+            await collectPlugin.apply({
+                on(event: string, listener: (...args: any[]) => unknown) {
+                    const list = listeners.get(event) || [];
+                    list.push(listener);
+                    listeners.set(event, list);
+                    return () => undefined;
+                },
+                inject(_deps: string[], cb: (c: any) => void) {
+                    cb({ migration: { registerChannel() {} } });
+                },
+            } as any);
+
+            const deleteListeners = listeners.get('domain/delete') || [];
+            expect(deleteListeners.length).to.be.greaterThan(0);
+            for (const fn of deleteListeners) await fn('d_tmp');
+
+            expect(requestsColl.docs.map((d) => d.domainId)).to.deep.equal(['d_keep']);
+            expect(submissionsColl.docs.map((d) => d.domainId)).to.deep.equal(['d_keep']);
+            expect(filesColl.docs.map((d) => d.domainId)).to.deep.equal(['d_keep']);
+            expect(deletedStorage).to.have.members(['collect/d_tmp/template.pdf', 'collect/d_tmp/f-tmp.pdf']);
+            expect(stored.has('collect/d_keep/f-keep.pdf')).to.equal(true);
+            expect(stored.has('collect/d_tmp/template.pdf')).to.equal(false);
+            expect(stored.has('collect/d_tmp/f-tmp.pdf')).to.equal(false);
+        } finally {
+            Module._load = originalLoad;
+            (globalThis as any).Hydro = prevHydro;
+            if (prevIndex) require.cache[indexPath] = prevIndex;
+            else delete require.cache[indexPath];
+            delete require.cache[dbPath];
+        }
     });
 });

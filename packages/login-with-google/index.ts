@@ -1,4 +1,17 @@
-import { localizeError, localizedErrorText, Context, ForbiddenError, Handler, Schema, Service, superagent, SystemModel, TokenModel, UserFacingError } from 'hydrooj';
+import {
+    localizeError,
+    localizedErrorText,
+    Context,
+    ForbiddenError,
+    Handler,
+    Schema,
+    Service,
+    superagent,
+    SystemModel,
+    TokenModel,
+    UserFacingError,
+    ValidationError,
+} from 'hydrooj';
 
 function unescapedString(escapedString: string) {
     escapedString += Array.from({ length: 5 - (escapedString.length % 4) }).join('=');
@@ -44,17 +57,28 @@ export default class GoogleOAuthService extends Service {
                     const errorText = typeof raw === 'string' ? raw : '';
                     throw localizeError(new UserFacingError(errorText), 'External service returned an error: {0}', errorText);
                 }
-                const [url, s] = await Promise.all([SystemModel.get('server.url'), TokenModel.get(state, TokenModel.TYPE_OAUTH)]);
-                const res = await superagent.post('https://oauth2.googleapis.com/token').send({
-                    client_id: config.id,
-                    client_secret: config.secret,
-                    code,
-                    grant_type: 'authorization_code',
-                    redirect_uri: `${url}oauth/google/callback`,
-                });
+                const [url, s] = await Promise.all([
+                    SystemModel.get('server.url'),
+                    TokenModel.consume(state, TokenModel.TYPE_OAUTH, {}),
+                ]);
+                if (!s) throw new ValidationError('token');
+                const res = await superagent
+                    .post('https://oauth2.googleapis.com/token')
+                    .timeout({ response: 10000, deadline: 15000 })
+                    .send({
+                        client_id: config.id,
+                        client_secret: config.secret,
+                        code,
+                        grant_type: 'authorization_code',
+                        redirect_uri: `${url}oauth/google/callback`,
+                    });
+                if (typeof res.body?.id_token !== 'string' || !res.body.id_token) {
+                    throw new ForbiddenError(localizedErrorText`Invalid idToken`);
+                }
                 const payload = decodeJWT(res.body.id_token).payload;
-                await TokenModel.del(state, TokenModel.TYPE_OAUTH);
-                this.response.redirect = s.redirect;
+                if (!payload?.sub) {
+                    throw new ForbiddenError(localizedErrorText`Invalid idToken`);
+                }
                 return {
                     _id: payload.sub.toString(),
                     email: payload.email,

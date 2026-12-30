@@ -243,4 +243,104 @@ describe('subtask scoring', () => {
             assert.deepEqual(canceledIds, [3, 4], `parallelism=${concurrency}: all dependent cases must emit STATUS_CANCELED`);
         }
     });
+
+    it('executes 0-point min gate subtasks instead of pre-canceling cases and checks dependencies (#58:T04-B1)', async () => {
+        const started: number[] = [];
+        const pushed: Array<{ id: number | string; subtaskId: number; status: number }> = [];
+        let result: Partial<JudgeResultBody>;
+        const tasks = [
+            { id: 1, type: SubtaskType.min, score: 0, cases: [{ ...testcase, id: 1 }, { ...testcase, id: 2 }] },
+            { id: 2, type: SubtaskType.min, score: 100, if: [1], cases: [{ ...testcase, id: 3 }] },
+        ];
+        const ctx: Partial<Context> = {
+            config: await load(tasks),
+            meta: { problemOwner: 1 },
+            next(body: Partial<JudgeResultBody>) {
+                if (body.case) pushed.push({ id: body.case.id, subtaskId: body.case.subtaskId, status: body.case.status });
+            },
+            end(body: Partial<JudgeResultBody>) {
+                result = body;
+            },
+            startChildSpan(name: string) {
+                const span = trace.getTracer('test').startSpan(name);
+                return Object.assign(span, { [Symbol.dispose]: () => span.end() });
+            },
+        };
+
+        await runFlow(ctx as Context, {
+            compile: async () => undefined,
+            judgeCase: ({ id }) => async () => {
+                started.push(id);
+                return id === 1
+                    ? { id, subtaskId: 1, time: 1, memory: 1, message: '', status: STATUS.STATUS_WRONG_ANSWER, score: 0 }
+                    : { id, subtaskId: 2, time: 1, memory: 1, message: '', status: STATUS.STATUS_ACCEPTED, score: 100 };
+            },
+        });
+        assert.equal(started.includes(1), true, 'case 1 in 0-point min subtask must execute');
+        assert.equal(started.includes(3), false, 'dependent subtask 2 must not execute when subtask 1 fails');
+        assert.equal(result.status, STATUS.STATUS_WRONG_ANSWER);
+        assert.equal(result.score, 0);
+        assert.equal(result.subtasks[1].status, STATUS.STATUS_WRONG_ANSWER);
+        assert.equal(result.subtasks[2], undefined);
+
+        // When all cases in 0-point min gate pass, every gate case runs and dependent subtask 2 awards 100
+        const startedPassing: number[] = [];
+        const passing = await judge(tasks, async (id) => {
+            startedPassing.push(id);
+            return STATUS.STATUS_ACCEPTED;
+        });
+        assert.deepEqual(startedPassing.sort((a, b) => a - b), [1, 2, 3]);
+        assert.equal(passing.status, STATUS.STATUS_ACCEPTED);
+        assert.equal(passing.score, 100);
+        assert.equal(passing.subtasks[1].status, STATUS.STATUS_ACCEPTED);
+        assert.equal(passing.subtasks[2].status, STATUS.STATUS_ACCEPTED);
+
+        // If case 1 passes AC and case 2 fails WA on a 2-case 0-point min gate, case 2 still executes and blocks subtask 2
+        const startedSecondFails: number[] = [];
+        const secondFails = await judge(tasks, async (id) => {
+            startedSecondFails.push(id);
+            return id === 2 ? STATUS.STATUS_WRONG_ANSWER : STATUS.STATUS_ACCEPTED;
+        });
+        assert.deepEqual(startedSecondFails.sort((a, b) => a - b), [1, 2]);
+        assert.equal(secondFails.status, STATUS.STATUS_WRONG_ANSWER);
+        assert.equal(secondFails.score, 0);
+        assert.equal(secondFails.subtasks[2], undefined);
+    });
+
+    it('omits progress: 0 on passing hackRejudge before sending end({ nop: true }) (#51:T04-A-04)', async () => {
+        const nextPayloads: Partial<JudgeResultBody>[] = [];
+        let endPayload: Partial<JudgeResultBody> | undefined;
+        const tasks = [
+            { id: 1, score: 100, cases: [{ ...testcase, id: 1, input: 'subtask-scoring.spec.ts' }] },
+        ];
+        const ctx: Partial<Context> = {
+            config: await load(tasks),
+            meta: { problemOwner: 1, hackRejudge: 'subtask-scoring.spec.ts' },
+            next(body: Partial<JudgeResultBody>) {
+                nextPayloads.push(body);
+            },
+            end(body: Partial<JudgeResultBody>) {
+                endPayload = body;
+            },
+            startChildSpan(name: string) {
+                const span = trace.getTracer('test').startSpan(name);
+                return Object.assign(span, { [Symbol.dispose]: () => span.end() });
+            },
+        };
+        await runFlow(ctx as Context, {
+            compile: async () => undefined,
+            judgeCase: ({ id, score }) => async () => ({
+                id,
+                subtaskId: 1,
+                time: 1,
+                memory: 1,
+                message: '',
+                status: STATUS.STATUS_ACCEPTED,
+                score,
+            }),
+        });
+        assert.equal(nextPayloads.some((p) => 'progress' in p), false, 'hackRejudge must not overwrite AC progress with progress: 0');
+        assert.equal(nextPayloads.some((p) => p.case?.id === 1), true);
+        assert.deepEqual(endPayload, { nop: true });
+    });
 });

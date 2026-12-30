@@ -89,9 +89,27 @@ function canonicalObjectIdArray(value: unknown, field: string): string[] {
     return value.map((item, index) => canonicalObjectId(item, `${field}.${index}`)).sort();
 }
 
-export function assertProblemBatchMindmapState(pdoc: ProblemBatchFactProblem, expectedMapId: string, expectedNodeIds: string[], label: string): void {
-    const mapId = canonicalObjectId(pdoc.knowledgeMapId, `${label}.knowledgeMapId`);
-    const expectedMap = canonicalObjectId(expectedMapId, `${label}.expectedKnowledgeMapId`);
+export function assertProblemBatchMindmapState(
+    pdoc: ProblemBatchFactProblem,
+    expectedMapIdOrIds: string | readonly string[],
+    expectedNodeIds: string[],
+    label: string,
+): void {
+    const expectedMaps = canonicalObjectIdArray(
+        Array.isArray(expectedMapIdOrIds) ? expectedMapIdOrIds : [expectedMapIdOrIds],
+        `${label}.expectedKnowledgeMapIds`,
+    );
+    if (pdoc.knowledgeMapId !== undefined && pdoc.knowledgeMapId !== null && pdoc.knowledgeMapId !== '') {
+        const mapId = canonicalObjectId(pdoc.knowledgeMapId, `${label}.knowledgeMapId`);
+        if (expectedMaps.length !== 1 || mapId !== expectedMaps[0]) {
+            fail(`${label}: batch problem knowledge map or nodes differ from the manifest`, 'BATCH_IMPORT_MINDMAP_CONFLICT', {
+                expectedMapIds: expectedMaps,
+                actualMapId: mapId,
+                expectedNodeIds: canonicalObjectIdArray(expectedNodeIds, `${label}.expectedKnowledgeNodeIds`),
+                actualCanonicalNodeIds: [],
+            });
+        }
+    }
     const expectedNodes = canonicalObjectIdArray(expectedNodeIds, `${label}.expectedKnowledgeNodeIds`);
     let knowledgeNodeIds: string[];
     try {
@@ -101,10 +119,9 @@ export function assertProblemBatchMindmapState(pdoc: ProblemBatchFactProblem, ex
             cause: error instanceof Error ? error.message : String(error),
         });
     }
-    if (mapId !== expectedMap || canonicalJson(knowledgeNodeIds) !== canonicalJson(expectedNodes)) {
+    if (canonicalJson(knowledgeNodeIds) !== canonicalJson(expectedNodes)) {
         fail(`${label}: batch problem knowledge map or nodes differ from the manifest`, 'BATCH_IMPORT_MINDMAP_CONFLICT', {
-            expectedMapId: expectedMap,
-            actualMapId: mapId,
+            expectedMapIds: expectedMaps,
             expectedNodeIds: expectedNodes,
             actualCanonicalNodeIds: knowledgeNodeIds,
         });
@@ -291,13 +308,13 @@ export async function buildProblemBatchProductionFacts(
     }
     const knowledgeMaps = [...knowledgeMapTitles].map(([id, title]) => ({ id, title })).sort((left, right) => left.id.localeCompare(right.id));
     const canonicalNodeById = new Map(canonicalMindmapNodes.map((node) => [node.id, node]));
-    const knowledgeMapByProblem = new Map<string, string>();
+    const knowledgeMapsByProblem = new Map<string, string[]>();
     for (const entry of batch.problems) {
-        const entryMaps = [...new Set(entry.mindmapNodeIds.map((id) => canonicalNodeById.get(id)?.mapId || ''))];
-        if (entryMaps.length !== 1 || !entryMaps[0]) {
-            fail(`${entry.sourceProblemCode}: mindmap nodes must belong to exactly one knowledge map`, 'BATCH_IMPORT_MINDMAP_CONFLICT', entryMaps);
+        const resolved = entry.mindmapNodeIds.map((id) => canonicalNodeById.get(id)?.mapId || '');
+        if (!resolved.length || resolved.some((id) => !id)) {
+            fail(`${entry.sourceProblemCode}: mindmap nodes must resolve to valid public knowledge maps`, 'BATCH_IMPORT_MINDMAP_CONFLICT', resolved);
         }
-        knowledgeMapByProblem.set(entry.sourceProblemCode, entryMaps[0]);
+        knowledgeMapsByProblem.set(entry.sourceProblemCode, [...new Set(resolved)].sort());
     }
 
     const existing = await repository.getBatchProblems(batch.manifest.domain, batch.manifest.batchId);
@@ -317,7 +334,8 @@ export async function buildProblemBatchProductionFacts(
     const problems: ProblemBatchProductionFacts['problems'] = [];
     let sequence = counter;
     for (const entry of batch.problems) {
-        const knowledgeMapId = knowledgeMapByProblem.get(entry.sourceProblemCode)!;
+        const knowledgeMapIds = knowledgeMapsByProblem.get(entry.sourceProblemCode)!;
+        const legacyKnowledgeMap = knowledgeMapIds.length === 1 ? { knowledgeMapId: knowledgeMapIds[0] } : {};
         const pdoc = byCode.get(entry.sourceProblemCode);
         if (pdoc) {
             if (
@@ -333,13 +351,14 @@ export async function buildProblemBatchProductionFacts(
             if (batch.manifest.training === null && pdoc.managedAuthoring?.pendingTrainingPlacement !== undefined) {
                 fail(`${entry.sourceProblemCode}: problem-bank import has an unexpected pending training placement`);
             }
-            assertProblemBatchMindmapState(pdoc, knowledgeMapId, entry.mindmapNodeIds, entry.sourceProblemCode);
+            assertProblemBatchMindmapState(pdoc, knowledgeMapIds, entry.mindmapNodeIds, entry.sourceProblemCode);
             await assertAuthorPermit(repository, batch.manifest.domain, pdoc.docId, batch.manifest.author.uid);
             problems.push({
                 sourceProblemCode: entry.sourceProblemCode,
                 fingerprint: entry.fingerprint,
                 pid: pdoc.pid,
-                knowledgeMapId,
+                ...legacyKnowledgeMap,
+                knowledgeMapIds,
                 state: problemBatchDocumentState(pdoc),
                 docId: pdoc.docId,
             });
@@ -350,7 +369,8 @@ export async function buildProblemBatchProductionFacts(
                 sourceProblemCode: entry.sourceProblemCode,
                 fingerprint: entry.fingerprint,
                 pid: formatManagedProblemPid(sourceMeta, sequence, templates, customPrefix),
-                knowledgeMapId,
+                ...legacyKnowledgeMap,
+                knowledgeMapIds,
                 state: 'new',
             });
         }

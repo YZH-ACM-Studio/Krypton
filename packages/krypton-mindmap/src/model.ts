@@ -236,9 +236,27 @@ export function difficultyOf(problem: { nSubmit?: number; nAccept?: number }): n
     return 6;
 }
 
-export function isProtectedPublicProblem(doc: Pick<ReferencingProblemDocument, 'hidden' | 'schoolBank' | 'archivedAt'>): boolean {
+function redactVisibleSummaries(summaries: readonly ProblemSummary[], actor?: MindmapActor | null): ProblemSummary[] {
+    if (actor && isSystemAdmin(actor)) return [...summaries];
+    return summaries.filter(
+        (summary) =>
+            (!summary.hidden || summary.inSchoolBank === true) &&
+            actor?._aclFencedPids?.has(summary.docId) !== true,
+    );
+}
+
+function visibleProblemSummaries(docs: readonly ReferencingProblemDocument[], actor?: MindmapActor | null): ProblemSummary[] {
+    return redactVisibleSummaries(docs.map(asProblemSummary), actor);
+}
+
+export function isProtectedPublicProblem(
+    doc: Pick<ReferencingProblemDocument, 'hidden' | 'schoolBank' | 'archivedAt' | 'managedAuthoring'>,
+): boolean {
     if (doc.archivedAt != null) return false;
-    return doc.hidden !== true || doc.schoolBank?.sharedAt != null;
+    const managedCount = Array.isArray(doc.managedAuthoring?.selectedMindmapNodeIds)
+        ? doc.managedAuthoring.selectedMindmapNodeIds.length
+        : 0;
+    return doc.hidden !== true || doc.schoolBank?.sharedAt != null || managedCount > 0;
 }
 
 function referencedNodeIdsOfProblem(doc: ReferencingProblemDocument): string[] {
@@ -274,13 +292,14 @@ export async function findProtectedPublicNodeReferences(
         docType: HYDRO_PROBLEM_DOCTYPE,
         archivedAt: { $exists: false },
         ...(domainId ? { domainId } : {}),
-        $and: [
+        $or: [
             {
-                $or: [{ hidden: { $ne: true } }, { 'schoolBank.sharedAt': { $exists: true } }],
+                $and: [
+                    { $or: [{ hidden: { $ne: true } }, { 'schoolBank.sharedAt': { $exists: true } }] },
+                    { knowledgeNodeIds: { $in: nodeIds } },
+                ],
             },
-            {
-                $or: [{ knowledgeNodeIds: { $in: nodeIds } }, { 'managedAuthoring.selectedMindmapNodeIds': { $in: nodeIds } }],
-            },
+            { 'managedAuthoring.selectedMindmapNodeIds': { $in: nodeIds } },
         ],
     };
     const cursor = session ? documentColl.find(filter, { session }) : documentColl.find(filter);
@@ -520,6 +539,7 @@ async function assertReparentKeepsProtectedPublicTags(
     newParentId: ObjectId,
     allNodes: MindmapNodeDoc[],
     subtree: Set<string>,
+    actor: MindmapActor,
     session?: ClientSession,
 ): Promise<void> {
     if (sameId(movingNode.parentId, newParentId)) return;
@@ -530,15 +550,19 @@ async function assertReparentKeepsProtectedPublicTags(
     const currentById = new Map(allNodes.map((node) => [node._id.toHexString(), node]));
     const movedById = new Map(currentById);
     movedById.set(movingNode._id.toHexString(), { ...movingNode, parentId: newParentId });
-    const affected: ProblemSummary[] = [];
+    const affected: ReferencingProblemDocument[] = [];
     for (const problem of references) {
         const selectedInThisMap = referencedNodeIdsOfProblem(problem).filter((id) => currentById.has(id));
         const before = tagsForSingleMapSelection(selectedInThisMap, currentById);
         const after = tagsForSingleMapSelection(selectedInThisMap, movedById);
-        if (!arraysEqual(before, after)) affected.push(asProblemSummary(problem));
+        if (!arraysEqual(before, after)) affected.push(problem);
     }
     if (affected.length) {
-        conflict(localizedErrorText`移动会改变已公开或学校题库题目的继承标签，请先迁移相关题目后再调整结构`, 'inherited-tags-change', affected);
+        conflict(
+            localizedErrorText`移动会改变已公开或学校题库题目的继承标签，请先迁移相关题目后再调整结构`,
+            'inherited-tags-change',
+            visibleProblemSummaries(affected, actor),
+        );
     }
 }
 
@@ -861,6 +885,7 @@ async function findPublishedPublicNonRootNodeHexes(
 async function assertProblemsStillHavePublishedNodeAfterMapDemotion(
     demotedMapId: ObjectId,
     demotedNodeIds: ObjectId[],
+    actor: MindmapActor,
     session?: ClientSession,
 ): Promise<void> {
     if (!demotedNodeIds.length) return;
@@ -887,7 +912,7 @@ async function assertProblemsStillHavePublishedNodeAfterMapDemotion(
         conflict(
             localizedErrorText`该导图下存在公开题或学校题库题且未挂载其他已发布公共导图节点，不能退回草稿`,
             'public-problem-requires-published-node',
-            blocked.map(asProblemSummary),
+            visibleProblemSummaries(blocked, actor),
         );
     }
 }
@@ -944,6 +969,7 @@ export async function updatePublicMindmap(input: MutationContext & {
             await assertProblemsStillHavePublishedNodeAfterMapDemotion(
                 mapId,
                 mapNodes.map((n) => n._id),
+                input.actor,
                 session,
             );
         }
@@ -1000,7 +1026,11 @@ export async function deletePublicMindmap(input: MutationContext & {
         }
         const refs = await findProtectedPublicNodeReferences([map.rootNodeId], undefined, session);
         if (refs.length) {
-            conflict(localizedErrorText`该公共导图仍被公开题或学校题库题挂载，不能删除`, 'map-referenced-by-problems', refs.map(asProblemSummary));
+            conflict(
+                localizedErrorText`该公共导图仍被公开题或学校题库题挂载，不能删除`,
+                'map-referenced-by-problems',
+                visibleProblemSummaries(refs, input.actor),
+            );
         }
         if (map.updatedAt.getTime() !== input.expectedUpdatedAt.getTime()) {
             await staleOrMissingMap(mapId, session);
@@ -1594,7 +1624,7 @@ async function updateNodeInternal(
                 conflict(
                     localizedErrorText`该节点或其子节点已被公开题或学校题库题引用，不能直接修改标签`,
                     'referenced-tags-locked',
-                    refs.map(asProblemSummary),
+                    visibleProblemSummaries(refs, input.actor),
                 );
             }
             if (map.updatedAt.getTime() !== input.expectedMapUpdatedAt.getTime()) await staleOrMissingMap(mapId, session);
@@ -1716,7 +1746,7 @@ async function moveNodeInternal(
             const subtree = descendantsOf(id.toHexString(), indexChildren(allNodes));
             if (subtree.has(newParentId.toHexString())) conflict(localizedErrorText`节点不能移动到自己的后代中`, 'descendant-parent');
             if (expectedKind === 'public') {
-                await assertReparentKeepsProtectedPublicTags(mapId, node, newParentId, allNodes, subtree, session);
+                await assertReparentKeepsProtectedPublicTags(mapId, node, newParentId, allNodes, subtree, input.actor, session);
             }
 
             const order = insertionOrder(siblings, resolvedTargetIndex);
@@ -1859,7 +1889,11 @@ async function deleteNodeInternal(
         if (expectedKind === 'public') {
             const refs = await findProtectedPublicNodeReferences([id], undefined, session);
             if (refs.length) {
-                conflict(localizedErrorText`该节点仍被公开题或学校题库题挂载，不能删除，请先批量迁移题目`, 'node-referenced', refs.map(asProblemSummary));
+                conflict(
+                    localizedErrorText`该节点仍被公开题或学校题库题挂载，不能删除，请先批量迁移题目`,
+                    'node-referenced',
+                    visibleProblemSummaries(refs, input.actor),
+                );
             }
         }
         if (map.updatedAt.getTime() !== input.expectedMapUpdatedAt.getTime()) await staleOrMissingMap(mapId, session);
@@ -2439,12 +2473,14 @@ export async function detachProblemFromPublicNode(input: MutationContext & {
     const remainingIds = existingIds.filter((id) => !id.equals(nodeId));
     const remainingManagedIds = isManaged ? existingManagedIds.filter((id) => !id.equals(nodeId)) : [];
     if (isProtectedPublicProblem(pdoc)) {
-        const stillHasPublished = await hasPublishedPublicMindmapNode(remainingIds);
+        const checkIds =
+            pdoc.hidden !== true || pdoc.schoolBank?.sharedAt != null || !isManaged ? remainingIds : remainingManagedIds;
+        const stillHasPublished = await hasPublishedPublicMindmapNode(checkIds);
         if (!stillHasPublished) {
             conflict(
                 localizedErrorText`已公开或已加入学校题库的题目至少需保留 1 个已发布公共导图节点，不能移除最后一个节点`,
                 'last-published-public-node',
-                [asProblemSummary(pdoc)],
+                visibleProblemSummaries([pdoc], input.actor),
             );
         }
     }
@@ -2563,18 +2599,21 @@ export async function migratePublicNodeProblems(
         // If destination map is draft, verify no protected problem loses its last published public node (2 batch queries, zero N+1)!
         if (!isPublishedPublicMindmap(toMap)) {
             const publishedNodeHexes = await findPublishedPublicNonRootNodeHexes(allReferencedIds, session);
-            const blocked: ProblemSummary[] = [];
+            const blocked: ReferencingProblemDocument[] = [];
             for (const problem of problems) {
                 if (!isProtectedPublicProblem(problem)) continue;
-                const nextKnowledgeIds = replaceIds(problem.knowledgeNodeIds);
-                const stillPublished = nextKnowledgeIds.some((id) => publishedNodeHexes.has(id.toHexString()));
-                if (!stillPublished) blocked.push(asProblemSummary(problem));
+                const nextIds =
+                    problem.hidden !== true || problem.schoolBank?.sharedAt != null
+                        ? replaceIds(problem.knowledgeNodeIds)
+                        : replaceIds(problem.managedAuthoring?.selectedMindmapNodeIds);
+                const stillPublished = nextIds.some((id) => publishedNodeHexes.has(id.toHexString()));
+                if (!stillPublished) blocked.push(problem);
             }
             if (blocked.length) {
                 conflict(
                     localizedErrorText`目标导图处于草稿状态，无法接收无其他已发布节点的公开题或学校题库题`,
                     'target-map-is-draft',
-                    blocked,
+                    visibleProblemSummaries(blocked, actor),
                 );
             }
         }
@@ -2631,9 +2670,7 @@ export async function migratePublicNodeProblems(
         toNodeId.toHexString(),
         migrated.length,
     );
-    const visibleMigrated = isSystemAdmin(actor)
-        ? migrated
-        : migrated.filter((p) => (!p.hidden || p.inSchoolBank === true) && actor._aclFencedPids?.has(p.docId) !== true);
+    const visibleMigrated = redactVisibleSummaries(migrated, actor);
     return {
         fromNodeId: fromNodeId.toHexString(),
         toNodeId: toNodeId.toHexString(),

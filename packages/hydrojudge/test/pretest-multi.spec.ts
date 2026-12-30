@@ -91,4 +91,34 @@ describe('pretest judge multi-case execution', () => {
         ]);
         expect(final.status).to.equal(STATUS.STATUS_ACCEPTED);
     });
+
+    it('sets ctx.config.count to input.length so addProgress is finite across count=0 and formal counts (#51:T04-A-05)', async () => {
+        for (const initialCount of [0, 50]) {
+            receivedInputs.length = 0;
+            const addProgressValues: number[] = [];
+            const disposableSpan = {
+                setAttributes() {},
+                [Symbol.dispose]() {},
+            };
+            const ctx: any = {
+                rid: 'pretest-progress-rid',
+                lang: 'cc.cc17',
+                code: { content: 'program' },
+                input: ['first', 'second'],
+                config: { time: '1s', memory: '256m', count: initialCount },
+                meta: {},
+                session: { getLang: () => ({}) },
+                compile: async () => ({ execute: 'program', copyIn: {} }),
+                next(payload: any) {
+                    if (payload.case) addProgressValues.push(payload.addProgress);
+                },
+                end() {},
+                startChildSpan: () => disposableSpan,
+                runAnalysis: async () => {},
+            };
+
+            await judge(ctx);
+            expect(addProgressValues).to.deep.equal([50, 50]);
+        }
+    });
 });

@@ -536,15 +536,19 @@ export class RedemptionService {
             if (input.targetKind || input.targetId || input.stageId !== undefined) {
                 const targetKind = input.targetKind || batch.targetKind;
                 const targetId = input.targetId || batch.targetId;
-                const stageId = input.stageId ?? batch.stageId;
+                const stageId = input.stageId !== undefined
+                    ? input.stageId
+                    : targetKind === 'problem_set_stage'
+                      ? batch.stageId
+                      : ACCESS_ENTITLEMENT_WHOLE_SET_STAGE;
                 const tdoc = await this.resolveTarget(input.domainId, targetKind, targetId, stageId);
                 await assertCanManageTargetOrHide(input.domainId, input.user, tdoc, targetKind);
                 $set.targetKind = targetKind;
                 $set.targetId = targetId;
                 $set.stageId = stageId;
             }
-            if (input.allowedGroupIds) $set.allowedGroupIds = Array.from(new Set(input.allowedGroupIds));
-        } else if (input.targetKind || input.targetId || input.stageId !== undefined || input.allowedGroupIds) {
+            if (input.allowedGroupIds !== undefined) $set.allowedGroupIds = Array.from(new Set(input.allowedGroupIds));
+        } else if (input.targetKind || input.targetId || input.stageId !== undefined || input.allowedGroupIds !== undefined) {
             throw new ValidationError('batch', null, localizedErrorText`首次兑换后不能修改目标和允许用户组`);
         }
         const codeSet: Partial<RedemptionCodeDoc> = {};

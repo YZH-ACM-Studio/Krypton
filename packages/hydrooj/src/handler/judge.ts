@@ -71,7 +71,7 @@ function processPayload(body: Partial<JudgeResultBody>) {
     if (Number.isFinite(body.memory)) $set.memory = body.memory;
     if (body.progress !== undefined) $set.progress = body.progress;
     if (body.subtasks) $set.subtasks = body.subtasks;
-    if (body.addProgress) $inc.progress = body.addProgress;
+    if (Number.isFinite(body.addProgress)) $inc.progress = body.addProgress;
     return {
         $set,
         $push,

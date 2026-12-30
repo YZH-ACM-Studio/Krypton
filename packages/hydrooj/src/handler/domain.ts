@@ -446,6 +446,10 @@ class DomainUserGroupHandler extends ManageHandler {
     }
 }
 
+function safeRedirect(redirect: unknown, fallback: string): string {
+    return typeof redirect === 'string' && /^\/(?:[^/\\]|$)/.test(redirect) ? redirect : fallback;
+}
+
 export class DomainJoinHandler extends Handler {
     joinSettings: any;
     noCheckPermView = true;
@@ -479,7 +483,7 @@ export class DomainJoinHandler extends Handler {
         this.response.body = {
             joinSettings: this.joinSettings ? omit(this.joinSettings, ['code']) : this.joinSettings,
             code,
-            redirect,
+            redirect: safeRedirect(redirect, ''),
             target,
             domainInfo,
         };
@@ -504,7 +508,10 @@ export class DomainJoinHandler extends Handler {
             }),
             oplog.log(this, 'domain.join', {}),
         ]);
-        this.response.redirect = redirect || this.url('homepage', { domainId: target, query: { notification: 'Successfully joined domain.' } });
+        this.response.redirect = safeRedirect(
+            redirect,
+            this.url('homepage', { domainId: target, query: { notification: 'Successfully joined domain.' } }),
+        );
     }
 }
 

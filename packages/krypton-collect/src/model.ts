@@ -13,9 +13,12 @@ import {
     listAttachableGroups,
     nanoid,
     ObjectId,
+    PERM,
     PRIV,
     StorageModel,
     studentDirectory,
+    TrainingModel,
+    TrainingNotFoundError,
     UserModel,
 } from 'hydrooj';
 import type { Filter } from 'mongodb';
@@ -45,7 +48,7 @@ import {
     slotPreviewExt,
 } from './name-format';
 import { zipStudentFolder } from './pack-format';
-import { assertSigningDocumentReady } from './signing-protocol';
+import { assertSigningDocumentReady, signingRoundOpen } from './signing-protocol';
 import type { SigningStudent } from './signing-types';
 import {
     COLLECT_ALLOWED_EXTS,
@@ -73,6 +76,7 @@ export interface CollectActor {
     hasPriv(priv: number): boolean;
     /** This request's user. Missing means no parent schools, not every school. */
     parentSchoolId?: ObjectId[];
+    _udoc?: { _id?: number; parentSchoolId?: unknown };
 }
 
 /** Editor checkbox row. Live groups copy directory fields; deleted rows omit schoolId. */
@@ -770,6 +774,7 @@ export async function createRequest(
         lastNudgeAt: null,
         lastNudgeBy: 0,
     };
+    await assertCourseRefAttachable(domainId, actor, null, doc.courseRef);
     assertRequireCourseExamCompleteAllowed(doc.courseRef, doc.requireCourseExamComplete === true);
     // Drafts skip the same-school check. New ids must still be attachable before insert.
     await assertCollectGroupsAttachable(domainId, actor, [], doc.groupIds);
@@ -867,6 +872,7 @@ async function applyRequestUpdate(
     await assertCollectGroupsAttachable(domainId, actor, current.groupIds, nextGroupIds);
 
     const nextCourseRef = patch.courseRef !== undefined ? set.courseRef ?? null : current.courseRef;
+    await assertCourseRefAttachable(domainId, actor, current.courseRef, nextCourseRef);
     const nextRequire = patch.requireCourseExamComplete !== undefined
         ? set.requireCourseExamComplete === true
         : current.requireCourseExamComplete === true;
@@ -1377,16 +1383,80 @@ function studentAudienceFilter(
     };
 }
 
+export function canActorManageCourse(
+    actor: CollectActor,
+    courseDoc: { owner?: number; maintainer?: number[]; kind?: unknown },
+): boolean {
+    const maybeOwn = (actor as unknown as { own?: (doc: unknown) => boolean }).own;
+    const owns =
+        typeof maybeOwn === 'function'
+            ? maybeOwn.call(actor, courseDoc)
+            : courseDoc.owner === actor._id
+              || (Array.isArray(courseDoc.maintainer) && courseDoc.maintainer.includes(actor._id));
+    return owns || actor.hasPerm(PERM.PERM_EDIT_COURSE) || actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+}
+
+export async function assertCourseRefAttachable(
+    domainId: string,
+    actor: CollectActor,
+    previousCourseRef: CollectCourseRef | null,
+    nextCourseRef: CollectCourseRef | null,
+): Promise<void> {
+    if (!nextCourseRef) return;
+    if (
+        previousCourseRef
+        && String(previousCourseRef.courseId) === String(nextCourseRef.courseId)
+        && previousCourseRef.chapterId === nextCourseRef.chapterId
+    ) {
+        return;
+    }
+    let course: { kind?: unknown; owner?: number; maintainer?: number[]; dag?: Array<{ _id?: unknown }> } | null = null;
+    try {
+        course = await TrainingModel.get(domainId, nextCourseRef.courseId);
+    } catch (error) {
+        if ((error as { name?: string })?.name !== 'TrainingNotFoundError' && !(error instanceof TrainingNotFoundError)) {
+            throw error;
+        }
+    }
+    if (!course || course.kind !== 'course') {
+        throw new CollectForbiddenError('关联课程不存在');
+    }
+    if (!canActorManageCourse(actor, course)) {
+        throw new CollectForbiddenError('无权关联该课程');
+    }
+    if (nextCourseRef.chapterId !== undefined) {
+        const hasChapter = Array.isArray(course.dag)
+            && course.dag.some((node) => Number(node?._id) === nextCourseRef.chapterId);
+        if (!hasChapter) {
+            throw new CollectForbiddenError('课程章节不存在');
+        }
+    }
+}
+
+export function isCollectSubmissionComplete(
+    row: Pick<CollectSubmissionDoc, 'kind' | 'status' | 'signing' | 'currentFiles'> | null | undefined,
+): boolean {
+    if (!row || row.status !== 'submitted') return false;
+    if (collectKind(row) !== 'signing') return true;
+    const fileId = row.currentFiles?.[0]?.fileId;
+    if (!fileId || !row.signing) return false;
+    if (Array.isArray(row.signing.acceptedFileIds) && !row.signing.acceptedFileIds.includes(fileId)) {
+        return false;
+    }
+    return !signingRoundOpen(row.signing);
+}
+
 export async function listRequestsAndSubmissionsForStudent(
     domainId: string,
     uid: number,
 ): Promise<{ requests: CollectRequestDoc[]; submissions: CollectSubmissionDoc[] }> {
     assertDomainId(domainId);
     if (!Number.isSafeInteger(uid) || uid < 2) return { requests: [], submissions: [] };
-    const [submissions, student] = await Promise.all([
-        submissionsColl.find({ domainId, uid }).toArray(),
-        userbindOrThrow().then((ub) => ub.findStudentByUserId(domainId, uid)),
-    ]);
+    const student = await userbindOrThrow().then((ub) => ub.findStudentByUserId(domainId, uid));
+    const subFilter: Filter<CollectSubmissionDoc> = student?._id
+        ? { domainId, $or: [{ uid, kind: { $ne: 'signing' } }, { kind: 'signing', studentRecordId: student._id }] }
+        : { domainId, uid, kind: { $ne: 'signing' } };
+    const submissions = await submissionsColl.find(subFilter).toArray();
     const submittedRequestIds = submissions
         .filter((row) => row.status === 'submitted')
         .map((row) => row.requestId);
@@ -1442,13 +1512,25 @@ export async function listPendingForUser(domainId: string, uid: number): Promise
     requests.forEach(collectKind);
     const open = requests.filter((request) => studentMatchesAudience(student, request));
     if (!open.length) return [];
+    const hasSigning = open.some((request) => collectKind(request) === 'signing');
     const submissions = await submissionsColl
         .find(
-            { domainId, uid, requestId: { $in: open.map((request) => request._id) }, status: 'submitted' },
-            { projection: { requestId: 1, status: 1 } },
+            hasSigning
+                ? {
+                      domainId,
+                      requestId: { $in: open.map((request) => request._id) },
+                      status: 'submitted',
+                      $or: student?._id
+                          ? [{ uid, kind: { $ne: 'signing' } }, { kind: 'signing', studentRecordId: student._id }]
+                          : [{ uid, kind: { $ne: 'signing' } }],
+                  }
+                : { domainId, uid, requestId: { $in: open.map((request) => request._id) }, status: 'submitted' },
+            hasSigning
+                ? { projection: { requestId: 1, kind: 1, status: 1, signing: 1, currentFiles: 1, studentRecordId: 1 } }
+                : { projection: { requestId: 1, status: 1 } },
         )
         .toArray();
-    const submitted = new Set(submissions.filter((row) => row.status === 'submitted').map((row) => String(row.requestId)));
+    const submitted = new Set(submissions.filter((row) => isCollectSubmissionComplete(row)).map((row) => String(row.requestId)));
     return open.filter((request) => !submitted.has(String(request._id)));
 }
 

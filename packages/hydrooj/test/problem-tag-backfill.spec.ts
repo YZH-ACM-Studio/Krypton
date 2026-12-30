@@ -40,12 +40,14 @@ const uniqueId = '64b000000000000000000002';
 const ambiguousAId = '64b000000000000000000003';
 const ambiguousBId = '64b000000000000000000004';
 const brokenId = '64b000000000000000000005';
+const secondLeafId = '64b000000000000000000006';
 const missingParentId = '64b000000000000000000099';
 const missingNodeId = '64b000000000000000000098';
 
 const mindmapFacts = normalizeProblemTagBackfillMindmapFacts([
     { _id: rootId, mapId, mapTitle, mapRootNodeId: rootId, mapVisibility: 'public', parentId: null, topic: '算法', tags: ['基础算法'], updatedAt: '2026-07-01T00:00:00.000Z' },
     { _id: uniqueId, mapId, mapTitle, mapRootNodeId: rootId, mapVisibility: 'public', parentId: rootId, topic: '二分', tags: ['二分'], updatedAt: '2026-07-02T00:00:00.000Z' },
+    { _id: secondLeafId, mapId, mapTitle, mapRootNodeId: rootId, mapVisibility: 'public', parentId: rootId, topic: '动态规划', tags: ['动态规划'], updatedAt: '2026-07-02T01:00:00.000Z' },
     { _id: ambiguousAId, mapId, mapTitle, mapRootNodeId: rootId, mapVisibility: 'public', parentId: rootId, topic: '图论甲', tags: ['共享标签'], updatedAt: '2026-07-03T00:00:00.000Z' },
     { _id: ambiguousBId, mapId, mapTitle, mapRootNodeId: rootId, mapVisibility: 'public', parentId: rootId, topic: '图论乙', tags: ['共享标签'], updatedAt: '2026-07-04T00:00:00.000Z' },
     { _id: brokenId, mapId, mapTitle, mapRootNodeId: rootId, mapVisibility: 'public', parentId: missingParentId, topic: '坏路径', tags: ['坏路径'], updatedAt: '2026-07-05T00:00:00.000Z' },
@@ -61,7 +63,6 @@ function snapshot(docId: number, patch: Record<string, unknown> = {}, structureR
         title: `Problem ${docId}`,
         owner: 2,
         tag: ['二分'],
-        knowledgeMapId: mapId,
         hidden: false,
         config: { time: '1s', memory: '256m' },
         data: [{ name: '1.in' }, { name: '1.out' }],
@@ -154,7 +155,7 @@ class FixtureRuntimeAdapter extends FixturePlanAdapter implements ProblemTagBack
 }
 
 async function readyReport(count = 2): Promise<ProblemTagBackfillReport> {
-    const problems = [snapshot(101, { tag: ['PAT乙级', '二分'] }), snapshot(102, { tag: ['基础算法'] })].slice(0, count);
+    const problems = [snapshot(101, { tag: ['PAT乙级', '二分'] }), snapshot(102, { tag: ['动态规划'] })].slice(0, count);
     return planProblemTagBackfill(new FixturePlanAdapter(problems), new Date('2026-07-18T00:00:00.000Z'));
 }
 
@@ -591,7 +592,7 @@ const facts = factsLib.normalizeProblemTagBackfillMindmapFacts([
 ]);
 const problem = createProblemTagBackfillSnapshot({
   _id: 'fixture', domainId: 'system', docType: 10, docId: 501, pid: 'T501', title: 'CLI fixture', owner: 2,
-  tag: ['二分'], knowledgeMapId: ${JSON.stringify(mapId)}, structureRevision: 2, hidden: false, config: {}, data: [], additional_file: [], content: 'statement', html: false,
+  tag: ['二分'], structureRevision: 2, hidden: false, config: {}, data: [], additional_file: [], content: 'statement', html: false,
 }, 0);
 const mindmapFingerprint = factsLib.problemTagBackfillMindmapFingerprint(facts);
 const adapter = {
@@ -711,7 +712,18 @@ describe('ARCH-002 ReadonlyProblemTagBackfillAdapter -> HydroProblemTagBackfillA
         const leafObjectId = new ObjectId(uniqueId);
         const now = new Date('2026-07-01T00:00:00.000Z');
         const memDb = makeInMemoryDb({
-            'mindmap.maps': [{ _id: mapObjectId, title: mapTitle, rootNodeId: rootObjectId, visibility: 'public', layoutDirection: 'RIGHT', createdAt: now, updatedAt: now }],
+            'mindmap.maps': [
+                {
+                    _id: mapObjectId,
+                    kind: 'public',
+                    publicVisibility: 'public',
+                    title: mapTitle,
+                    rootNodeId: rootObjectId,
+                    layoutDirection: 'RIGHT',
+                    createdAt: now,
+                    updatedAt: now,
+                },
+            ],
             'mindmap.nodes': [
                 { _id: rootObjectId, mapId: mapObjectId, parentId: null, topic: '算法', tags: ['基础算法'], updatedAt: now },
                 { _id: leafObjectId, mapId: mapObjectId, parentId: rootObjectId, topic: '二分', tags: ['二分'], updatedAt: now },
@@ -726,7 +738,6 @@ describe('ARCH-002 ReadonlyProblemTagBackfillAdapter -> HydroProblemTagBackfillA
                     title: 'Legacy',
                     owner: 2,
                     tag: ['PAT乙级', '二分'],
-                    knowledgeMapId: mapObjectId,
                     hidden: false,
                     config: {},
                     data: [],
@@ -750,11 +761,15 @@ describe('ARCH-002 ReadonlyProblemTagBackfillAdapter -> HydroProblemTagBackfillA
         const detachedLeafId = new ObjectId('64b000000000000000000023');
         const hiddenRootId = new ObjectId('64b000000000000000000024');
         const hiddenLeafId = new ObjectId('64b000000000000000000025');
+        const teacherMapId = new ObjectId('64a000000000000000000023');
+        const teacherRootId = new ObjectId('64b000000000000000000026');
+        const teacherLeafId = new ObjectId('64b000000000000000000027');
         const now = new Date('2026-07-01T00:00:00.000Z');
         const memDb = makeInMemoryDb({
             'mindmap.maps': [
-                { _id: publicMapId, title: '公开图', rootNodeId: publicRootId, visibility: 'public', layoutDirection: 'RIGHT', createdAt: now, updatedAt: now },
-                { _id: hiddenMapId, title: '隐藏图', rootNodeId: hiddenRootId, visibility: 'hidden', layoutDirection: 'RIGHT', createdAt: now, updatedAt: now },
+                { _id: publicMapId, kind: 'public', publicVisibility: 'public', title: '公开图', rootNodeId: publicRootId, layoutDirection: 'RIGHT', createdAt: now, updatedAt: now },
+                { _id: hiddenMapId, kind: 'public', publicVisibility: 'draft', title: '草稿图', rootNodeId: hiddenRootId, layoutDirection: 'RIGHT', createdAt: now, updatedAt: now },
+                { _id: teacherMapId, kind: 'teacher', domainId: 'system', ownerUid: 2, title: '教师私人图', rootNodeId: teacherRootId, layoutDirection: 'RIGHT', createdAt: now, updatedAt: now },
             ],
             'mindmap.nodes': [
                 { _id: publicRootId, mapId: publicMapId, parentId: null, topic: '根', tags: ['根'], updatedAt: now },
@@ -762,6 +777,8 @@ describe('ARCH-002 ReadonlyProblemTagBackfillAdapter -> HydroProblemTagBackfillA
                 { _id: detachedLeafId, mapId: publicMapId, parentId: detachedRootId, topic: '孤立叶', tags: ['孤立叶'], updatedAt: now },
                 { _id: hiddenRootId, mapId: hiddenMapId, parentId: null, topic: '隐藏根', tags: ['隐藏根'], updatedAt: now },
                 { _id: hiddenLeafId, mapId: hiddenMapId, parentId: hiddenRootId, topic: '隐藏叶', tags: ['隐藏叶'], updatedAt: now },
+                { _id: teacherRootId, mapId: teacherMapId, parentId: null, topic: '教师根', tags: [], updatedAt: now },
+                { _id: teacherLeafId, mapId: teacherMapId, parentId: teacherRootId, topic: '教师叶', tags: ['教师标签'], updatedAt: now },
             ],
             document: [
                 {
@@ -773,7 +790,6 @@ describe('ARCH-002 ReadonlyProblemTagBackfillAdapter -> HydroProblemTagBackfillA
                     title: 'Detached',
                     owner: 2,
                     tag: ['孤立叶'],
-                    knowledgeMapId: publicMapId,
                     hidden: false,
                     config: {},
                     data: [],
@@ -787,10 +803,10 @@ describe('ARCH-002 ReadonlyProblemTagBackfillAdapter -> HydroProblemTagBackfillA
                     docType: 10,
                     docId: 12,
                     pid: 'P12',
-                    title: 'HiddenMap',
+                    title: 'DraftMap',
                     owner: 2,
                     tag: ['隐藏叶'],
-                    knowledgeMapId: hiddenMapId,
+                    knowledgeNodeIds: [hiddenLeafId],
                     hidden: false,
                     config: {},
                     data: [],
@@ -814,7 +830,7 @@ describe('ARCH-002 ReadonlyProblemTagBackfillAdapter -> HydroProblemTagBackfillA
         const byPid = new Map(report.entries.map((entry) => [entry.pid, entry]));
         expect(byPid.get('P11')).to.deep.include({ decision: 'skipped', reason: 'invalid-mindmap-path' });
         expect(byPid.get('P11')?.detail).to.include('does not belong to map root');
-        expect(byPid.get('P12')).to.deep.include({ decision: 'skipped', reason: 'missing-knowledge-map' });
+        expect(byPid.get('P12')).to.deep.include({ decision: 'skipped', reason: 'invalid-canonical-mindmap' });
     });
 
     it('plans with ReadonlyProblemTagBackfillAdapter and applies/verifies with HydroProblemTagBackfillAdapter for default and custom templates', async () => {
@@ -841,14 +857,61 @@ describe('ARCH-002 ReadonlyProblemTagBackfillAdapter -> HydroProblemTagBackfillA
             customTemplate,
         ].map((t) => ({ ...t, revision: 1 }));
 
+        const secondMapId = new ObjectId('64a000000000000000000002');
+        const secondRootId = new ObjectId('64b000000000000000000010');
+        const secondMapLeafId = new ObjectId('64b000000000000000000011');
+        const draftMapId = new ObjectId('64a000000000000000000003');
+        const draftRootId = new ObjectId('64b000000000000000000012');
+        const draftLeafId = new ObjectId('64b000000000000000000013');
+        const teacherMapId = new ObjectId('64a000000000000000000004');
+        const teacherRootId = new ObjectId('64b000000000000000000014');
+        const teacherLeafId = new ObjectId('64b000000000000000000015');
+
         const store: Record<string, Array<Record<string, any>>> = {
+            system: [{ _id: 'mindmap.migration_v3_done', done: true }],
             'mindmap.maps': [
                 {
                     _id: mapObjectId,
+                    kind: 'public',
+                    publicVisibility: 'public',
                     title: mapTitle,
                     rootNodeId: rootObjectId,
-                    visibility: 'public',
                     layoutDirection: 'RIGHT',
+                    order: 10,
+                    createdAt: now,
+                    updatedAt: now,
+                },
+                {
+                    _id: secondMapId,
+                    kind: 'public',
+                    publicVisibility: 'teachers_only',
+                    title: '进阶图谱',
+                    rootNodeId: secondRootId,
+                    layoutDirection: 'RIGHT',
+                    order: 20,
+                    createdAt: now,
+                    updatedAt: now,
+                },
+                {
+                    _id: draftMapId,
+                    kind: 'public',
+                    publicVisibility: 'draft',
+                    title: '草稿图谱',
+                    rootNodeId: draftRootId,
+                    layoutDirection: 'RIGHT',
+                    order: 30,
+                    createdAt: now,
+                    updatedAt: now,
+                },
+                {
+                    _id: teacherMapId,
+                    kind: 'teacher',
+                    domainId: 'system',
+                    ownerUid: 2,
+                    title: '教师图谱',
+                    rootNodeId: teacherRootId,
+                    layoutDirection: 'RIGHT',
+                    order: 40,
                     createdAt: now,
                     updatedAt: now,
                 },
@@ -856,6 +919,12 @@ describe('ARCH-002 ReadonlyProblemTagBackfillAdapter -> HydroProblemTagBackfillA
             'mindmap.nodes': [
                 { _id: rootObjectId, mapId: mapObjectId, parentId: null, topic: '算法', tags: ['基础算法'], order: 0, createdAt: now, updatedAt: now },
                 { _id: leafObjectId, mapId: mapObjectId, parentId: rootObjectId, topic: '二分', tags: ['二分'], order: 1, createdAt: now, updatedAt: now },
+                { _id: secondRootId, mapId: secondMapId, parentId: null, topic: '图论', tags: [], order: 0, createdAt: now, updatedAt: now },
+                { _id: secondMapLeafId, mapId: secondMapId, parentId: secondRootId, topic: '最短路', tags: ['最短路'], order: 1, createdAt: now, updatedAt: now },
+                { _id: draftRootId, mapId: draftMapId, parentId: null, topic: '草稿根', tags: [], order: 0, createdAt: now, updatedAt: now },
+                { _id: draftLeafId, mapId: draftMapId, parentId: draftRootId, topic: '草稿叶', tags: ['二分'], order: 1, createdAt: now, updatedAt: now },
+                { _id: teacherRootId, mapId: teacherMapId, parentId: null, topic: '教师根', tags: [], order: 0, createdAt: now, updatedAt: now },
+                { _id: teacherLeafId, mapId: teacherMapId, parentId: teacherRootId, topic: '教师叶', tags: ['二分'], order: 1, createdAt: now, updatedAt: now },
             ],
             document: [
                 {
@@ -885,7 +954,6 @@ describe('ARCH-002 ReadonlyProblemTagBackfillAdapter -> HydroProblemTagBackfillA
                     title: 'Custom template problem',
                     owner: 2,
                     tag: ['校赛', '2026年', '二分'],
-                    knowledgeMapId: mapObjectId,
                     hidden: false,
                     config: { time: '1s', memory: '256m' },
                     data: [],
@@ -902,12 +970,29 @@ describe('ARCH-002 ReadonlyProblemTagBackfillAdapter -> HydroProblemTagBackfillA
                     title: 'Deleted default template problem',
                     owner: 2,
                     tag: ['HDU', '二分'],
-                    knowledgeMapId: mapObjectId,
                     hidden: false,
                     config: { time: '1s', memory: '256m' },
                     data: [],
                     additional_file: [],
                     content: 'deleted-stmt',
+                    html: false,
+                },
+                {
+                    _id: new ObjectId('64c000000000000000000004'),
+                    domainId: 'system',
+                    docType: 10,
+                    docId: 104,
+                    pid: 'P104',
+                    title: 'V3 multi-map canonical problem without knowledgeMapId',
+                    owner: 2,
+                    tag: ['PAT乙级', '基础算法', '二分', '最短路'],
+                    knowledgeNodeIds: [leafObjectId, secondMapLeafId],
+                    structureRevision: 2,
+                    hidden: false,
+                    config: { time: '1s', memory: '256m' },
+                    data: [],
+                    additional_file: [],
+                    content: 'canonical-stmt',
                     html: false,
                 },
             ],
@@ -948,6 +1033,10 @@ describe('ARCH-002 ReadonlyProblemTagBackfillAdapter -> HydroProblemTagBackfillA
             decision: 'skipped',
             reason: 'unknown-tags',
             unknownTags: ['HDU'],
+        });
+        expect(byPid.get('P104')).to.deep.include({
+            decision: 'already-canonical',
+            reason: 'canonical-pair-validated',
         });
 
         // Now wire HydroProblemTagBackfillAdapter -> real previewProgrammingTagNormalization -> real krypton-mindmap materialize
@@ -995,6 +1084,9 @@ describe('ARCH-002 ReadonlyProblemTagBackfillAdapter -> HydroProblemTagBackfillA
                     ...$set,
                     structureRevision: (current.structureRevision ?? 0) + 1,
                 };
+                for (const key of Object.keys(_unset || {})) {
+                    delete next[key];
+                }
                 store.document[idx] = next;
                 return { ...next };
             },
@@ -1063,13 +1155,21 @@ describe('ARCH-002 ReadonlyProblemTagBackfillAdapter -> HydroProblemTagBackfillA
             for (const key of [adapterPath, authoringPath, sourceTemplatePath, mindmapModelPath, mindmapDbPath]) {
                 delete require.cache[key];
             }
-            // Wire real krypton-mindmap materialize() backed by the same memDb
-            const mindmapModel = require(mindmapModelPath) as { materialize: unknown };
+            // Wire real krypton-mindmap v3 services backed by the same memDb
+            const mindmapModel = require(mindmapModelPath) as {
+                materializeKnowledgeMindmapTags: unknown;
+                listPublishedPublicNodeOptions: unknown;
+                hasPublishedPublicMindmapNode: unknown;
+            };
             (globalThis as any).Hydro = {
                 ...(previousHydro || {}),
                 model: {
                     ...(previousHydro?.model || {}),
-                    mindmap: { materialize: mindmapModel.materialize },
+                    mindmap: {
+                        materializeKnowledgeMindmapTags: mindmapModel.materializeKnowledgeMindmapTags,
+                        listPublishedPublicNodeOptions: mindmapModel.listPublishedPublicNodeOptions,
+                        hasPublishedPublicMindmapNode: mindmapModel.hasPublishedPublicMindmapNode,
+                    },
                 },
             };
 
@@ -1089,6 +1189,7 @@ describe('ARCH-002 ReadonlyProblemTagBackfillAdapter -> HydroProblemTagBackfillA
             expect(applySummary.execution).to.deep.equal({ applied: 2, 'no-op': 0, stale: 0 });
             expect(editedEvents.map((e) => e.docId)).to.deep.equal([101, 102]);
             expect(store.document.find((d) => d.docId === 101)?.tag).to.deep.equal(['PAT乙级', '基础算法', '二分']);
+            expect(store.document.find((d) => d.docId === 101)?.knowledgeMapId).to.equal(undefined);
             expect(store.document.find((d) => d.docId === 102)?.tag).to.deep.equal(['校赛', '2026年', '基础算法', '二分']);
             expect(store.document.find((d) => d.docId === 103)?.tag).to.deep.equal(['HDU', '二分']);
 

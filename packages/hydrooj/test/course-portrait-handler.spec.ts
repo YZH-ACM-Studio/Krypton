@@ -204,6 +204,18 @@ function runSimpleAggregate(items: any[], pipeline: Array<Record<string, any>>) 
     for (const stage of pipeline) {
         if ('$match' in stage) {
             rows = rows.filter((d) => matchesSimpleFilter(d, stage.$match));
+        } else if ('$project' in stage && stage.$project && typeof stage.$project === 'object') {
+            rows = rows.map((d) => {
+                const projected: Record<string, any> = {};
+                for (const [key, spec] of Object.entries(stage.$project as Record<string, any>)) {
+                    if (spec === 1 || spec === true) {
+                        if (d[key] !== undefined) projected[key] = d[key];
+                    } else if (key === 'codeLength') {
+                        projected.codeLength = typeof d.code === 'string' ? [...d.code].length : 0;
+                    }
+                }
+                return projected;
+            });
         } else if ('$group' in stage && typeof stage.$group?._id === 'string' && stage.$group._id.startsWith('$')) {
             const field = stage.$group._id.slice(1);
             const seen = new Map<string, unknown>();
@@ -228,6 +240,9 @@ const dbStub = {
                     recordFindCount++;
                     return makeCursor(recordDocs.filter((d) => matchesSimpleFilter(d, filter)));
                 },
+                async findOne(filter: Record<string, any>) {
+                    return recordDocs.find((d) => matchesSimpleFilter(d, filter)) ?? null;
+                },
                 aggregate(pipeline: Array<Record<string, any>>) {
                     recordAggregateCount++;
                     return runSimpleAggregate(recordDocs, pipeline);
@@ -239,6 +254,9 @@ const dbStub = {
                 find(filter: Record<string, any>) {
                     return makeCursor(roundDocs.filter((d) => matchesSimpleFilter(d, filter)));
                 },
+                async findOne(filter: Record<string, any>) {
+                    return roundDocs.find((d) => matchesSimpleFilter(d, filter)) ?? null;
+                },
                 aggregate(pipeline: Array<Record<string, any>>) {
                     return runSimpleAggregate(roundDocs, pipeline);
                 },
@@ -248,6 +266,9 @@ const dbStub = {
             return {
                 find(filter: Record<string, any>) {
                     return makeCursor(statusDocs.filter((d) => matchesSimpleFilter(d, filter)));
+                },
+                async findOne(filter: Record<string, any>) {
+                    return statusDocs.find((d) => matchesSimpleFilter(d, filter)) ?? null;
                 },
                 aggregate(pipeline: Array<Record<string, any>>) {
                     return runSimpleAggregate(statusDocs, pipeline);
@@ -1595,5 +1616,306 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
             expect(clearOverride.response.body.result.computedAt).to.equal(initialComputedAt);
             expect(clearOverride.response.body.result.clusters[0].name).to.equal(firstCluster.name);
         });
+    });
+
+    it('hydrates student identities on coalesced stale GET and POST /refresh without falling back to empty UID rows (#101:T07B-03)', async () => {
+        await withStudentDirectory(directoryAdapter, async () => {
+            const { courseId, hw1Id } = seedFixture();
+            const teacherA = makeActor(TEACHER_A_UID, [
+                PERM.PERM_CREATE_COURSE,
+                PERM.PERM_CREATE_HOMEWORK,
+                PERM.PERM_EDIT_HOMEWORK_SELF,
+            ]);
+
+            const initial = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
+                expectedRevision: 0,
+                sources: [{ tid: hw1Id.toHexString(), optional: false }],
+                requestedK: 'auto',
+                published: true,
+                showSpeedBurstAward: true,
+                archetypeOverrides: {},
+            });
+            await initial.post(DOMAIN_ID, courseId);
+
+            // Force persisted portrait stale so GET & POST /refresh enter refreshCoursePortraitResult
+            const key = docKey(DOMAIN_ID, courseId);
+            const stored = portraitStore.get(key);
+            stored.result.computedAt = new Date(Date.now() - 8 * 86400_000);
+
+            const origGetMulti = contestStub.getMulti;
+            let pauseOnce = true;
+            let enteredCompute!: () => void;
+            let releaseCompute!: () => void;
+            const enteredPromise = new Promise<void>((resolve) => { enteredCompute = resolve; });
+            const releasePromise = new Promise<void>((resolve) => { releaseCompute = resolve; });
+
+            contestStub.getMulti = ((domainIdArg: string, filter: Record<string, any> = {}) => {
+                const cursor = origGetMulti(domainIdArg, filter);
+                const origToArray = cursor.toArray.bind(cursor);
+                return {
+                    ...cursor,
+                    async toArray() {
+                        if (pauseOnce && filter.docId?.$in) {
+                            pauseOnce = false;
+                            enteredCompute();
+                            await releasePromise;
+                        }
+                        return origToArray();
+                    },
+                };
+            }) as typeof contestStub.getMulti;
+
+            try {
+                const getA = instantiateHandler(CoursePortraitHandler, teacherA);
+                const getB = instantiateHandler(CoursePortraitHandler, teacherA);
+                const runA = getA.get(DOMAIN_ID, courseId);
+                await enteredPromise;
+                const runB = getB.get(DOMAIN_ID, courseId);
+                // Let runB reach the lock wait before releasing runA
+                await new Promise((r) => setTimeout(r, 15));
+                releaseCompute();
+                await Promise.all([runA, runB]);
+
+                for (const resp of [getA.response.body, getB.response.body]) {
+                    const stu1001 = (resp.students as Array<Record<string, unknown>>).find((s) => s.uid === 1001);
+                    expect(stu1001).to.not.equal(undefined);
+                    expect(stu1001?.studentId).to.equal('260340001');
+                    expect(stu1001?.realName).to.equal('学员姓名_1');
+                    expect(stu1001?.uname).to.equal('acct_1001');
+                }
+
+                // Now coalesce concurrent POST /refresh calls on a stale persisted portrait
+                portraitStore.get(key).result.computedAt = new Date(Date.now() - 8 * 86400_000);
+                pauseOnce = true;
+                const enteredPromise2 = new Promise<void>((resolve) => { enteredCompute = resolve; });
+                const releasePromise2 = new Promise<void>((resolve) => { releaseCompute = resolve; });
+                const origGetMulti2 = origGetMulti;
+                contestStub.getMulti = ((domainIdArg: string, filter: Record<string, any> = {}) => {
+                    const cursor = origGetMulti2(domainIdArg, filter);
+                    const origToArray = cursor.toArray.bind(cursor);
+                    return {
+                        ...cursor,
+                        async toArray() {
+                            if (pauseOnce && filter.docId?.$in) {
+                                pauseOnce = false;
+                                enteredCompute();
+                                await releasePromise2;
+                            }
+                            return origToArray();
+                        },
+                    };
+                }) as typeof contestStub.getMulti;
+
+                const refreshA = instantiateHandler(CoursePortraitRefreshHandler, teacherA);
+                const refreshB = instantiateHandler(CoursePortraitRefreshHandler, teacherA);
+                const runRefA = refreshA.post(DOMAIN_ID, courseId);
+                await enteredPromise2;
+                const runRefB = refreshB.post(DOMAIN_ID, courseId);
+                await new Promise((r) => setTimeout(r, 15));
+                releaseCompute();
+                await Promise.all([runRefA, runRefB]);
+
+                for (const resp of [refreshA.response.body, refreshB.response.body]) {
+                    const stu1001 = (resp.students as Array<Record<string, unknown>>).find((s) => s.uid === 1001);
+                    expect(stu1001).to.not.equal(undefined);
+                    expect(stu1001?.studentId).to.equal('260340001');
+                    expect(stu1001?.realName).to.equal('学员姓名_1');
+                    expect(stu1001?.uname).to.equal('acct_1001');
+                }
+            } finally {
+                contestStub.getMulti = origGetMulti;
+            }
+        });
+    });
+
+    it('isolates unconfirmed videos, hidden contests, and raw dag/files on student CourseDetailHandler.get while projecting setConfig.purpose (#42:BUG-06 & #57:T07-D-10)', async () => {
+        const courseId = new ObjectId('66b700000000000000000c10');
+        const hiddenContestId = new ObjectId('66b700000000000000000c11');
+        const homeworkSetId = new ObjectId('66b700000000000000000c12');
+        const examSetId = new ObjectId('66b700000000000000000c13');
+
+        coursesStore.set(docKey(DOMAIN_ID, courseId), {
+            _id: courseId,
+            docId: courseId,
+            domainId: DOMAIN_ID,
+            kind: 'course',
+            title: '可见性与投影测试课',
+            term: '2026秋',
+            content: '简介',
+            owner: TEACHER_A_UID,
+            maintainer: [999],
+            courseGroupIds: [],
+            files: [{ _id: 'course.pdf', name: 'course.pdf', size: 100 }],
+            dag: [
+                {
+                    _id: 1,
+                    title: '第一章',
+                    requireNids: [],
+                    pids: [],
+                    tids: [hiddenContestId, homeworkSetId, examSetId],
+                    files: [{ _id: 'chapter.pptx', name: 'chapter.pptx', size: 50 }],
+                    videos: [
+                        {
+                            id: 'cv_unconfirmed00000001',
+                            title: '未确认草稿视频',
+                            filename: 'draft.mp4',
+                            ext: 'mp4',
+                            size: 512,
+                            sha256: 'f'.repeat(64),
+                            durationMs: 0,
+                            confirmed: false,
+                            contentRevision: 1,
+                        },
+                    ],
+                },
+            ],
+        });
+        contestsStore.set(docKey(DOMAIN_ID, hiddenContestId), {
+            docId: hiddenContestId,
+            domainId: DOMAIN_ID,
+            title: '隐藏小测',
+            rule: 'homework',
+            hidden: true,
+        });
+        contestsStore.set(docKey(DOMAIN_ID, homeworkSetId), {
+            docId: homeworkSetId,
+            domainId: DOMAIN_ID,
+            title: '统一配置作业',
+            rule: 'contest',
+            setConfig: { purpose: 'homework' },
+            hidden: false,
+        });
+        contestsStore.set(docKey(DOMAIN_ID, examSetId), {
+            docId: examSetId,
+            domainId: DOMAIN_ID,
+            title: '统一配置考试',
+            rule: 'contest',
+            setConfig: { purpose: 'exam' },
+            hidden: false,
+        });
+
+        const origGetMulti = contestStub.getMulti;
+        contestStub.getMulti = ((domainIdArg: string, filter: Record<string, any> = {}) => {
+            const all = [...contestsStore.values()].filter((c) => c.domainId === domainIdArg && matchesSimpleFilter(c, filter));
+            let activeProjection: Record<string, number> | null = null;
+            const cursor = {
+                project(spec: Record<string, number>) {
+                    activeProjection = spec;
+                    return cursor;
+                },
+                sort() {
+                    return cursor;
+                },
+                limit() {
+                    return cursor;
+                },
+                skip() {
+                    return cursor;
+                },
+                async toArray() {
+                    if (!activeProjection) return all;
+                    return all.map((doc) => {
+                        const out: Record<string, any> = {};
+                        for (const key of Object.keys(activeProjection!)) {
+                            if (key === 'setConfig.purpose') {
+                                if (doc.setConfig?.purpose !== undefined) {
+                                    out.setConfig = { purpose: doc.setConfig.purpose };
+                                }
+                            } else if (doc[key] !== undefined) {
+                                out[key] = doc[key];
+                            }
+                        }
+                        return out;
+                    });
+                },
+            };
+            return cursor;
+        }) as unknown as typeof contestStub.getMulti;
+
+        try {
+            const student = makeActor(1001, []);
+            const detail = instantiateHandler(CourseDetailHandler, student);
+            await detail.get(DOMAIN_ID, courseId, 'overview');
+
+            const body = detail.response.body;
+            expect(Object.hasOwn(body.cdict, hiddenContestId.toHexString())).to.equal(false);
+            expect(body.cdict[homeworkSetId.toHexString()]?.setConfig?.purpose).to.equal('homework');
+            expect(body.cdict[examSetId.toHexString()]?.setConfig?.purpose).to.equal('exam');
+            expect(body.tdoc).to.not.have.property('dag');
+            expect(body.tdoc).to.not.have.property('files');
+            expect(body.tdoc).to.not.have.property('maintainer');
+            expect(body.chapters[0]?.videos).to.deep.equal([]);
+
+            const guest = makeActor(0, [], []);
+            const guestDetail = instantiateHandler(CourseDetailHandler, guest);
+            await guestDetail.get(DOMAIN_ID, courseId, 'overview');
+            expect(guestDetail.response.body.chapters[0]?.files).to.deep.equal([]);
+            expect(guestDetail.response.body.tdoc).to.not.have.property('dag');
+            expect(guestDetail.response.body.tdoc).to.not.have.property('files');
+        } finally {
+            contestStub.getMulti = origGetMulti;
+        }
+    });
+
+    it('protects chapters referenced by archived or co-teacher draft collects in postGenerateChapters (#101:T07B-02)', async () => {
+        const courseId = new ObjectId('66b700000000000000000c20');
+        const mapId = new ObjectId('66b700000000000000000c21');
+        const rootNodeId = '66b700000000000000000c22';
+        const removedNodeId = '66b700000000000000000c23';
+        const newNodeId = '66b700000000000000000c24';
+
+        coursesStore.set(docKey(DOMAIN_ID, courseId), {
+            _id: courseId,
+            docId: courseId,
+            domainId: DOMAIN_ID,
+            kind: 'course',
+            title: '导图生成收集保护测试',
+            owner: TEACHER_A_UID,
+            maintainer: [],
+            mindmapId: mapId,
+            dag: [
+                {
+                    _id: 4,
+                    title: '已有归档或他人草稿收集的章节',
+                    requireNids: [],
+                    pids: [],
+                    sourceMindmapNodeId: removedNodeId,
+                },
+            ],
+        });
+
+        const hydroGlobal = global as unknown as { Hydro: { model: Record<string, unknown> } };
+        const prevMindmap = hydroGlobal.Hydro.model.mindmap;
+        const prevCollect = { ...collectStub };
+        hydroGlobal.Hydro.model.mindmap = {
+            getMindmapById: async () => ({ _id: mapId, kind: 'teacher', domainId: DOMAIN_ID, ownerUid: TEACHER_A_UID }),
+            canGenerateCourseChaptersFromMindmap: () => true,
+            getMindmapSourceForCourse: async () => ({
+                title: '导图标题',
+                rootNodeId,
+                nodes: [
+                    { id: newNodeId, parentId: null, title: '保留的新章', order: 0 },
+                ],
+            }),
+            listAllNodes: async () => [],
+            listPublicMindmaps: async () => [],
+            listTeacherMindmaps: async () => [],
+            canBindMindmapToCourse: () => true,
+        };
+        collectStub.listByCourse = async () => [];
+        (collectStub as Record<string, unknown>).listReferencedChapterIdsByCourse = async () => [4];
+
+        try {
+            const teacherA = makeActor(TEACHER_A_UID, [PERM.PERM_EDIT_COURSE]);
+            const edit = instantiateHandler(CourseEditHandler, teacherA);
+            edit.tdoc = coursesStore.get(docKey(DOMAIN_ID, courseId));
+            await edit.postGenerateChapters(DOMAIN_ID, courseId);
+            const savedDag = coursesStore.get(docKey(DOMAIN_ID, courseId)).dag as Array<{ _id: number }>;
+            expect(savedDag.some((node) => node._id === 4)).to.equal(true);
+        } finally {
+            hydroGlobal.Hydro.model.mindmap = prevMindmap;
+            Object.assign(collectStub, prevCollect);
+            delete (collectStub as Record<string, unknown>).listReferencedChapterIdsByCourse;
+        }
     });
 });

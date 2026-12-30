@@ -9,6 +9,7 @@ import {
     userGroupsColl,
 } from '../db';
 import { deriveEnrollmentYear } from '../student-number';
+import { invalidateUserCacheByUids } from '../user-cache';
 import { withStudentWrites } from '../student-writes';
 import type {
     ClassSigninConflict,
@@ -362,6 +363,7 @@ async function writeBoundUserProfile(record: StudentRecord, uid: number, oldScho
     if (oldSchoolId && !oldSchoolId.equals(record.schoolId)) {
         await UserModel.coll.updateOne({ _id: uid } as any, { $pull: { parentSchoolId: oldSchoolId } } as any);
     }
+    await invalidateUserCacheByUids([uid], record.domainId);
 }
 
 async function tryAutoBindRecord(
@@ -471,6 +473,7 @@ async function removeStudentFromSyncedGroups(domainId: string, record: StudentRe
                 { _id: record.boundUserId } as any,
                 { $pull: { parentUserGroupId: { $in: toRemove } } } as any,
             );
+            await invalidateUserCacheByUids([record.boundUserId], domainId);
         }
     });
 }
@@ -511,6 +514,7 @@ async function reconcileGroupMembership(
     if (lockedIds.length === 0) return;
 
     await withStudentWrites(lockedIds, async () => {
+        const affectedUids: number[] = [];
         if (toAdd.length > 0) {
             await studentsColl.updateMany(
                 { domainId, schoolId, _id: { $in: toAdd } },
@@ -530,6 +534,7 @@ async function reconcileGroupMembership(
                     { _id: { $in: removedUsers } } as any,
                     { $pull: { parentUserGroupId: groupId } } as any,
                 );
+                affectedUids.push(...removedUsers);
             }
         }
         const userSyncIds = forceFullReconcile ? uniqueTargetIds : toAdd;
@@ -546,7 +551,11 @@ async function reconcileGroupMembership(
                     { _id: { $in: uids } } as any,
                     { $addToSet: { parentUserGroupId: groupId, parentSchoolId: schoolId } } as any,
                 );
+                affectedUids.push(...uids);
             }
+        }
+        if (affectedUids.length > 0) {
+            await invalidateUserCacheByUids(affectedUids, domainId);
         }
     });
 }
@@ -2065,7 +2074,28 @@ async function applyMirrorsToDatabase(
     };
 }
 
+const activeDomainPushLocks = new Map<string, Promise<PushRunResult>>();
+
 export async function pushChangedGroupsForDomain(
+    domainId = 'system',
+    options: { groupId?: ObjectId; client?: ClassSigninClient } = {},
+): Promise<PushRunResult> {
+    const previous = activeDomainPushLocks.get(domainId);
+    const task = (async () => {
+        if (previous) await previous.catch(() => undefined);
+        return await executePushChangedGroupsForDomain(domainId, options);
+    })();
+    activeDomainPushLocks.set(domainId, task);
+    try {
+        return await task;
+    } finally {
+        if (activeDomainPushLocks.get(domainId) === task) {
+            activeDomainPushLocks.delete(domainId);
+        }
+    }
+}
+
+async function executePushChangedGroupsForDomain(
     domainId = 'system',
     options: { groupId?: ObjectId; client?: ClassSigninClient } = {},
 ): Promise<PushRunResult> {
@@ -2189,9 +2219,17 @@ export async function pushChangedGroupsForDomain(
                 },
             });
             if (cas.matchedCount === 0) {
-                // Group was edited again while push was in flight; record synced revision and keep pending.
+                // Group was edited again while push was in flight; only advance lastSyncedRevision monotonically.
                 await userGroupsColl.updateOne(
-                    { _id: group._id, domainId },
+                    {
+                        _id: group._id,
+                        domainId,
+                        $or: [
+                            { lastSyncedRevision: { $exists: false } },
+                            { lastSyncedRevision: null },
+                            { lastSyncedRevision: { $lt: revision } },
+                        ],
+                    },
                     {
                         $set: {
                             lastSyncedRevision: revision,
@@ -2559,6 +2597,19 @@ export async function resolveStudentConflict(input: ResolveConflictInput): Promi
     }
 
     if (input.action === 'keep_unbound') {
+        if (
+            conflict.kind === 'name_mismatch_bound' ||
+            conflict.kind === 'invalid_student_fields' ||
+            conflict.kind === 'student_id_collision'
+        ) {
+            throw new ValidationError('action', null, localizedErrorText`当前冲突类型不允许执行「暂保持未绑定」`);
+        }
+        if (
+            !isValidStudentId(normalizeStudentId(conflict.sourceStudentNumber)) ||
+            !isValidRealName(normalizeRealName(conflict.sourceRealName))
+        ) {
+            throw new ValidationError('action', null, localizedErrorText`学号或姓名不符合 OJ 校验规则，无法写入学生记录`);
+        }
         let record = conflict.existingStudentRecordId
             ? await studentsColl.findOne({ _id: conflict.existingStudentRecordId, domainId: input.domainId })
             : await studentsColl.findOne({
@@ -2583,10 +2634,25 @@ export async function resolveStudentConflict(input: ResolveConflictInput): Promi
             };
             await studentsColl.insertOne(record);
         } else {
-            await studentsColl.updateOne(
-                { _id: record._id, domainId: input.domainId },
-                { $set: { realName: conflict.sourceRealName, sourceBinding } },
-            );
+            if (record.boundUserId !== null) {
+                throw new ValidationError('action', null, localizedErrorText`已绑定学生记录不能直接「暂保持未绑定」`);
+            }
+            if (
+                record.studentId !== conflict.sourceStudentNumber ||
+                !record.schoolId.equals(conflict.localSchoolId) ||
+                (record.sourceBinding?.sourceStudentId && record.sourceBinding.sourceStudentId !== conflict.sourceStudentId)
+            ) {
+                throw new ValidationError('conflictId', null, localizedErrorText`目标学生记录学号、学校或同步来源不匹配`);
+            }
+            await withStudentWrites([record._id], async () => {
+                const updatedRec = await studentsColl.updateOne(
+                    { _id: record!._id, domainId: input.domainId, boundUserId: null },
+                    { $set: { realName: conflict.sourceRealName, sourceBinding } },
+                );
+                if (updatedRec.matchedCount === 0) {
+                    throw new ValidationError('conflictId', null, localizedErrorText`该学生记录已被绑定，请刷新冲突列表`);
+                }
+            });
         }
         await classSigninMirrorsColl.updateOne(
             { _id: mirrorId },
@@ -2618,6 +2684,15 @@ export async function resolveStudentConflict(input: ResolveConflictInput): Promi
     }
 
     if (input.action === 'bind_uid') {
+        if (conflict.kind === 'invalid_student_fields' || conflict.kind === 'student_id_collision') {
+            throw new ValidationError('action', null, localizedErrorText`当前冲突类型不允许直接绑定 UID`);
+        }
+        if (
+            !isValidStudentId(normalizeStudentId(conflict.sourceStudentNumber)) ||
+            !isValidRealName(normalizeRealName(conflict.sourceRealName))
+        ) {
+            throw new ValidationError('action', null, localizedErrorText`学号或姓名不符合 OJ 校验规则，无法写入学生记录`);
+        }
         const uid = input.targetUid;
         if (typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid <= 1) {
             throw new ValidationError('targetUid', null, localizedErrorText`必须指定有效的目标 OJ UID`);
@@ -2634,6 +2709,14 @@ export async function resolveStudentConflict(input: ResolveConflictInput): Promi
                   schoolId: conflict.localSchoolId,
                   studentId: conflict.sourceStudentNumber,
               });
+        if (
+            record &&
+            (record.studentId !== conflict.sourceStudentNumber ||
+                !record.schoolId.equals(conflict.localSchoolId) ||
+                (record.sourceBinding?.sourceStudentId && record.sourceBinding.sourceStudentId !== conflict.sourceStudentId))
+        ) {
+            throw new ValidationError('conflictId', null, localizedErrorText`目标学生记录学号、学校或同步来源不匹配`);
+        }
 
         const existingOccupation = await studentsColl.findOne({
             domainId: input.domainId,
@@ -2715,6 +2798,13 @@ export async function resolveStudentConflict(input: ResolveConflictInput): Promi
     }
 
     if (input.action === 'accept_classsignin') {
+        if (
+            conflict.kind === 'invalid_student_fields' ||
+            !isValidStudentId(normalizeStudentId(conflict.sourceStudentNumber)) ||
+            !isValidRealName(normalizeRealName(conflict.sourceRealName))
+        ) {
+            throw new ValidationError('action', null, localizedErrorText`学号或姓名不符合 OJ 校验规则，无法采用签到资料`);
+        }
         const record = conflict.existingStudentRecordId
             ? await studentsColl.findOne({ _id: conflict.existingStudentRecordId, domainId: input.domainId })
             : await studentsColl.findOne({
@@ -2724,6 +2814,9 @@ export async function resolveStudentConflict(input: ResolveConflictInput): Promi
               });
         if (!record) {
             throw new ValidationError('conflictId', null, localizedErrorText`未找到对应的本地学生记录`);
+        }
+        if (record.sourceBinding?.sourceStudentId && record.sourceBinding.sourceStudentId !== conflict.sourceStudentId) {
+            throw new ValidationError('conflictId', null, localizedErrorText`目标本地学生记录已绑定另一签到学生`);
         }
         if (record.studentId !== conflict.sourceStudentNumber || !record.schoolId.equals(conflict.localSchoolId)) {
             const collider = await studentsColl.findOne({

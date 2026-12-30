@@ -439,6 +439,44 @@ describe('teacher group data layer', { concurrency: false }, () => {
         expect(await groups.findOne({ _id: group._id })).to.not.equal(null);
     });
 
+    it('refuses to delete a user group referenced by problemSetAudience.groupIds', async () => {
+        const group = userGroup({ archivedAt: new Date('2026-09-02T00:00:00Z') });
+        await groups.insertOne(group);
+        await documents.insertOne({
+            domainId,
+            docType: 40,
+            problemSetAudience: { public: false, groupIds: [group._id] },
+        });
+        const failed = await captureFailure(deleteUserGroup(domainId, group._id));
+        expect(failed).to.be.instanceOf(ValidationError);
+        expect(await groups.findOne({ _id: group._id })).to.not.equal(null);
+    });
+
+    it('refuses to delete a user group referenced by setConfig.settings.authorization.groups', async () => {
+        const group = userGroup({ archivedAt: new Date('2026-09-02T00:00:00Z') });
+        await groups.insertOne(group);
+        await documents.insertOne({
+            domainId,
+            docType: 30,
+            setConfig: { settings: { authorization: { defaults: {}, groups: [{ groupId: group._id.toHexString() }] } } },
+        });
+        const failed = await captureFailure(deleteUserGroup(domainId, group._id));
+        expect(failed).to.be.instanceOf(ValidationError);
+        expect(await groups.findOne({ _id: group._id })).to.not.equal(null);
+    });
+
+    it('refuses to delete a user group referenced by redemption.batches.allowedGroupIds', async () => {
+        const group = userGroup({ archivedAt: new Date('2026-09-02T00:00:00Z') });
+        await groups.insertOne(group);
+        await collection('redemption.batches').insertOne({
+            domainId,
+            allowedGroupIds: [group._id.toHexString()],
+        });
+        const failed = await captureFailure(deleteUserGroup(domainId, group._id));
+        expect(failed).to.be.instanceOf(ValidationError);
+        expect(await groups.findOne({ _id: group._id })).to.not.equal(null);
+    });
+
     it('deletes an archived group with no members or live references and drops its invite tokens', async () => {
         const group = userGroup({ archivedAt: new Date('2026-09-02T00:00:00Z') });
         await groups.insertOne(group);

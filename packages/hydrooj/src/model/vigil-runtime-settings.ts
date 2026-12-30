@@ -277,33 +277,60 @@ function planRequest(op: Operation, layers: VigilLayer[]) {
 
 function localPlan(s: Loaded, layer: VigilLayer, op: Operation): VigilOperation {
     const { seats, layers: all } = materialize(s, layer);
-    const layers = permanent(layer.scope) ? all.filter((l) => permanent(l.scope)) : all;
-    const legacyMs = permanent(layer.scope) ? 60000 : s.legacyMs;
+    const isPermanent = permanent(layer.scope);
+    const layers = isPermanent ? all.filter((l) => permanent(l.scope)) : all;
+    const legacyMs = isPermanent ? 60000 : s.legacyMs;
+    const resolveFor = (target: { machineId: string; roomId: string }) => {
+        const base = resolveVigilLayers(layers, target, legacyMs, s.record);
+        if (!isPermanent) return base;
+        const other = resolveVigilLayers(layers, target, legacyMs, !s.record);
+        return {
+            ...base,
+            denied: Array.from(new Set([...base.denied, ...other.denied])),
+        };
+    };
     const machines = seats.map((seat) => ({
         machineId: seat.machineId, state: 'deferred', restart: [], batch: 0, actual: {},
-        ...resolveVigilLayers(layers, seat, legacyMs, s.record),
+        ...resolveFor(seat),
     }));
     if (!machines.length) {
- machines.push({
-        machineId: 'default', state: 'deferred', restart: [], batch: 0, actual: {},
-        ...resolveVigilLayers(layers, { machineId: '', roomId: '' }, legacyMs, s.record),
-    });
-}
+        machines.push({
+            machineId: 'default', state: 'deferred', restart: [], batch: 0, actual: {},
+            ...resolveFor({ machineId: '', roomId: '' }),
+        });
+    }
     return {
         operationId: op._id, state: op.phase === 'active' ? 'saved' : op.phase, revision: 1, layer, machines, seats: [],
         previewUntil: new Date(op.createdAt.getTime() + 180000).toISOString(), deferred: seats.length,
     };
 }
 
-type Load = (domain: string, event: string, actor: number, single?: VigilSitting) => Promise<RuntimeSnapshot | null>;
+export interface RuntimeLoadScope {
+    single?: VigilSitting;
+    skipSeats?: boolean;
+    machineIds?: string[];
+}
+
+export function normalizeRuntimeLoadScope(scope?: VigilSitting | RuntimeLoadScope): RuntimeLoadScope {
+    if (!scope) return {};
+    return 'sessionId' in scope ? { single: scope } : scope;
+}
+
+type Load = (domain: string, event: string, actor: number, single?: VigilSitting, loadScope?: RuntimeLoadScope) => Promise<RuntimeSnapshot | null>;
 type SavePolicy = (s: RuntimeSnapshot, actor: number, required: VigilCheck[]) => Promise<VigilRuntimeView['policy']>;
+type Boundary = <T>(domain: string, event: string, work: () => Promise<T>) => Promise<T>;
 
 export class RuntimeRepository {
     constructor(
         private db: Database, private snapshot: Load,
         private call: (path: RuntimeCall, message: Record<string, unknown>) => Promise<unknown>,
         private savePolicy?: SavePolicy,
+        private boundary?: Boundary,
     ) {}
+
+    private withBoundary<T>(domain: string, event: string, work: () => Promise<T>): Promise<T> {
+        return this.boundary ? this.boundary(domain, event, work) : work();
+    }
 
     private get profiles() { return this.db.collection<Profile>('vigil.runtimeProfiles'); }
     private get operations() { return this.db.collection<Operation>('vigil.runtimeOperations'); }
@@ -315,11 +342,14 @@ export class RuntimeRepository {
         await this.operations.createIndex({ domainId: 1, eventId: 1, tid: 1, type: 1, createdAt: -1 }, { name: 'vigil_operation_history' });
     }
 
-    private async load(domain: string, event: string, actor: number, single?: VigilSitting): Promise<Loaded> {
-        const s = await this.snapshot(domain, event, actor, single);
+    private async load(domain: string, event: string, actor: number, scope?: VigilSitting | RuntimeLoadScope): Promise<Loaded> {
+        const loadScope = normalizeRuntimeLoadScope(scope);
+        const s = await this.snapshot(domain, event, actor, loadScope.single, loadScope);
         if (!s || s.domainId !== domain || s.eventId !== event || !Object.values(s.rights).some(Boolean)) throw new PermissionError();
         if (s.seats.length > 1000 || new Set(s.seats.map((v) => v.machineId)).size !== s.seats.length) changed();
-        const profiles = await this.profiles.find({ _id: { $in: profileIds(s) } }).sort({ _id: 1 }).toArray();
+        const profiles = loadScope.skipSeats || loadScope.machineIds
+            ? []
+            : await this.profiles.find({ _id: { $in: profileIds(s) } }).sort({ _id: 1 }).toArray();
         const layers = profiles.map((p) => {
             const layer = validateVigilLayer(JSON.parse(p.definition));
             if (p._id !== keyOf(s, layer.scope, layer.key)) throw new Error('settings_scope_mismatch');
@@ -374,7 +404,7 @@ export class RuntimeRepository {
             if (required.includes('recording') && (!s.live || !s.record)) {
                 throw new ValidationError('recording', null, localizedErrorText`请先在本场开启实时监看和候考录像，再将录像就绪设为必过。`);
             }
-            const result = await this.savePolicy(s, actor, required);
+            const result = await this.withBoundary(s.domainId, s.eventId, () => this.savePolicy!(s, actor, required));
             return { operationId: s.eventId, state: 'saved', revision: result.revision, machines: [], seats: [] };
         }
         fields(input, ['machineId', 'roomId']);
@@ -383,19 +413,22 @@ export class RuntimeRepository {
         const room = 'roomId' in input && id(input.roomId);
         op.seats = s.seats.filter((seat) => (!machine || seat.machineId === machine) && (!room || seat.roomId === room));
         if (!op.seats.length || (machine && room)) invalid();
-        if (!s.policy.revision) {
-            if (!this.savePolicy) throw new Error('missing_readiness_writer');
-            op.policyRev = (await this.savePolicy(s, actor, [])).revision;
-        }
-        const steps = preflightSteps();
-        const message = {
-            ...orderScope(op), actorUid: actor, reason: op.reason, policyRev: op.policyRev, expiresAt: op.expiresAt.toISOString(),
-            targets: op.seats.map(taskTarget), steps, force: !!machine, sourceVersions: preflightSources(steps),
-        };
-        op.requestJson = JSON.stringify(message);
-        await this.operations.insertOne(op);
+        const message = await this.withBoundary(s.domainId, s.eventId, async () => {
+            if (!s.policy.revision) {
+                if (!this.savePolicy) throw new Error('missing_readiness_writer');
+                op.policyRev = (await this.savePolicy(s, actor, [])).revision;
+            }
+            const steps = preflightSteps();
+            const payload = {
+                ...orderScope(op), actorUid: actor, reason: op.reason, policyRev: op.policyRev, expiresAt: op.expiresAt.toISOString(),
+                targets: op.seats.map(taskTarget), steps, force: !!machine, sourceVersions: preflightSources(steps),
+            };
+            op.requestJson = JSON.stringify(payload);
+            await this.operations.insertOne(op);
+            return payload;
+        });
         const result = projectVigilOperation(await this.call('preflight/submit', message), op);
-        await this.phase(op, 'active');
+        await this.withBoundary(s.domainId, s.eventId, () => this.phase(op, 'active'));
         return result;
     }
 
@@ -444,7 +477,7 @@ export class RuntimeRepository {
             ...(eligible && { limited: true }),
             ...(op.remote && { eligible: result.machines.filter((m) => !m.denied.length).map((m) => m.machineId) }),
         };
-        await this.operations.insertOne(op);
+        await this.withBoundary(s.domainId, s.eventId, () => this.operations.insertOne(op));
         log.info('preview operation=%s event=%s actor=%d scope=%s online=%d deferred=%d restart=%s denied=%s',
             op._id, op.eventId, actor, layer.scope, op.seats.length, result.deferred, op.edit.restart, op.edit.denied);
         return result;
@@ -549,7 +582,7 @@ export class RuntimeRepository {
             const request = { ...orderScope(op), actorUid: actor, reason: why(body) };
             const result = projectVigilOperation(await this.call('preflight/cancel', request), op);
             if (result.state !== 'cancelled') changed();
-            await this.phase(op, 'cancelled');
+            await this.withBoundary(s.domainId, s.eventId, () => this.phase(op, 'cancelled'));
             return result;
         }
         const edit = op.edit ?? changed();
@@ -568,7 +601,7 @@ export class RuntimeRepository {
             result.layer = layer;
             if (edit.limited) result.limited = true;
             if (op.phase === 'confirming' && result.state !== 'preview' && result.state !== 'cancelled' && actor === op.actorUid) {
-                await this.phase(op, 'rolling');
+                await this.withBoundary(s.domainId, s.eventId, () => this.phase(op, 'rolling'));
             }
             return result;
         }
@@ -582,7 +615,7 @@ export class RuntimeRepository {
             if (before ? (revision !== 1 || !['preview', 'confirming'].includes(op.phase) || edit.previewUntil <= Date.now()) : !['active', 'rolling'].includes(op.phase)) changed();
             if (!this.current(s, op, layer, before)) changed();
             if (edit.denied || (before && edit.restart && !confirmRestart)) invalid();
-            if (before && op.phase === 'preview') await this.phase(op, 'confirming');
+            if (before && op.phase === 'preview') await this.withBoundary(s.domainId, s.eventId, () => this.phase(op, 'confirming'));
         }
         let result: VigilOperation;
         if (op.remote) {
@@ -597,11 +630,13 @@ export class RuntimeRepository {
             result.state = action === 'cancel' ? 'cancelled' : 'saved';
         }
         if (action === 'confirm') {
-            const fresh = await this.load(s.domainId, s.eventId, actor);
-            if (!mayEdit(fresh, layer.scope)) throw new PermissionError();
-            if (op.remote) await this.phase(op, 'rolling');
-            else await this.commit(fresh, op, layer);
-        } else if (action === 'cancel') await this.phase(op, 'cancelled');
+            await this.withBoundary(s.domainId, s.eventId, async () => {
+                const fresh = await this.load(s.domainId, s.eventId, actor);
+                if (!mayEdit(fresh, layer.scope)) throw new PermissionError();
+                if (op.remote) await this.phase(op, 'rolling');
+                else await this.commit(fresh, op, layer);
+            });
+        } else if (action === 'cancel') await this.withBoundary(s.domainId, s.eventId, () => this.phase(op, 'cancelled'));
         return result;
     }
 
@@ -630,14 +665,14 @@ export class RuntimeRepository {
             if (!isRecord(raw) || raw.policyRev !== s.policy.revision) changed();
             return { operationId: event, revision: s.policy.revision, state: 'preflight', seats: projectChecks(raw.seats, s.seats), machines: [] };
         }
-        if (action !== 'status' && action !== 'pause' && action !== 'cancel' && body.version !== s.version) changed();
+        if (action !== 'status' && action !== 'pause' && action !== 'cancel' && action !== 'resume' && body.version !== s.version) changed();
         if (action === 'check' || action === 'policy') return this.check(s, actor, body);
         if (action === 'preview') return this.preview(s, actor, body);
         return this.manage(s, actor, body);
     }
 
     async authorize(type: 'preflight' | 'settings', raw: unknown) {
-        if (!isRecord(raw) || !Array.isArray(raw.targets) || !raw.targets.length || raw.targets.length > 64) invalid();
+        if (!isRecord(raw) || !Array.isArray(raw.targets) || !raw.targets.length || raw.targets.length > 1000) invalid();
         const operationId = id(raw.operationId);
         const policyRev = positive(raw.policyRev);
         const domainId = id(raw.domainId);
@@ -651,8 +686,20 @@ export class RuntimeRepository {
         if (!stopping && op.expiresAt.getTime() <= Date.now()) return response;
         let s: Loaded;
         try {
-            const single = op.type === 'baseline' ? op.seats[0]?.sitting ?? changed() : undefined;
-            s = await this.load(domainId, eventId, actor, single);
+            let scope: VigilSitting | RuntimeLoadScope | undefined;
+            if (op.type === 'baseline') {
+                scope = op.seats[0]?.sitting ?? changed();
+            } else if (stopping) {
+                scope = { skipSeats: true };
+            } else if (type === 'preflight') {
+                scope = {
+                    machineIds: Array.from(new Set(raw.targets.map((item) => {
+                        if (!isRecord(item)) invalid();
+                        return id(item.machineId);
+                    }))),
+                };
+            }
+            s = await this.load(domainId, eventId, actor, scope);
         } catch (error) {
             if (error instanceof PermissionError) return response;
             throw error;
@@ -687,12 +734,12 @@ export class RuntimeRepository {
             }
         }
         const original = new Map(op.seats.map((t) => [t.machineId, t]));
-        const current = new Map(s.seats.map((t) => [t.machineId, t]));
+        const current = stopping ? null : new Map(s.seats.map((t) => [t.machineId, t]));
         for (const item of raw.targets) {
             if (!isRecord(item)) invalid();
             const mid = id(item.machineId);
             const saved = original.get(mid);
-            const now = current.get(mid);
+            const now = current?.get(mid);
             if (!saved || response.allowed.includes(mid)) continue;
             if (type === 'preflight') {
                 if (now && isDeepStrictEqual(item, taskTarget(saved)) && isDeepStrictEqual(item, taskTarget(now))) response.allowed.push(mid);

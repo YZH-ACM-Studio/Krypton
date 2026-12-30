@@ -1642,4 +1642,60 @@ describe('TIME.2 exam-control service: extensions, reductions, reopen, undo, clo
             examControlModel.setExamControlDbForTest(null);
         }
     });
+
+    it('clears finishOperationId (and legacy clientFinishedOperationId) on undo_hand_in and reopen_timeout_round', async () => {
+        const actor = makeActor(100, { ownerPerm: true });
+        contestDoc.postExamBufferMinutes = 10;
+        const rUndo = await openStudentRound(71, atMin(0));
+        await setRoundModel.handInRound(rUndo, contestDoc.setConfig.settings, atMin(35), T_END, { closeReason: 'student_hand_in' });
+        await coll('contest.rounds').updateOne({ _id: rUndo._id }, { $set: { finishOperationId: 'op-cfg-undo-71' } });
+        await examControlModel.applyExamControlAction({
+            domainId, tid, actor, targetUid: 71, operationId: 'act-undo-71',
+            action: 'undo_hand_in', expectedControlVersion: 0, expectedRoundNo: 1, now: atMin(36),
+        });
+        const reopenedUndo = await coll('contest.rounds').findOne({ _id: rUndo._id });
+        assert.equal(reopenedUndo?.finishOperationId, undefined);
+
+        const rTimeout = await openStudentRound(72, atMin(0));
+        await setRoundModel.settleParticipant(domainId, tid, 72, { now: atMin(61) });
+        await coll('contest.rounds').updateOne({ _id: rTimeout._id }, { $set: { finishOperationId: 'op-cfg-timeout-72' } });
+        await examControlModel.applyExamControlAction({
+            domainId, tid, actor, targetUid: 72, operationId: 'act-reopen-72',
+            action: 'reopen_timeout_round', expectedControlVersion: 0, expectedRoundNo: 1, extendMinutes: 10, now: atMin(62),
+        });
+        const reopenedTimeout = await coll('contest.rounds').findOne({ _id: rTimeout._id });
+        assert.equal(reopenedTimeout?.finishOperationId, undefined);
+
+        delete contestDoc.setConfig;
+        contestDoc.rule = 'exam';
+        contestDoc.postExamBufferMinutes = 10;
+        contestDoc.examShowVerdict = false;
+        await coll('document.status').insertOne({
+            domainId, docType: 30, docId: tid, uid: 73, attend: 1,
+            startAt: atMin(0), paperFinalizedAt: atMin(40), examAttemptsUsed: 1, closeReason: 'student_hand_in',
+            finishOperationId: 'op-leg-undo-73', clientFinishedOperationId: 'op-leg-undo-73',
+            clientFinishedAt: atMin(40),
+        });
+        await examControlModel.applyExamControlAction({
+            domainId, tid, actor, targetUid: 73, operationId: 'act-leg-undo-73',
+            action: 'undo_hand_in', expectedControlVersion: 0, expectedRoundNo: 1, now: atMin(42),
+        });
+        const legacyAfterUndo = await coll('document.status').findOne({ domainId, docType: 30, docId: tid, uid: 73 });
+        assert.equal(legacyAfterUndo?.finishOperationId, undefined);
+        assert.equal(legacyAfterUndo?.clientFinishedOperationId, undefined);
+
+        await coll('document.status').insertOne({
+            domainId, docType: 30, docId: tid, uid: 74, attend: 1,
+            startAt: atMin(0), paperFinalizedAt: atMin(60), examAttemptsUsed: 1, closeReason: 'timeout',
+            finishOperationId: 'op-leg-timeout-74', clientFinishedOperationId: 'op-leg-timeout-74',
+            clientFinishedAt: atMin(60),
+        });
+        await examControlModel.applyExamControlAction({
+            domainId, tid, actor, targetUid: 74, operationId: 'act-leg-reopen-74',
+            action: 'reopen_timeout_round', expectedControlVersion: 0, expectedRoundNo: 1, extendMinutes: 10, now: atMin(62),
+        });
+        const legacyAfterReopen = await coll('document.status').findOne({ domainId, docType: 30, docId: tid, uid: 74 });
+        assert.equal(legacyAfterReopen?.finishOperationId, undefined);
+        assert.equal(legacyAfterReopen?.clientFinishedOperationId, undefined);
+    });
 });

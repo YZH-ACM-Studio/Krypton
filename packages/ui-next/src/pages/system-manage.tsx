@@ -2,7 +2,7 @@
  * System management pages — settings, config, scripts.
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import * as YAML from 'yaml';
 import { ChevronDown, ChevronRight, Play, Save } from 'lucide-react';
 import { MiniTabs } from '@/components/ui/mini-tabs';
@@ -243,8 +243,15 @@ function SchemaField({
 }) {
   const meta = node.meta || {};
   const isSecret = meta.secret === true || meta.role === 'secret';
+  const startedHiddenRef = useRef(isSecret && value === '[hidden]');
+  useEffect(() => {
+    if (isSecret && value === '[hidden]') startedHiddenRef.current = true;
+  }, [isSecret, value]);
   const description = describeMeta(meta);
   const display = isSecret && value === '[hidden]' ? '' : (value ?? '');
+  const placeholder = isSecret
+    ? (value === '[hidden]' || startedHiddenRef.current ? '（已设置，留空保持不变）' : '')
+    : (meta.default as string) || '';
 
   if (node.type === 'string') {
     return (
@@ -252,8 +259,8 @@ function SchemaField({
         {description ? <p className="text-2xs text-fg-subtle">{description}</p> : null}
         <Input
           value={typeof display === 'string' || typeof display === 'number' ? String(display) : ''}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder={isSecret ? (value === '[hidden]' ? '（已设置，留空保持不变）' : '') : (meta.default as string) || ''}
+          onChange={(e) => onChange(isSecret && startedHiddenRef.current && e.target.value === '' ? '[hidden]' : e.target.value)}
+          placeholder={placeholder}
           type={isSecret ? 'password' : 'text'}
           autoComplete="off"
           className="max-w-md"
@@ -544,6 +551,7 @@ export function ManageScriptPage() {
 
 function SettingField({ setting, value }: { setting: SystemSetting; value: unknown }) {
   const isDisabled = !!(setting.flag & 2);
+  const isSecret = !!(setting.flag & 4) || setting.type === 'password';
   const rawValue = value ?? setting.value ?? '';
   const scalarValue = typeof rawValue === 'string' || typeof rawValue === 'number' || Array.isArray(rawValue) ? rawValue : String(rawValue);
 
@@ -563,6 +571,8 @@ function SettingField({ setting, value }: { setting: SystemSetting; value: unkno
           disabled={isDisabled}
           options={rangeOptions(setting.range)}
         />
+      ) : isSecret ? (
+        <Input type="password" name={setting.key} defaultValue="" disabled={isDisabled} autoComplete="new-password" placeholder="留空保持不变" className="max-w-xs" />
       ) : setting.type === 'yaml' || setting.type === 'json' ? (
         <Textarea
           name={setting.key}
@@ -591,8 +601,6 @@ function SettingField({ setting, value }: { setting: SystemSetting; value: unkno
           step={setting.type === 'float' ? 'any' : '1'}
           className="max-w-xs"
         />
-      ) : setting.type === 'password' ? (
-        <Input type="password" name={setting.key} defaultValue="" disabled={isDisabled} autoComplete="new-password" className="max-w-xs" />
       ) : (
         <Input name={setting.key} defaultValue={scalarValue} disabled={isDisabled} className="max-w-sm" />
       )}

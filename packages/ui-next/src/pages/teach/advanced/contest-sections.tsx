@@ -348,7 +348,7 @@ function SectionForm({ save, children }: { save: SectionSave; children: ReactNod
     const timer = window.setTimeout(() => form.requestSubmit(), 800);
     return () => window.clearTimeout(timer);
   });
-  return <form ref={formRef} className="flex min-w-0 flex-col gap-4" onSubmit={save.onSubmit}>
+  return <form ref={formRef} noValidate className="flex min-w-0 flex-col gap-4" onSubmit={save.onSubmit}>
     {save.error ? <Alert tone="danger" action={<Button type="submit" variant="secondary" size="sm">重试保存</Button>}>{save.error}</Alert> : null}
     <fieldset disabled={save.saving} className="flex min-w-0 flex-col gap-4 border-0 p-0">{children}</fieldset>
     <p role="status" className="text-xs text-fg-muted">{save.saving ? '正在保存…' : save.error ? '保存未完成' : save.dirtyCount > 0 ? '等待自动保存…' : '所有更改已保存'}</p>
@@ -371,12 +371,25 @@ function readText(form: FormData, name: (typeof VIGIL_FIELDS)[number], label: st
   return value;
 }
 
-function readCount(form: FormData, name: (typeof VIGIL_FIELDS)[number], min: number, label: string): number {
+function readCount(
+  form: FormData,
+  name: (typeof VIGIL_FIELDS)[number],
+  min: number,
+  label: string,
+  max?: number,
+  step?: number,
+): number {
   const value = form.get(name);
   if (typeof value !== 'string' || !/^\d+$/.test(value)) throw new Error(`${label}必须是整数。`);
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < min) {
     throw new Error(min > 0 ? `${label}不能小于 ${min}。` : `${label}不能是负数。`);
+  }
+  if (max !== undefined && parsed > max) {
+    throw new Error(`${label}不能大于 ${max}。`);
+  }
+  if (step !== undefined && parsed % step !== 0) {
+    throw new Error(`${label}必须是 ${step} 的整数倍。`);
   }
   return parsed;
 }
@@ -424,9 +437,9 @@ function vigilFromForm(form: FormData, participationMode: ContestFormState['part
     networkWhitelistIps: readText(form, 'networkWhitelistIps', '附加 IP'),
     networkWhitelistPorts: readText(form, 'networkWhitelistPorts', '附加端口'),
     pauseOnDisconnect: false,
-    screenshotIntervalMs: readCount(form, 'screenshotIntervalMs', 5000, '截图间隔'),
-    clientLoginBlockBeforeMinutes: readCount(form, 'clientLoginBlockBeforeMinutes', 0, '封锁开始'),
-    clientLoginBlockAfterMinutes: readCount(form, 'clientLoginBlockAfterMinutes', 0, '考后封锁与缓冲'),
+    screenshotIntervalMs: readCount(form, 'screenshotIntervalMs', 5000, '截图间隔', 600000, 1000),
+    clientLoginBlockBeforeMinutes: readCount(form, 'clientLoginBlockBeforeMinutes', 0, '封锁开始', 525600),
+    clientLoginBlockAfterMinutes: readCount(form, 'clientLoginBlockAfterMinutes', 0, '考后封锁与缓冲', 525600),
     liveEnabled: readFlag(form, 'liveEnabled'),
     recordEnabled: readFlag(form, 'recordEnabled'),
     cameraEnabled: readFlag(form, 'cameraEnabled'),
@@ -753,6 +766,7 @@ function VigilEntryForm({
               type="number"
               name="clientLoginBlockBeforeMinutes"
               min={0}
+              max={525600}
               value={counts.clientLoginBlockBeforeMinutes}
               onChange={(event) => setCounts((current) => ({ ...current, clientLoginBlockBeforeMinutes: event.target.value }))}
             />
@@ -766,6 +780,7 @@ function VigilEntryForm({
                 type="number"
                 name="clientLoginBlockAfterMinutes"
                 min={0}
+                max={525600}
                 value={counts.clientLoginBlockAfterMinutes}
                 onChange={(event) => setCounts((current) => ({ ...current, clientLoginBlockAfterMinutes: event.target.value }))}
               />

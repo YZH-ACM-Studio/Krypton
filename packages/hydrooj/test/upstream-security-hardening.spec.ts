@@ -17,22 +17,49 @@ describe('Upstream Hydro security hardening regressions (NoSQLi, CVE-2026-55617,
         }
     });
 
-    it('rejects non-string tokenId across TokenModel get/consume/update/del and scopes delByUid by tokenType', async () => {
+    it('rejects non-string tokenId across TokenModel get/consume/update/del, scopes delByUid by tokenType, and rejects expired tokens before TTL', async () => {
         const tokenPath = require.resolve('../src/model/token.ts');
         const originalLoad = Module._load;
         const dbCalls: Array<{ op: string; filter: any }> = [];
+        const storedDocs = new Map<string, any>();
+        const matchesExpiry = (doc: any, filter: any) => {
+            if (filter.expireAt?.$gt instanceof Date) {
+                return doc.expireAt instanceof Date && doc.expireAt.getTime() > filter.expireAt.$gt.getTime();
+            }
+            return true;
+        };
         const fakeColl = {
+            async insertOne(doc: any) {
+                dbCalls.push({ op: 'insertOne', filter: doc });
+                storedDocs.set(doc._id, doc);
+                return { insertedId: doc._id };
+            },
             async findOne(filter: any) {
                 dbCalls.push({ op: 'findOne', filter });
-                return { _id: filter._id, tokenType: filter.tokenType, uid: 9 };
+                if (typeof filter._id === 'string') {
+                    const doc = storedDocs.get(filter._id);
+                    if (doc && doc.tokenType === filter.tokenType && matchesExpiry(doc, filter)) return doc;
+                    if (filter._id === 'valid-session-id') return { _id: filter._id, tokenType: filter.tokenType, uid: 9 };
+                    return null;
+                }
+                for (const doc of storedDocs.values()) {
+                    if (doc.tokenType === filter.tokenType && doc.uid === filter.uid && matchesExpiry(doc, filter)) return doc;
+                }
+                return null;
             },
             async findOneAndDelete(filter: any) {
                 dbCalls.push({ op: 'findOneAndDelete', filter });
                 return { _id: filter._id };
             },
-            async findOneAndUpdate(filter: any) {
+            async findOneAndUpdate(filter: any, update: any) {
                 dbCalls.push({ op: 'findOneAndUpdate', filter });
-                return { _id: filter._id };
+                const doc = storedDocs.get(filter._id);
+                if (doc && doc.tokenType === filter.tokenType && matchesExpiry(doc, filter)) {
+                    const next = { ...doc, ...(update.$set || {}) };
+                    storedDocs.set(filter._id, next);
+                    return next;
+                }
+                return null;
             },
             async deleteOne(filter: any) {
                 dbCalls.push({ op: 'deleteOne', filter });
@@ -67,12 +94,26 @@ describe('Upstream Hydro security hardening regressions (NoSQLi, CVE-2026-55617,
 
         const valid = await TokenModel.get('valid-session-id', TokenModel.TYPE_SESSION);
         expect(valid).to.deep.equal({ _id: 'valid-session-id', tokenType: 0, uid: 9 });
+        expect(dbCalls[0].filter.expireAt?.$gt).to.be.instanceOf(Date);
         await TokenModel.delByUid(2, TokenModel.TYPE_SESSION);
         await TokenModel.delByUid(2);
         expect(dbCalls.slice(1)).to.deep.equal([
             { op: 'deleteMany', filter: { uid: 2, tokenType: 0 } },
             { op: 'deleteMany', filter: { uid: 2 } },
         ]);
+
+        storedDocs.set('expired-sess', {
+            _id: 'expired-sess',
+            tokenType: TokenModel.TYPE_SESSION,
+            uid: 9,
+            expireAt: new Date(Date.now() - 5000),
+        });
+        expect(await TokenModel.get('expired-sess', TokenModel.TYPE_SESSION)).to.equal(null);
+        expect(await TokenModel.update('expired-sess', TokenModel.TYPE_SESSION, 3600, { uid: 9 })).to.equal(null);
+        expect(storedDocs.get('expired-sess').expireAt.getTime()).to.be.lessThan(Date.now());
+        const renewedId = await TokenModel.createOrUpdate(TokenModel.TYPE_LOSTPASS, 300, { uid: 9 });
+        expect(renewedId).not.to.equal('expired-sess');
+        expect(storedDocs.get(renewedId).expireAt.getTime()).to.be.greaterThan(Date.now());
     });
 
     it('blocks MongoDB operator injection on /websocket subscribe credential', async () => {
@@ -344,6 +385,9 @@ describe('Upstream Hydro security hardening regressions (NoSQLi, CVE-2026-55617,
             if (request === '../model/oplog') return { log: async () => undefined, add: async () => undefined, coll: {} };
             if (request === '../model/blacklist') return { __esModule: true, default: { get: async () => null } };
             if (request === '../model/domain') return { __esModule: true, default: {} };
+            if (request === '../model/virtual-account') {
+                return { isVirtualAccountDoc: () => false, isReservedVirtualAccountEmail: () => false };
+            }
             if (request === '../service/server') {
                 return {
                     Handler: class {},
@@ -508,5 +552,69 @@ describe('Upstream Hydro security hardening regressions (NoSQLi, CVE-2026-55617,
         await h.get({}, 'user/1/evil.svg', '', Date.now() + 60_000, 'ok');
         expect(h.response.disposition).to.equal('attachment');
         expect(headers['X-Content-Type-Options']).to.equal('nosniff');
+    });
+
+    it('calls this.back() in ContestModeHandler.postReset()', async () => {
+        const userPath = require.resolve('../src/handler/user.ts');
+        const originalLoad = Module._load;
+        let updatedMany = 0;
+        let cacheDeleted = false;
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === userPath) {
+                if (request === '../model/builtin') return originalLoad.call(this, request, parent, isMain);
+                if (request === '../model/user') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            coll: {
+                                async updateMany() {
+                                    updatedMany += 1;
+                                    return { modifiedCount: 1 };
+                                },
+                            },
+                            async setById() {
+                                return null;
+                            },
+                        },
+                        deleteUserCache: () => {
+                            cacheDeleted = true;
+                        },
+                    };
+                }
+                if (request === '../service/server') {
+                    const noopDec = () => (_t: any, _k: any, d: any) => d;
+                    return {
+                        Handler: class {},
+                        param: noopDec,
+                        post: noopDec,
+                        query: noopDec,
+                        requireSudo: noopDec,
+                        Query: require('@hydrooj/framework/api').Query,
+                        Types: require('@hydrooj/framework/validator').Types,
+                    };
+                }
+                if (request.startsWith('../model/') || request.startsWith('../lib/') || request.startsWith('../script/') || request.startsWith('../service/')) {
+                    return new Proxy({}, { get: () => () => ({}) });
+                }
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        let ContestModeHandler: any;
+        try {
+            delete require.cache[userPath];
+            ContestModeHandler = require(userPath).ContestModeHandler;
+        } finally {
+            Module._load = originalLoad;
+        }
+
+        const handler = new ContestModeHandler();
+        let backCalls = 0;
+        handler.back = () => {
+            backCalls += 1;
+        };
+        await handler.postReset('system', 0);
+        expect(updatedMany).to.equal(1);
+        expect(cacheDeleted).to.equal(true);
+        expect(backCalls).to.equal(1);
     });
 });

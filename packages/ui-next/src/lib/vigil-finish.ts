@@ -24,6 +24,20 @@ const checking = '正在核实交卷结果，请勿关闭客户端。';
 const offline = '请联网后重新确认。';
 const identifier = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 
+class FinishRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
+function isTerminalClientError(error: unknown): error is FinishRequestError {
+  return error instanceof FinishRequestError
+    && error.status >= 400
+    && error.status < 500
+    && error.status !== 408
+    && error.status !== 429;
+}
+
 function parseTicket(raw: unknown): Ticket {
   if (!isRecord(raw) || typeof raw.operationId !== 'string' || !identifier.test(raw.operationId)
     || typeof raw.editRev !== 'string' || !identifier.test(raw.editRev)
@@ -116,7 +130,7 @@ export class FinishClient {
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionTag, bindingEpoch, ...body }),
       }, '无法核对当前作答状态，请刷新页面。');
-      if (!res.ok) throw new Error(await readHydroResponseError(res, '无法核对当前作答状态，请刷新页面。'));
+      if (!res.ok) throw new FinishRequestError(await readHydroResponseError(res, '无法核对当前作答状态，请刷新页面。'), res.status);
       return await res.json();
     } finally {
       clearTimeout(timeout);
@@ -218,8 +232,17 @@ export class FinishClient {
       const request = phase === 'status' ? { phase, operationId, revision }
         : { phase, ...ticket, ...(phase === 'confirm' && { attempt: canRetry ? 0 : 1 }) };
       result = resultOf(await this.post(request), ticket);
-    } catch {
+    } catch (error) {
       if (this.disposed) return;
+      if (isTerminalClientError(error)) {
+        this.retryable = undefined;
+        this.ticket = undefined;
+        clearTimeout(this.retry);
+        this.retry = undefined;
+        sessionStorage.removeItem(this.key);
+        this.failed(error.message);
+        return;
+      }
       if (phase === 'confirm') return this.advance(ticket, 'status', canRetry);
       this.poll('暂时无法确认交卷结果，正在自动重查。');
       return;

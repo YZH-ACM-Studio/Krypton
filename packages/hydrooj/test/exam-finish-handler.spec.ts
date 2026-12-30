@@ -35,7 +35,7 @@ async function setup(t: import('node:test').TestContext, mode: 'configured' | 'l
         ...team ? { participationMode: 'team', teamRole: mode, teamId, teamRevision: 2, capabilities: { canSubmit: mode === 'captain' } } : {},
     };
     const changes = {
-        beforeWrite: () => {}, brokenReply: false, answer: 1, control: 0, version: 7, started: true,
+        beforeWrite: () => {}, afterFinalize: () => {}, brokenReply: false, answer: 1, control: 0, version: 7, started: true,
     };
     const rows = new Map<string, FinishRecord>();
     const writes: string[] = [];
@@ -118,6 +118,7 @@ async function setup(t: import('node:test').TestContext, mode: 'configured' | 'l
                 state: 'closed', closedAt: new Date(), closeReason: 'student_hand_in', finishOperationId: opts.finishOperationId, supplementPids: [],
             });
 }
+            changes.afterFinalize();
             if (changes.brokenReply) throw new Error('post-write');
         } },
     };
@@ -244,3 +245,33 @@ for (const rule of ['acm', 'homework']) {
         assert.equal(f.status.clientFinishedAt, undefined);
     });
 }
+
+for (const mode of ['legacy', 'configured'] as const) {
+    it(`${mode} hand-in recovers after post-commit crash even if controlVersion advances before resolve`, async (t) => {
+        const f = await setup(t, mode);
+        f.changes.brokenReply = true;
+        f.changes.afterFinalize = () => {
+            f.changes.control += 1;
+        };
+        const preview = await f.preview();
+        assert.equal(preview.action, 'handIn');
+        const result = await f.confirm(preview);
+        assert.deepEqual(result, { operationId: preview.operationId, state: 'accepted', next: 'exit' });
+        const { intent } = f.calls[0];
+        const reply = await f.lookupClientFinishes({ intents: [intent] });
+        assert.deepEqual(reply.items[0].result, result);
+    });
+}
+
+it('supplement hand-in remains allowed when earlyHandIn is disabled after initial round', async (t) => {
+    const f = await setup(t, 'configured');
+    f.config.settings.earlyHandIn = false;
+    f.round.state = 'closed';
+    f.round.supplementPids.push(1);
+    const preview = await f.preview();
+    assert.equal(preview.action, 'handIn');
+    assert.equal((preview as { mode?: string }).mode, 'supplement');
+    const result = await f.confirm(preview);
+    assert.deepEqual(result, { operationId: preview.operationId, state: 'accepted', next: 'exit' });
+    assert.ok(f.calls[0].intent.action === 'handIn' && f.calls[0].intent.mode === 'supplement');
+});

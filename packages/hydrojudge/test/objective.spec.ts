@@ -122,4 +122,31 @@ describe('objective judge integration', () => {
             0: { score: 30, status: STATUS.STATUS_WRONG_ANSWER },
         });
     });
+
+    it('grades null, scalar, array, prototype-key, and non-primitive objective YAML payloads as wrong answer without throwing (#51:T04-A-06)', async () => {
+        const runRaw = async (config: any, content: string) => {
+            let result: any;
+            await judge({
+                config,
+                code: { content: Buffer.from(content) },
+                next() {},
+                end(payload: any) {
+                    result = payload;
+                },
+            } as any);
+            return result;
+        };
+
+        const singleCfg = { answers: { main: ['A', 100, { kind: 'single' }] } };
+        const legacyCfg = { answers: { main: { A: 100 } } };
+        for (const payload of ['null', '~', '# comment only', '- A', '[A]', '42', 'main:\n  toString: 1', 'main:\n  - toString: 1']) {
+            for (const cfg of [multiConfig, singleCfg, legacyCfg]) {
+                const res = await runRaw(cfg, payload);
+                expect(res).to.deep.include({ status: STATUS.STATUS_WRONG_ANSWER, score: 0 });
+            }
+        }
+
+        const protoCfg = { answers: { toString: ['A', 100, { kind: 'single' }] } };
+        expect(await runRaw(protoCfg, 'main: A\n')).to.deep.include({ status: STATUS.STATUS_WRONG_ANSWER, score: 0 });
+    });
 });

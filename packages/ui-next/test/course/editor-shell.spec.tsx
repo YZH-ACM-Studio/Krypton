@@ -404,4 +404,48 @@ describe('course editor shell', () => {
     expect(screen.getByRole('menuitem', { name: '删除' })).toBeEnabled();
     expect(formDataSpy).not.toHaveBeenCalled();
   });
+
+  it('keeps CourseEditPage clean and FileUploader mounted after server-synced chapter file upload and delete (#37:T07-C-05)', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = new URL(requestUrl(input), window.location.origin);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === '/course/course-1/chapter/1/file' && method === 'POST') {
+        return Promise.resolve(jsonOk({ deleted: ['已有课件.pptx'] }));
+      }
+      return Promise.resolve(jsonOk({ tid: 'course-1', published: null, draft: null }));
+    }));
+
+    const { container } = renderEditor(
+      editData({
+        chapters: JSON.stringify([
+          {
+            _id: 1,
+            title: '第一章',
+            content: '',
+            pids: [],
+            tids: [],
+            files: [{ name: '已有课件.pptx', size: 12 }],
+          },
+        ]),
+      }),
+    );
+
+    expect(await screen.findByText('已有课件.pptx')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '删除已有课件.pptx' }));
+    const confirmButtons = await screen.findAllByRole('button', { name: '删除' });
+    await user.click(confirmButtons[confirmButtons.length - 1]!);
+
+    await waitFor(() => {
+      expect(screen.queryByText('已有课件.pptx')).toBeNull();
+    });
+    // Server-persisted file deletion must NOT mark the form dirty or unmount FileUploader.
+    expect(screen.queryByText('先保存课程，再给这一章上传课件。')).toBeNull();
+    expect(screen.queryByText(/项修改未保存/)).toBeNull();
+    expect(container.querySelector('input[type="file"]')).toBeInstanceOf(HTMLInputElement);
+
+    // Editing a chapter title afterwards still marks dirty normally.
+    await user.type(screen.getByRole('textbox', { name: '章节标题' }), '改');
+    expect(screen.getByText('1 项修改未保存')).toBeVisible();
+  });
 });

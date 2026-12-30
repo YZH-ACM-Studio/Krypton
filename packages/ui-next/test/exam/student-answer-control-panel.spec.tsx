@@ -1490,4 +1490,61 @@ describe('studentAnswerControlPanel (shared across Workbench & Vigil)', () => {
       vi.useRealTimers();
     }
   });
+
+  it('supports reduce_deadline confirmation and atomic resume+extend while paused during supplement_answering', async () => {
+    const user = userEvent.setup();
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const supplementPausedSnap = makeSnapshot({
+      entryStage: 'supplement_answering',
+      roundNo: 1,
+      roundState: 'closed',
+      closeReason: 'student_hand_in',
+      paused: true,
+      pausedAt: '2026-12-25T02:08:00.000Z',
+      pausedBy: 10,
+      controlVersion: 4,
+      allowedActions: ['resume', 'extend_deadline', 'reduce_deadline'],
+    });
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (_input, init) => {
+      if ((init?.method ?? 'GET').toUpperCase() === 'GET') return jsonRes(supplementPausedSnap);
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      postedBodies.push(body);
+      return jsonRes({ ok: true, result: { ...supplementPausedSnap, controlVersion: 5 } });
+    }));
+
+    render(
+      <StudentAnswerControlPanel
+        surface="workbench"
+        contestId={CONTEST_ID}
+        contestType="exam"
+        student={DEFAULT_STUDENT}
+        canManageExamAnswers
+      />,
+    );
+
+    expect(await screen.findByText('恢复并同时延长截止时间（单次原子操作）')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '恢复并延时 15 分钟' }));
+    await waitFor(() => expect(postedBodies).toHaveLength(1));
+    expect(postedBodies[0]).toMatchObject({
+      targetUid: STUDENT_UID,
+      action: 'resume',
+      extendMinutes: 15,
+      expectedControlVersion: 4,
+      expectedRoundNo: 1,
+    });
+
+    const input = screen.getByLabelText('目标截止时间');
+    fireEvent.change(input, { target: { value: '2026-12-25T11:15:00' } });
+    await user.click(screen.getByRole('button', { name: '调减截止时间' }));
+
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: /确认调减/ }));
+    await waitFor(() => expect(postedBodies).toHaveLength(2));
+    expect(postedBodies[1]).toMatchObject({
+      targetUid: STUDENT_UID,
+      action: 'reduce_deadline',
+      expectedControlVersion: 4,
+      expectedRoundNo: 1,
+    });
+  });
 });

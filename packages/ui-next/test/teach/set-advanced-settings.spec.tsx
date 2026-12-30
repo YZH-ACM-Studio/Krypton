@@ -713,4 +713,16 @@ describe('legacy exam deadline panel', () => {
     expect(transport.postJson.mock.calls[0][1].settings.late).toEqual({ enabled: false, practice: true });
     expect(transport.postJson.mock.calls[0][1].postExamBufferMinutes).toBe(6);
   });
+
+  it('rejects buffer minutes exceeding 525600 in set-settings-model (#72)', () => {
+    expect(() => parseResponse({ ...response(), postExamBufferMinutes: 525_601 })).toThrow(/525600/);
+    expect(() => parseResponse({ ...response(), clientLoginBlockAfterMinutes: 525_601 })).toThrow(/525600/);
+    const initial = parseResponse({
+      ...response(),
+      entryMode: 'client_required',
+      clientLoginBlockAfterMinutes: 30,
+    });
+    const draft = { ...draftOf(initial), clientLoginBlockAfterMinutes: 525_601 };
+    expect(() => settingsRequest(draft, initial)).toThrow(/525600/);
+  });
 });

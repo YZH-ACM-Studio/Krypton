@@ -18,8 +18,20 @@ import { parseGroupRefOptions, type GroupRefOption } from '@/components/teach/gr
 import { getJson } from '../api';
 import { parseTeachWorkbenchPayload, type TeachWorkbenchPayload } from '../model';
 
+const MAX_POST_EXAM_BUFFER_MINUTES = 525_600;
+
 function hasOwn(target: object, key: string): boolean {
   return Object.hasOwn(target, key);
+}
+
+function assertBufferMinutes(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${label}必须是非负整数分钟。`);
+  }
+  if (value > MAX_POST_EXAM_BUFFER_MINUTES) {
+    throw new Error(`${label}不能超过 ${MAX_POST_EXAM_BUFFER_MINUTES} 分钟。`);
+  }
+  return value;
 }
 
 export const CONTEST_DEFAULTS = {
@@ -170,19 +182,11 @@ export function parseResponse(raw: unknown): SettingsResponse {
   }
   let postExamBufferMinutes = DEFAULT_WEB_POST_EXAM_BUFFER_MINUTES;
   if (hasOwn(raw, 'postExamBufferMinutes') && Reflect.get(raw, 'postExamBufferMinutes') !== undefined) {
-    const candidate: unknown = Reflect.get(raw, 'postExamBufferMinutes');
-    if (typeof candidate !== 'number' || !Number.isSafeInteger(candidate) || candidate < 0) {
-      throw new Error('考后缓冲时长必须是非负整数分钟。');
-    }
-    postExamBufferMinutes = candidate;
+    postExamBufferMinutes = assertBufferMinutes(Reflect.get(raw, 'postExamBufferMinutes'), '考后缓冲时长');
   }
   let clientLoginBlockAfterMinutes = DEFAULT_CLIENT_POST_EXAM_BUFFER_MINUTES;
   if (hasOwn(raw, 'clientLoginBlockAfterMinutes') && Reflect.get(raw, 'clientLoginBlockAfterMinutes') !== undefined) {
-    const candidate: unknown = Reflect.get(raw, 'clientLoginBlockAfterMinutes');
-    if (typeof candidate !== 'number' || !Number.isSafeInteger(candidate) || candidate < 0) {
-      throw new Error('考后封锁与缓冲时长必须是非负整数分钟。');
-    }
-    clientLoginBlockAfterMinutes = candidate;
+    clientLoginBlockAfterMinutes = assertBufferMinutes(Reflect.get(raw, 'clientLoginBlockAfterMinutes'), '考后封锁与缓冲时长');
   }
   return {
     langs: parseStringList(Reflect.get(raw, 'langs') ?? []),
@@ -408,24 +412,10 @@ export function settingsRequest(draft: SettingsDraft, initial: SettingsResponse,
   const bufferPatch: { postExamBufferMinutes?: number; clientLoginBlockAfterMinutes?: number } = {};
   if (effectiveEntryMode === 'client_required') {
     if (draft.clientLoginBlockAfterMinutes !== initial.clientLoginBlockAfterMinutes) {
-      if (
-        draft.clientLoginBlockAfterMinutes === null
-        || !Number.isSafeInteger(draft.clientLoginBlockAfterMinutes)
-        || draft.clientLoginBlockAfterMinutes < 0
-      ) {
-        throw new Error('考后封锁与缓冲时长必须是非负整数分钟。');
-      }
-      bufferPatch.clientLoginBlockAfterMinutes = draft.clientLoginBlockAfterMinutes;
+      bufferPatch.clientLoginBlockAfterMinutes = assertBufferMinutes(draft.clientLoginBlockAfterMinutes, '考后封锁与缓冲时长');
     }
   } else if (draft.postExamBufferMinutes !== initial.postExamBufferMinutes) {
-    if (
-      draft.postExamBufferMinutes === null
-      || !Number.isSafeInteger(draft.postExamBufferMinutes)
-      || draft.postExamBufferMinutes < 0
-    ) {
-      throw new Error('考后缓冲时长必须是非负整数分钟。');
-    }
-    bufferPatch.postExamBufferMinutes = draft.postExamBufferMinutes;
+    bufferPatch.postExamBufferMinutes = assertBufferMinutes(draft.postExamBufferMinutes, '考后缓冲时长');
   }
   const settings = { ...draft.settings, late };
   let basic = draft.basic;

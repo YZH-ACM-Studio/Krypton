@@ -113,4 +113,44 @@ describe('problem set intro serializer', () => {
         expect(intro.nsdict[1]).to.include({ progress: 50, isDone: false, isProgress: 2, isOpen: false });
         expect(intro.donePids).to.deep.equal([12]);
     });
+
+    it('evaluates prerequisites in topological order even when a dependent stage precedes its prerequisite in dag (#42:BUG-10)', () => {
+        const tdoc = {
+            dag: [
+                { _id: 1, title: 'S1', requireNids: [2], pids: [101] },
+                { _id: 2, title: 'S2', requireNids: [], pids: [102] },
+            ],
+        };
+        const intro = serializeProblemSetIntro(
+            tdoc,
+            { accessible: true, stageAccess: 'all' },
+            {
+                psdict: { 101: { status: 1 }, 102: { status: 1 } },
+                publishedIntegrity: null,
+                contextualDoneByScope: null,
+                selfContextualDoneByScope: null,
+            },
+        );
+        expect(intro.done).to.equal(true);
+        expect(intro.doneNids.slice().sort((a, b) => a - b)).to.deep.equal([1, 2]);
+        expect(intro.nsdict[1]).to.include({ isDone: true, isInvalid: false, lockReason: undefined });
+        expect(intro.nsdict[2]).to.include({ isDone: true, isInvalid: false, lockReason: undefined });
+        expect(Object.keys(intro.ndict).map(Number)).to.deep.equal([1, 2]);
+
+        const scoped = serializeProblemSetIntro(
+            tdoc,
+            { accessible: true, stageAccess: 'all' },
+            {
+                psdict: {},
+                publishedIntegrity: { revision: 1 },
+                contextualDoneByScope: new Map([
+                    [1, new Set([101])],
+                    [2, new Set([102])],
+                ]),
+                selfContextualDoneByScope: null,
+            },
+        );
+        expect(scoped.done).to.equal(true);
+        expect(scoped.nsdict[1]).to.include({ isDone: true, isInvalid: false, lockReason: undefined });
+    });
 });

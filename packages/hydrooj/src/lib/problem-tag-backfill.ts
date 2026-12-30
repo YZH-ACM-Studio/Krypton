@@ -325,9 +325,14 @@ async function planOne(
     if (snapshot.authoringModePresent && !['managed', undefined].includes(snapshot.authoringMode as any)) {
         return skippedEntry(snapshot, 'malformed-authoring-mode');
     }
-    const knowledgeMapId = String(snapshot.knowledgeMapId || '');
-    if (!OBJECT_ID.test(knowledgeMapId)) return skippedEntry(snapshot, 'malformed-knowledge-map');
-    const scopedMindmapOptions = mindmapOptions.filter((option) => option.mapId === knowledgeMapId);
+    const rawKnowledgeMapId = snapshot.knowledgeMapId;
+    const hasLegacyMap = rawKnowledgeMapId !== undefined && rawKnowledgeMapId !== null && String(rawKnowledgeMapId) !== '';
+    let scopedMindmapOptions = mindmapOptions;
+    if (hasLegacyMap) {
+        const knowledgeMapId = String(rawKnowledgeMapId);
+        if (!OBJECT_ID.test(knowledgeMapId)) return skippedEntry(snapshot, 'malformed-knowledge-map');
+        scopedMindmapOptions = mindmapOptions.filter((option) => option.mapId === knowledgeMapId);
+    }
     if (!scopedMindmapOptions.length) return skippedEntry(snapshot, 'missing-knowledge-map');
     if (managed || snapshot.knowledgeNodeIdsPresent) {
         let nodeIds: string[] | null;

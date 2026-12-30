@@ -154,14 +154,16 @@ type ListByCourse = (
     options?: { includeDraft?: boolean; viewer?: { _id: number; hasPerm(p: bigint): boolean; hasPriv(p: number): boolean } },
 ) => Promise<Array<{ _id: string; title: string; status: string; chapterId: number | null }>>;
 type ExistsRequiringCourseExam = (domainId: string, courseId: ObjectId | string) => Promise<boolean>;
+type ListReferencedChapterIdsByCourse = (domainId: string, courseId: ObjectId | string) => Promise<number[]>;
 
 let listByCourseChapter: ListByCourseChapter;
 let listByCourse: ListByCourse;
 let existsRequiringCourseExam: ExistsRequiringCourseExam;
+let listReferencedChapterIdsByCourse: ListReferencedChapterIdsByCourse;
 try {
     delete require.cache[queryPath];
     delete require.cache[authPath];
-    ({ listByCourseChapter, listByCourse, existsRequiringCourseExam } = require(queryPath));
+    ({ listByCourseChapter, listByCourse, existsRequiringCourseExam, listReferencedChapterIdsByCourse } = require(queryPath));
 } finally {
     Module._load = originalLoad;
 }
@@ -306,5 +308,48 @@ describe('existsRequiringCourseExam', () => {
         rows[3].requireCourseExamComplete = false;
         expect(await existsRequiringCourseExam(domainId, courseId)).to.equal(false);
         expect(await existsRequiringCourseExam(domainId, otherCourseId)).to.equal(false);
+    });
+});
+
+describe('listReferencedChapterIdsByCourse', () => {
+    it('includes chapterIds referenced by archived and another teacher draft collects', async () => {
+        rows.length = 0;
+        rows.push(
+            row({
+                _id: new ObjectId('66ba00000000000000000011'),
+                title: '归档收集',
+                status: 'archived',
+                courseRef: { courseId, chapterId: 4 },
+            }),
+            row({
+                _id: new ObjectId('66ba00000000000000000012'),
+                title: '同事草稿收集',
+                status: 'draft',
+                ownerUid: 999,
+                collaboratorUids: [],
+                courseRef: { courseId, chapterId: 7 },
+            }),
+            row({
+                _id: new ObjectId('66ba00000000000000000013'),
+                title: '已发布收集',
+                status: 'published',
+                courseRef: { courseId, chapterId: 4 },
+            }),
+            row({
+                _id: new ObjectId('66ba00000000000000000014'),
+                title: '整课收集',
+                status: 'published',
+                courseRef: { courseId },
+            }),
+            row({
+                _id: new ObjectId('66ba00000000000000000015'),
+                title: '别的课',
+                status: 'published',
+                courseRef: { courseId: otherCourseId, chapterId: 9 },
+            }),
+        );
+        expect(typeof listReferencedChapterIdsByCourse).to.equal('function');
+        const chapterIds = await listReferencedChapterIdsByCourse(domainId, courseId);
+        expect(chapterIds.slice().sort((a, b) => a - b)).to.deep.equal([4, 7]);
     });
 });

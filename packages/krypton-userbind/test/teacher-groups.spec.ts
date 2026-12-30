@@ -525,7 +525,10 @@ async function capture(run: Promise<unknown>): Promise<unknown> {
     }
 }
 
-function handlerFor(name: string, user: { _id: number; perm?: bigint; parentSchoolId?: ObjectId[] }): TeacherRouteHandler {
+function handlerFor(
+    name: string,
+    user: { _id: number; perm?: bigint; parentSchoolId?: ObjectId[]; _udoc?: { _id?: number; parentSchoolId?: unknown } },
+): TeacherRouteHandler {
     const route = routes.find((item) => item.name === name);
     if (!route) throw new Error(`missing route ${name}`);
     const handler = new route.Handler();
@@ -1024,6 +1027,21 @@ describe('teacher groups', { concurrency: false }, () => {
         expect(detail.response.template).to.equal('teacher_user_group_detail.html');
         expect(detail.response.body?.q).to.equal('张');
         expect(detail.response.body?.importReport).to.equal(null);
+
+        // Real User instance places parentSchoolId only on _udoc (handler.user.parentSchoolId is undefined)
+        const parentOnlySchool = addSchool('直属学院');
+        const udocOnlyList = handlerFor('teacher_user_groups', {
+            ...teacherUser(),
+            _udoc: { parentSchoolId: [parentOnlySchool._id] },
+        });
+        await udocOnlyList.prepare();
+        await udocOnlyList.get({ domainId });
+        expect(udocOnlyList.response.body?.noScopeMessage).to.equal(null);
+        const udocSchools = (udocOnlyList.response.body?.schools ?? []) as Array<{ _id: string }>;
+        expect(udocSchools.map((s) => s._id)).to.deep.equal([
+            school._id.toHexString(),
+            parentOnlySchool._id.toHexString(),
+        ]);
     });
 });
 

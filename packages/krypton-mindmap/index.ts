@@ -23,7 +23,7 @@ import {
     isPublishedPublicMindmap,
     PUBLIC_MINDMAP_VISIBILITIES,
 } from './src/access';
-import { assertMindmapSchemaMigrated, ensureIndexes, resetMindmapSchemaCheckCache } from './src/db';
+import { assertMindmapSchemaMigrated, ensureIndexes, mapsColl, nodesColl, resetMindmapSchemaCheckCache } from './src/db';
 import { MindmapMigrationRequiredError } from './src/error';
 import {
     applyUpstreamPullDiff,
@@ -229,6 +229,17 @@ export async function apply(ctx: Context) {
     }
     if ((global as any).Hydro?.model) (global as any).Hydro.model.mindmap = mindmapModel;
     applyHandlers(ctx);
+    ctx.on('domain/delete', async (domainId: string) => {
+        const teacherMaps = await mapsColl
+            .find({ kind: 'teacher', domainId }, { projection: { _id: 1 } })
+            .toArray();
+        const mapIds = teacherMaps.map((m) => m._id).filter(Boolean);
+        // Delete child nodes before teacher maps so a partial failure never leaves orphan nodes without their parent map.
+        if (mapIds.length) {
+            await nodesColl.deleteMany({ mapId: { $in: mapIds } });
+        }
+        await mapsColl.deleteMany({ kind: 'teacher', domainId });
+    });
     ctx.inject(['migration'], (c) => {
         c.migration.registerChannel('mindmap', migrationScripts);
     });

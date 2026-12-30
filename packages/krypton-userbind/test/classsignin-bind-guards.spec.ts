@@ -331,8 +331,8 @@ describe('Stage 3B: ClassSignin bind guards, readonly groups, teacher/admin rout
         expect(byKey.get('userbind.classsignin.mode')?.value).to.equal('disabled');
         expect(byKey.get('userbind.classsignin.pushEnabled')?.value).to.equal(false);
         expect(byKey.get('userbind.classsignin.baseUrl')?.value).to.equal('');
-        expect(byKey.get('userbind.classsignin.pullToken')?.flag).to.equal(4);
-        expect(byKey.get('userbind.classsignin.pushToken')?.flag).to.equal(4);
+        expect(byKey.get('userbind.classsignin.pullToken')?.flag).to.equal(5);
+        expect(byKey.get('userbind.classsignin.pushToken')?.flag).to.equal(5);
         expect(byKey.get('userbind.classsignin.pollIntervalSeconds')?.value).to.equal(60);
 
         // Preserves existing Mongo override ('shadow') while seeding absent keys in cache.

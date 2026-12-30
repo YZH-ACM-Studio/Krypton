@@ -18,8 +18,10 @@ import { VigilFinishDialog } from '@/components/layout/vigil-finish';
 import { useBootstrap } from '@/lib/bootstrap';
 import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, formatHydroErrorResponse } from '@/lib/error-presenter';
+import { useExamControlContext, type StudentExamControlStatus } from '@/lib/exam-control-poller';
 import { examModeTidFromPath } from '@/lib/exam-mode-path';
 import { examServerClock } from '@/lib/exam-server-clock';
+import { type ClientRound } from '@/lib/vigil-finish';
 import { cn } from '@/lib/cn';
 import { useThemePreference, type ThemePreference } from '@/lib/theme';
 import { TeamCodeSnapshotDrawer } from '@/components/team-code-snapshots';
@@ -152,6 +154,7 @@ interface ExamSidebarItem {
 interface ExamShellModeData {
   allowPrint?: boolean;
   beginAt?: string;
+  clientRound?: unknown;
   endAt?: string;
   previewMode?: boolean;
   section?: ExamSection;
@@ -164,6 +167,29 @@ interface ExamShellModeData {
   title?: string;
   urls?: Record<string, string | undefined>;
   [key: string]: unknown;
+}
+
+function parseClientRound(raw: unknown): ClientRound | null {
+  if (!isRecord(raw) || typeof raw.id !== 'string' || !raw.id) return null;
+  if (raw.mode !== 'regular' && raw.mode !== 'supplement') return null;
+  return { id: raw.id, mode: raw.mode };
+}
+
+function resolveContestShellRound(
+  rawClientRound: unknown,
+  control: StudentExamControlStatus | null,
+): ClientRound | null {
+  const fallback = parseClientRound(rawClientRound);
+  if (!control) return fallback;
+  if (control.entryStage === 'supplement_answering') {
+    const id = control.roundId ?? fallback?.id;
+    return id ? { id, mode: 'supplement' } : null;
+  }
+  if (control.roundState === 'open') {
+    const id = control.roundId ?? fallback?.id;
+    return id ? { id, mode: 'regular' } : null;
+  }
+  return null;
 }
 
 interface ExamSwitchContest {
@@ -778,6 +804,15 @@ export function ExamContestShell({ children }: { children: ReactNode }) {
     if (item.key === 'discussion') return canViewDiscussion;
     return item.key !== 'print' || examMode.allowPrint;
   });
+  const controlCtx = useExamControlContext();
+  const finishRound = resolveContestShellRound(examMode.clientRound, controlCtx?.snapshot.status ?? null);
+  const finishEdit = controlCtx
+    ? `${controlCtx.snapshot.status.controlVersion}:${controlCtx.snapshot.status.roundState ?? ''}:${controlCtx.snapshot.status.entryStage}:${controlCtx.snapshot.status.supplementPids.join(',')}`
+    : undefined;
+  const finishBlocked = finishRound !== null && (controlCtx?.controlReadOnly ?? false);
+  const finishContinueHref = urls.overview !== '#'
+    ? urls.overview
+    : domainPath(tid ? `/exam-mode/${tid}` : '/exam-mode');
   const teamContext = readTeamExamModeContext(examMode);
   const teamRoleTid = String(examMode.tid || '');
   const teamRoleRevision = teamContext?.teamInfo?.revision;
@@ -829,7 +864,16 @@ export function ExamContestShell({ children }: { children: ReactNode }) {
   return (
     <ToastProvider>
       <div className="flex h-dvh min-w-0 flex-col overflow-hidden bg-bg text-fg">
-        <VigilFinishDialog page={isRecord(data) ? data.vigilPage : null} domainId={bs.domain.id} uid={bs.user.id} tid={tid} />
+        <VigilFinishDialog
+          page={isRecord(data) ? data.vigilPage : null}
+          domainId={bs.domain.id}
+          uid={bs.user.id}
+          tid={tid}
+          round={finishRound}
+          edit={finishEdit}
+          blocked={finishBlocked}
+          onContinue={() => window.location.assign(finishContinueHref)}
+        />
         <ExamTopBar
           title={title}
           subtitle={subtitle}

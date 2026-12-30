@@ -493,6 +493,7 @@ export function buildBootstrap(
       domainHtml: domainFooterHtml,
     },
     browserCompat,
+    examClientSession: Boolean(context.handler?.session?.examSessionId),
     page: {
       templateName,
       data: omitPageDataUdict(args),

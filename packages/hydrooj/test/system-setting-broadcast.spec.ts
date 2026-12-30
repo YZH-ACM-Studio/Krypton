@@ -502,4 +502,134 @@ describe('F06 system setting diff broadcast & multi-worker sync', () => {
         assert.equal(sharedBus.broadcasts.length, 0);
         assert.equal(worker1.get('demo'), 'v2');
     });
+
+    it('redacts FLAG_HIDDEN settings and FLAG_SECRET values from SystemSettingHandler.get()', async () => {
+        const { ValidationError } = require('../src/error');
+        assert.ok(ValidationError);
+        coll.docs.set('smtp.pass', 'super-smtp-secret');
+        coll.docs.set('smtp.user', 'mailer@oj.local');
+        coll.docs.set('exam.preloginTicketKey', 'a'.repeat(64));
+        coll.docs.set('session.keys', ['session-secret-1']);
+        activeSystemModel.cache['smtp.pass'] = 'super-smtp-secret';
+        activeSystemModel.cache['smtp.user'] = 'mailer@oj.local';
+        activeSystemModel.cache['exam.preloginTicketKey'] = 'a'.repeat(64);
+        activeSystemModel.cache['session.keys'] = ['session-secret-1'];
+
+        const handler = Reflect.construct(SystemSettingHandler, []);
+        handler.ctx = ctx;
+        handler.response = { body: {} };
+        await handler.get();
+
+        const returnedKeys = new Set((handler.response.body.settings as Array<{ key: string }>).map((s) => s.key));
+        assert.equal(returnedKeys.has('smtp.pass'), true, 'visible secret setting descriptor stays listed');
+        assert.equal(returnedKeys.has('smtp.user'), true);
+        assert.equal(returnedKeys.has('exam.preloginTicketKey'), false, 'FLAG_HIDDEN setting must not be sent');
+        assert.equal(returnedKeys.has('session.keys'), false, 'FLAG_HIDDEN setting must not be sent');
+        assert.equal(Object.hasOwn(handler.response.body.current, 'smtp.pass'), false, 'FLAG_SECRET value must not leak in current');
+        assert.equal(Object.hasOwn(handler.response.body.current, 'exam.preloginTicketKey'), false, 'FLAG_HIDDEN value must not leak in current');
+        assert.equal(Object.hasOwn(handler.response.body.current, 'session.keys'), false, 'FLAG_HIDDEN value must not leak in current');
+        assert.equal(handler.response.body.current['smtp.user'], 'mailer@oj.local');
+    });
+
+    it('rejects invalid validated settings and ignores FLAG_HIDDEN keys in SystemSettingHandler.post()', async () => {
+        const dropboxKey = 'admin-dropbox.maxFileBytes';
+        const prevListIdx = settingModule.SYSTEM_SETTINGS.length;
+        settingModule.SystemSetting(
+            settingModule.Setting(
+                'setting_limits',
+                dropboxKey,
+                1048576,
+                'number',
+                dropboxKey,
+                'Max dropbox upload size',
+                0,
+                (value) => Number.isSafeInteger(value) && value >= 1 && value <= 104857600,
+            ),
+        );
+        try {
+            const handler = Reflect.construct(SystemSettingHandler, []);
+            handler.ctx = ctx;
+            handler.response = { body: {} };
+
+            coll.events.length = 0;
+            bus.clearHistory();
+            await assert.rejects(
+                handler.post(buildFullFormArgs({ [dropboxKey]: '0' })),
+                (err: any) => err?.name === 'ValidationError' && err.params?.[0] === dropboxKey,
+            );
+            await assert.rejects(
+                handler.post(buildFullFormArgs({ 'smtp.port': '99999' })),
+                (err: any) => err?.name === 'ValidationError' && err.params?.[0] === 'smtp.port',
+            );
+            assert.equal(coll.events.length, 0);
+            assert.equal(bus.broadcasts.length, 0);
+
+            await handler.post(
+                buildFullFormArgs({
+                    'exam.preloginTicketKey': 'forged-bad-hex',
+                    'session.keys': 'not-an-array',
+                }),
+            );
+            assert.equal(coll.events.length, 0, 'FLAG_HIDDEN keys must be ignored on post');
+            assert.equal(bus.broadcasts.length, 0);
+        } finally {
+            settingModule.SYSTEM_SETTINGS.splice(prevListIdx);
+            delete settingModule.SYSTEM_SETTINGS_BY_KEY[dropboxKey];
+            delete settingModule.SETTINGS_BY_KEY[dropboxKey];
+        }
+    });
+
+    it('calls this.back() on SystemConfigHandler.post()', async () => {
+        const manageMod = require(managePath) as typeof import('../src/handler/manage');
+        const routes: Record<string, any> = {};
+        await manageMod.apply({
+            Route: (name: string, _path: string, cls: any) => {
+                routes[name] = cls;
+            },
+            Connection: () => undefined,
+        });
+        const SystemConfigCtor = routes.manage_config;
+        let backCalls = 0;
+        let savedConfig: any = null;
+        const handler = Reflect.construct(SystemConfigCtor, []) as any;
+        handler.ctx = {
+            setting: {
+                configSource: '',
+                settings: [Schema.object({ siteTitle: Schema.string().default('Hydro') })],
+                async saveConfig(cfg: any) {
+                    savedConfig = cfg;
+                },
+            },
+        };
+        handler.response = { body: {} };
+        handler.back = () => {
+            backCalls += 1;
+        };
+        await handler.post({}, 'siteTitle: Krypton\n');
+        assert.deepEqual(savedConfig, { siteTitle: 'Krypton' });
+        assert.equal(backCalls, 1);
+
+        // 1) Existing secret submitted as "[hidden]" must restore old secret rather than clobbering with literal "[hidden]"
+        handler.ctx.setting = {
+            configSource: 'apiSecret: top-secret\nsiteTitle: Old\n',
+            settings: [Schema.object({ apiSecret: Schema.string().role('secret'), siteTitle: Schema.string().default('Hydro') })],
+            async saveConfig(cfg: any) {
+                savedConfig = cfg;
+            },
+        };
+        await handler.post({}, 'apiSecret: "[hidden]"\nsiteTitle: New\n');
+        assert.deepEqual(savedConfig, { apiSecret: 'top-secret', siteTitle: 'New' });
+        assert.equal(backCalls, 2);
+
+        // 2) Unset secret submitted as "[hidden]" restores undefined (not {})
+        handler.ctx.setting.configSource = 'siteTitle: Old\n';
+        await handler.post({}, 'apiSecret: "[hidden]"\nsiteTitle: New\n');
+        assert.deepEqual(savedConfig, { apiSecret: undefined, siteTitle: 'New' });
+        assert.equal(backCalls, 3);
+
+        // 3) Scalar YAML input does not crash processNode
+        await handler.post({}, 'plain-scalar\n');
+        assert.equal(savedConfig, 'plain-scalar');
+        assert.equal(backCalls, 4);
+    });
 });

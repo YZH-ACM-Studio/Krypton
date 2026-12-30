@@ -235,3 +235,15 @@ it('disables resume with inline reason when paused rollout has failed/verifying 
   render(<VigilSettings eventId="exam" />);
   expect(await screen.findByRole('button', { name: '继续分批' })).toBeEnabled();
 });
+
+it('caps camera.maxKbps at 1000 for permanent scopes even when view.record is false (#31)', async () => {
+  const user = setup({
+    ...view,
+    record: false,
+    rights: { ...view.rights, infrastructure: true, system: true },
+  });
+  render(<VigilSettings eventId="exam" />);
+  await user.click(await screen.findByRole('combobox', { name: '调整范围' }));
+  await user.click(screen.getByRole('option', { name: '平台默认' }));
+  expect(screen.getByLabelText('摄像头码率（kbps）')).toHaveAttribute('max', '1000');
+});

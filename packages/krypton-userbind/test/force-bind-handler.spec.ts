@@ -120,6 +120,7 @@ describe('force-bind handler before-prepare pre-gating (F29)', () => {
             isTemporary?: boolean;
             hasEditSystem?: boolean;
             path?: string;
+            method?: string;
         }) => {
             forceBindSetting = overrides.enabled ?? true;
             const h: any = {
@@ -131,7 +132,7 @@ describe('force-bind handler before-prepare pre-gating (F29)', () => {
                     _udoc: { isTemporary: overrides.isTemporary ?? false },
                     hasPriv: () => overrides.hasEditSystem ?? false,
                 },
-                request: { method: 'GET', path: overrides.path ?? '/p/1', headers: { accept: 'text/html' }, json: false },
+                request: { method: overrides.method ?? 'GET', path: overrides.path ?? '/p/1', headers: { accept: 'text/html' }, json: false },
                 response: { status: 200, template: null, body: {}, redirect: '' },
                 url: (name: string) => (name === 'user_bind' ? '/userbind' : '/'),
             };
@@ -155,6 +156,15 @@ describe('force-bind handler before-prepare pre-gating (F29)', () => {
             expect(findCalls).to.equal(1);
             expect(homeRes.ret).to.equal(undefined);
             expect(homeRes.h.forceBindRequired).to.equal(true);
+
+            // 6) GET/POST /user/sudo and POST /admin/accounts/return remain allowed for unbound students (T01-D-02 / T01A-03)
+            const getSudo = await runHook({ path: '/user/sudo', method: 'GET' });
+            expect(getSudo.ret).to.equal(undefined);
+            expect(getSudo.h.response.redirect).to.equal('');
+            const postSudo = await runHook({ path: '/user/sudo', method: 'POST' });
+            expect(postSudo.ret).to.equal(undefined);
+            const postReturn = await runHook({ path: '/admin/accounts/return', method: 'POST' });
+            expect(postReturn.ret).to.equal(undefined);
         } finally {
             (global as any).Hydro = previousHydro;
         }

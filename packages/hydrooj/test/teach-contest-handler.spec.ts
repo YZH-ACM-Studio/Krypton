@@ -82,6 +82,9 @@ const problemRows = new Map<number, ProblemRow>();
 const edits: unknown[][] = [];
 const adds: unknown[][] = [];
 const clearedTeamBatches: Array<[string, string]> = [];
+const latchBeforeCalls: unknown[][] = [];
+let vigilMediaError: Error | null = null;
+let globalProcessWhitelist = '';
 let contestModule: {
     ContestEditHandler: new () => Editor;
     runContestScheduleTask: (task: unknown) => Promise<void>;
@@ -427,6 +430,35 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
     if (request === '../lib/set-student-state') return { loadSetStudentState: async () => null, setWorkspaceState: () => ({}) };
     if (request === '../lib/course-exam-gate') return { async assertCourseExamWatchGate() { return undefined; } };
     if (request === '../model/contest') return contestStub;
+    if (request === '../model/exam-control') {
+        return {
+            __esModule: true,
+            async latchContestFeedbackBeforeSettingsChange(...args: unknown[]) {
+                latchBeforeCalls.push(args);
+            },
+            async latchContestFeedbackAfterSettingsChange() {
+                return undefined;
+            },
+        };
+    }
+    if (request === '../model/exam-readiness-store') {
+        return {
+            __esModule: true,
+            async assertVigilMediaChange() {
+                if (vigilMediaError) throw vigilMediaError;
+            },
+        };
+    }
+    if (request === '../model/system') {
+        return {
+            __esModule: true,
+            default: {
+                get: () => globalProcessWhitelist,
+            },
+            get: () => globalProcessWhitelist,
+        };
+    }
+    if (request === '../service/db') return { __esModule: true, default: {} };
     if (request === '../model/contest-team-gate') return { withContestTeamBoundary: async (_d: string, _t: unknown, work: () => unknown) => work() };
     if (request === '../model/contest-team') return contestTeamStub;
     if (request === '../model/problem') return problemStub;
@@ -619,6 +651,9 @@ beforeEach(() => {
     edits.length = 0;
     adds.length = 0;
     clearedTeamBatches.length = 0;
+    latchBeforeCalls.length = 0;
+    vigilMediaError = null;
+    globalProcessWhitelist = '';
     problemRows.clear();
     recalcCalls.length = 0;
     failRecalc = false;
@@ -1503,5 +1538,198 @@ describe('legacy paper retry', { concurrency: false }, () => {
         expect(recalcCalls).to.have.length(2);
         expect(visibilityWrites).to.have.length(1);
         expect(handler.tdoc.statusRecalcToken).to.equal(undefined);
+    });
+});
+
+function vigilPostUpdateArgs(overrides: {
+    tid?: string | null;
+    rule?: string;
+    pids?: string;
+    vigilEnabled?: boolean;
+    entryMode?: 'open' | 'client_required';
+    screenshotIntervalMs?: number | null;
+    clientLoginBlockBeforeMinutes?: number | null;
+    clientLoginBlockAfterMinutes?: number | null;
+    liveEnabled?: boolean;
+    recordEnabled?: boolean;
+    cameraEnabled?: boolean;
+    vigilProcessWhitelist?: string;
+    reviewProcessStarts?: boolean;
+} = {}): unknown[] {
+    return [
+        'forged-domain',
+        overrides.tid === undefined ? 'contest' : overrides.tid,
+        '2099-01-01',
+        '08:00',
+        2,
+        'Contest',
+        'Body',
+        overrides.rule ?? 'acm',
+        overrides.pids ?? '5',
+        false,
+        '',
+        false,
+        [],
+        false,
+        null,
+        null,
+        [],
+        false,
+        false,
+        false,
+        null,
+        null,
+        null,
+        null,
+        [],
+        overrides.vigilEnabled ?? false,
+        overrides.entryMode ?? 'open',
+        'strict',
+        false,
+        false,
+        'strict',
+        '',
+        '',
+        '',
+        false,
+        overrides.screenshotIntervalMs ?? null,
+        undefined,
+        overrides.clientLoginBlockBeforeMinutes ?? null,
+        overrides.clientLoginBlockAfterMinutes ?? null,
+        overrides.liveEnabled ?? true,
+        overrides.recordEnabled ?? false,
+        overrides.cameraEnabled ?? true,
+        null,
+        overrides.vigilProcessWhitelist ?? '',
+        overrides.reviewProcessStarts ?? false,
+        'none',
+        [],
+        [],
+        null,
+        null,
+        '',
+        null,
+        '',
+        undefined,
+        '',
+        '',
+        '',
+        false,
+        undefined,
+        undefined,
+    ];
+}
+
+describe('contest Vigil & buffer pre-write validation (#60 & #72)', { concurrency: false }, () => {
+    const seedProblems = () => {
+        problemRows.set(5, { docId: 5, pid: 'P5', title: 'Code', problemKind: 'programming' });
+        problemRows.set(6, { docId: 6, pid: 'P6', title: 'Code2', problemKind: 'programming' });
+    };
+
+    it('rejects invalid screenshotIntervalMs and reviewProcessStarts whitelist before any DB mutation on create and edit', async () => {
+        for (const isCreate of [true, false]) {
+            edits.length = 0;
+            adds.length = 0;
+            latchBeforeCalls.length = 0;
+            visibilityWrites.length = 0;
+            seedProblems();
+            const handler = makeEditor('acm', [5]);
+            handler.user.hasPerm = () => true;
+            handler.user.hasPriv = () => true;
+            if (isCreate) {
+                (handler as unknown as { tdoc: undefined }).tdoc = undefined;
+                currentEditorDoc = null;
+            }
+            const shotErr = await handler.postUpdate(...vigilPostUpdateArgs({
+                tid: isCreate ? null : 'contest',
+                pids: '5,6',
+                vigilEnabled: true,
+                screenshotIntervalMs: 5500,
+            })).then(() => null, errorView);
+            expect(shotErr?.field).to.equal('screenshotIntervalMs');
+            expect(adds).to.have.length(0);
+            expect(edits).to.have.length(0);
+            expect(latchBeforeCalls).to.have.length(0);
+            expect(visibilityWrites).to.have.length(0);
+
+            const whitelistErr = await handler.postUpdate(...vigilPostUpdateArgs({
+                tid: isCreate ? null : 'contest',
+                pids: '5,6',
+                vigilEnabled: true,
+                reviewProcessStarts: true,
+                vigilProcessWhitelist: '',
+            })).then(() => null, errorView);
+            expect(whitelistErr?.field).to.equal('vigilProcessWhitelist');
+            expect(adds).to.have.length(0);
+            expect(edits).to.have.length(0);
+            expect(latchBeforeCalls).to.have.length(0);
+            expect(visibilityWrites).to.have.length(0);
+        }
+    });
+
+    it('runs assertVigilMediaChange before latch or write #1 when disabling recordEnabled on a published contest', async () => {
+        seedProblems();
+        const handler = makeEditor('acm', [5]);
+        (handler as unknown as { ctx?: { db: unknown } }).ctx = { db: {} };
+        (handler.tdoc as Record<string, unknown>).recordEnabled = true;
+        (handler.tdoc as Record<string, unknown>).vigilEnabled = true;
+        vigilMediaError = new Error('assert_vigil_media_rejected');
+        const err = await handler.postUpdate(...vigilPostUpdateArgs({
+            tid: 'contest',
+            pids: '5,6',
+            vigilEnabled: true,
+            liveEnabled: true,
+            recordEnabled: false,
+        })).then(() => null, (e: Error) => e);
+        expect(err?.message).to.equal('assert_vigil_media_rejected');
+        expect(edits).to.have.length(0);
+        expect(latchBeforeCalls).to.have.length(0);
+        expect(visibilityWrites).to.have.length(0);
+        expect(handler.tdoc.statusRecalcToken).to.equal(undefined);
+    });
+
+    it('rejects clientLoginBlockBeforeMinutes / AfterMinutes > 525600 and Date overflows before any DB write', async () => {
+        for (const [field, afterMin, beforeMin] of [
+            ['clientLoginBlockAfterMinutes', 525_601, null],
+            ['clientLoginBlockAfterMinutes', 200_000_000_000, null],
+            ['clientLoginBlockBeforeMinutes', null, 200_000_000_000],
+        ] as const) {
+            edits.length = 0;
+            latchBeforeCalls.length = 0;
+            seedProblems();
+            const handler = makeEditor('acm', [5]);
+            const err = await handler.postUpdate(...vigilPostUpdateArgs({
+                tid: 'contest',
+                pids: '5,6',
+                vigilEnabled: true,
+                entryMode: 'client_required',
+                clientLoginBlockAfterMinutes: afterMin,
+                clientLoginBlockBeforeMinutes: beforeMin,
+            })).then(() => null, errorView);
+            expect(err?.field).to.equal(field);
+            expect(edits).to.have.length(0);
+            expect(adds).to.have.length(0);
+            expect(latchBeforeCalls).to.have.length(0);
+        }
+
+        // Near-max Date overflow on configured set even when buffer <= 525600
+        edits.length = 0;
+        latchBeforeCalls.length = 0;
+        seedProblems();
+        const setHandler = makeEditor('contest', [5]);
+        setHandler.tdoc.setConfig = createDraftConfig('contest');
+        setHandler.tdoc.beginAt = new Date(8_640_000_000_000_000 - 120_000);
+        setHandler.tdoc.endAt = new Date(8_640_000_000_000_000 - 60_000);
+        const overflowErr = await setHandler.postUpdate(...vigilPostUpdateArgs({
+            tid: 'contest',
+            rule: 'contest',
+            pids: '5',
+            vigilEnabled: true,
+            entryMode: 'client_required',
+            clientLoginBlockAfterMinutes: 30,
+        })).then(() => null, errorView);
+        expect(overflowErr?.field).to.equal('clientLoginBlockAfterMinutes');
+        expect(edits).to.have.length(0);
+        expect(latchBeforeCalls).to.have.length(0);
     });
 });

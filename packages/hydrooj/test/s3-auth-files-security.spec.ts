@@ -146,6 +146,8 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
         if (request === '../model/schedule') return { __esModule: true, default: {} };
         if (request === '../model/solution') return { __esModule: true, default: {} };
         if (request === '../model/training') return {};
+        if (request === '../model/virtual-account') return { isReservedVirtualAccountEmail: () => false, isVirtualAccountDoc: () => false };
+        if (request === '../script/deleteUser') return { assertUserHasNoSharedAssets: async () => undefined };
         if (request === '../lib/mail') return { sendMail: async () => undefined };
         if (request === '../service/student-directory') return { studentDirectory: () => ({}) };
         if (request === '../service/server') {
@@ -438,5 +440,75 @@ describe('S3 ban bypass prevention and /file authorization', () => {
         hSelf.request.body = { files: ['new.txt'] };
         await hSelf.postDeleteFiles({ domainId: 'system' });
         expect(storageDelCalls).to.deep.equal([{ paths: ['user/5/new.txt'], uid: 5 }]);
+    });
+
+    it('sanitizes ClassSignin pullToken and pushToken in credential-sanitizer and OplogModel.log (T01A-02)', async () => {
+        const { isCredentialSecretKey } = require('../src/lib/credential-sanitizer') as typeof import('../src/lib/credential-sanitizer');
+        expect(isCredentialSecretKey('pullToken')).to.equal(true);
+        expect(isCredentialSecretKey('pushToken')).to.equal(true);
+        expect(isCredentialSecretKey('baseUrl')).to.equal(false);
+
+        const insertedOplogs: any[] = [];
+        const oplogPath = require.resolve('../src/model/oplog.ts');
+        const dbPath = require.resolve('../src/service/db.ts');
+        const busPath = require.resolve('../src/service/bus.ts');
+        const savedOplog = require.cache[oplogPath];
+        const savedDb = require.cache[dbPath];
+        const savedBus = require.cache[busPath];
+        delete require.cache[oplogPath];
+        require.cache[dbPath] = {
+            id: dbPath,
+            filename: dbPath,
+            loaded: true,
+            exports: {
+                __esModule: true,
+                default: {
+                    collection: () => ({
+                        insertOne: async (doc: any) => {
+                            insertedOplogs.push(doc);
+                            return { insertedId: doc._id };
+                        },
+                    }),
+                },
+            },
+        } as unknown as NodeModule;
+        require.cache[busPath] = {
+            id: busPath,
+            filename: busPath,
+            loaded: true,
+            exports: { __esModule: true, default: { parallel: async () => undefined } },
+        } as unknown as NodeModule;
+
+        try {
+            const oplogMod = require(oplogPath) as typeof import('../src/model/oplog');
+            await oplogMod.log(
+                {
+                    args: {
+                        domainId: 'system',
+                        baseUrl: 'https://signin.example.edu',
+                        pullToken: 'secret-pull-token',
+                        pushToken: 'secret-push-token',
+                    },
+                    request: { headers: {}, ip: '127.0.0.1', path: '/admin/userbind/classsignin', json: false },
+                    user: { _id: 2 },
+                } as any,
+                'userbind.classsignin.save_config',
+                { updatedPullToken: true, updatedPushToken: true },
+            );
+            expect(insertedOplogs).to.have.lengthOf(1);
+            expect(insertedOplogs[0].args).to.deep.equal({
+                domainId: 'system',
+                baseUrl: 'https://signin.example.edu',
+            });
+            expect(JSON.stringify(insertedOplogs[0])).to.not.include('secret-pull-token');
+            expect(JSON.stringify(insertedOplogs[0])).to.not.include('secret-push-token');
+        } finally {
+            if (savedOplog) require.cache[oplogPath] = savedOplog;
+            else delete require.cache[oplogPath];
+            if (savedDb) require.cache[dbPath] = savedDb;
+            else delete require.cache[dbPath];
+            if (savedBus) require.cache[busPath] = savedBus;
+            else delete require.cache[busPath];
+        }
     });
 });

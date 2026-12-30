@@ -328,4 +328,33 @@ describe('course chapters generated from the owned mindmap', () => {
         ];
         expect(mod.projectAuthorizedCourseMindmapSubtree!(withRoot, [hex('0')]).map((item) => item.id)).to.deep.equal([hex('0')]);
     });
+
+    it('retains a generated chapter or placeholder chapter that holds uploaded chapter files', () => {
+        const pptx = {
+            _id: 'a.pptx',
+            name: 'a.pptx',
+            size: 1024,
+            etag: 'etag-1',
+            lastModified: new Date('2026-10-18T00:00:00.000Z'),
+        };
+        const keptRemoved = applyMindmapToChapters({
+            dag: [
+                chapter({ _id: 3, title: '课件章', sourceMindmapNodeId: hex('a'), files: [pptx] }),
+                chapter({ _id: 4, title: '空章', sourceMindmapNodeId: hex('b') }),
+            ],
+            rootNodeId: hex('0'),
+            nodes: [root, node('c', '0', '新章', 0)],
+        });
+        expect(keptRemoved.dag.map((item) => item._id)).to.deep.equal([5, 3]);
+        expect(keptRemoved.dag[1]?.files).to.deep.equal([pptx]);
+        expect(keptRemoved.dag[1]?.files).to.not.equal(keptRemoved.dag[1]?.files ? undefined : null);
+
+        const keptPlaceholder = applyMindmapToChapters({
+            dag: [chapter({ _id: 1, title: '第一章', files: [pptx] })],
+            rootNodeId: hex('0'),
+            nodes: [root, node('c', '0', '新章', 0)],
+        });
+        expect(keptPlaceholder.dag.map((item) => item._id)).to.deep.equal([2, 1]);
+        expect(keptPlaceholder.dag[1]?.files).to.deep.equal([pptx]);
+    });
 });

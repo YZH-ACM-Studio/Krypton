@@ -158,3 +158,26 @@ export async function existsRequiringCourseExam(domainId: string, courseId: Obje
     );
     return Boolean(doc);
 }
+
+/** Lists all chapterIds referenced by any collect request in this course (including drafts and archived items). */
+export async function listReferencedChapterIdsByCourse(
+    domainId: string,
+    courseId: ObjectId | string,
+): Promise<number[]> {
+    if (typeof domainId !== 'string' || !domainId) throw new TypeError('domainId is required');
+    const courseObjectId = canonicalObjectId(courseId, 'courseId');
+    const docs = await requestsColl
+        .find(
+            { domainId, 'courseRef.courseId': courseObjectId },
+            { projection: { 'courseRef.chapterId': 1 } },
+        )
+        .toArray();
+    const chapterIds = new Set<number>();
+    for (const doc of docs) {
+        const chapterId = doc.courseRef?.chapterId;
+        if (typeof chapterId === 'number' && Number.isSafeInteger(chapterId)) {
+            chapterIds.add(chapterId);
+        }
+    }
+    return [...chapterIds];
+}

@@ -4,6 +4,7 @@ import { studentDirectory, type StudentDirectorySchool, type StudentDirectoryStu
 export interface StaffScopeActor {
     _id: number;
     parentSchoolId?: ObjectId[];
+    _udoc?: { _id?: number; parentSchoolId?: unknown };
 }
 
 export interface ResolveStaffSchoolScopeOptions {
@@ -48,7 +49,12 @@ export async function resolveStaffSchoolScope(
         selected.push(schoolId);
     };
 
-    for (const schoolId of actor.parentSchoolId || []) addIfExists(schoolId);
+    const parentSchoolIds = Array.isArray(actor.parentSchoolId)
+        ? actor.parentSchoolId
+        : Array.isArray(actor._udoc?.parentSchoolId)
+          ? actor._udoc.parentSchoolId
+          : [];
+    for (const schoolId of parentSchoolIds) addIfExists(schoolId);
     addIfExists(student?.schoolId);
     for (const school of schools) {
         if (school.staffUids?.includes(actor._id)) addIfExists(school._id);

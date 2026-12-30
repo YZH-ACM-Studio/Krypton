@@ -98,10 +98,43 @@ describe('mindmap ensureIndexes shared promise & fail-fast async apply', () => {
         let migrationsInjected = 0;
         const warnLogs: string[] = [];
 
+        const mapsRows: Array<Record<string, any>> = [];
+        const nodesRows: Array<Record<string, any>> = [];
+
+        function matchFilter(doc: Record<string, any>, filter: Record<string, any> = {}): boolean {
+            return Object.entries(filter).every(([key, cond]) => {
+                const actual = doc[key];
+                if (cond && typeof cond === 'object' && !Array.isArray(cond) && !cond._bsontype) {
+                    if ('$in' in cond) return (cond.$in as unknown[]).some((item) => String(item) === String(actual));
+                }
+                return String(actual) === String(cond);
+            });
+        }
+
+        function makeColl(rows: Array<Record<string, any>>) {
+            return {
+                find(filter: Record<string, any> = {}) {
+                    return { toArray: async () => rows.filter((doc) => matchFilter(doc, filter)) };
+                },
+                async deleteMany(filter: Record<string, any> = {}) {
+                    let deletedCount = 0;
+                    for (let i = rows.length - 1; i >= 0; i -= 1) {
+                        if (matchFilter(rows[i], filter)) {
+                            rows.splice(i, 1);
+                            deletedCount += 1;
+                        }
+                    }
+                    return { deletedCount };
+                },
+            };
+        }
+
         Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
             if (parent?.filename === indexPath) {
                 if (request === './src/db') {
                     return {
+                        mapsColl: makeColl(mapsRows),
+                        nodesColl: makeColl(nodesRows),
                         ensureIndexes: () => {
                             ensureCalls += 1;
                             return ensureImpl();
@@ -144,7 +177,14 @@ describe('mindmap ensureIndexes shared promise & fail-fast async apply', () => {
             else delete require.cache[indexPath];
         }
 
+        const listeners = new Map<string, Array<(...args: any[]) => unknown>>();
         const fakeCtx = {
+            on(event: string, listener: (...args: any[]) => unknown) {
+                const list = listeners.get(event) || [];
+                list.push(listener);
+                listeners.set(event, list);
+                return () => undefined;
+            },
             inject(_deps: string[], cb: (c: any) => void) {
                 migrationsInjected += 1;
                 cb({ migration: { registerChannel() {} } });
@@ -192,6 +232,26 @@ describe('mindmap ensureIndexes shared promise & fail-fast async apply', () => {
             expect(handlersApplied).to.equal(2);
             expect(migrationsInjected).to.equal(2);
             expect((globalThis as any).Hydro.model.mindmap).to.be.an('object');
+
+            // 4. domain/delete deletes ONLY teacher maps & their nodes for the deleted domain, keeping public & other domains intact
+            const domainDeleteListeners = listeners.get('domain/delete') || [];
+            expect(domainDeleteListeners.length).to.be.greaterThan(0);
+            const pubMapId = new ObjectId();
+            const tmpTeacherMapId = new ObjectId();
+            const keepTeacherMapId = new ObjectId();
+            mapsRows.push(
+                { _id: pubMapId, kind: 'public', publicVisibility: 'public', title: '全局公开图' },
+                { _id: tmpTeacherMapId, kind: 'teacher', domainId: 'd_tmp', ownerUid: 10, title: '临时教师图' },
+                { _id: keepTeacherMapId, kind: 'teacher', domainId: 'd_keep', ownerUid: 11, title: '保留教师图' },
+            );
+            nodesRows.push(
+                { _id: new ObjectId(), mapId: pubMapId, topic: '公开根', tags: [] },
+                { _id: new ObjectId(), mapId: tmpTeacherMapId, topic: '临时节点', tags: [] },
+                { _id: new ObjectId(), mapId: keepTeacherMapId, topic: '保留节点', tags: [] },
+            );
+            for (const fn of domainDeleteListeners) await fn('d_tmp');
+            expect(mapsRows.map((m) => String(m._id))).to.have.members([String(pubMapId), String(keepTeacherMapId)]);
+            expect(nodesRows.map((n) => String(n.mapId))).to.have.members([String(pubMapId), String(keepTeacherMapId)]);
         } finally {
             if (prevHydro === undefined) delete (globalThis as any).Hydro;
             else (globalThis as any).Hydro = prevHydro;

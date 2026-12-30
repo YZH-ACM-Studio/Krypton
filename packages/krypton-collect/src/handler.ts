@@ -15,6 +15,7 @@ import {
     PermissionError,
     StorageModel,
     TrainingModel,
+    TrainingNotFoundError,
     Types,
     param,
 } from 'hydrooj';
@@ -30,7 +31,9 @@ import { CollectFileRejectedError, CollectForbiddenError, CollectNotFoundError }
 import {
     ADMIN_COLLECT_DEFAULT_PAGE_SIZE,
     archiveRequest,
+    assertCourseRefAttachable,
     assignedNameForFile,
+    canActorManageCourse,
     nextAssignedNameForSlot,
     closeRequest,
     confirmSubmit,
@@ -41,6 +44,7 @@ import {
     getFileForDownload,
     getRequest,
     isAudienceMember,
+    isCollectSubmissionComplete,
     listCollectEditorGroups,
     listPackEntries,
     listPendingForUser,
@@ -73,18 +77,25 @@ function domainIdOf(handler: Handler): string {
 }
 
 function actorOf(handler: Handler) {
-    const user = handler.user as Handler['user'] & { parentSchoolId?: ObjectId[] };
+    const user = handler.user as Handler['user'] & {
+        parentSchoolId?: ObjectId[];
+        _udoc?: { _id?: number; parentSchoolId?: unknown };
+    };
     const actor: {
         _id: number;
         hasPerm(perm: bigint): boolean;
         hasPriv(priv: number): boolean;
         parentSchoolId?: ObjectId[];
+        _udoc?: { _id?: number; parentSchoolId?: unknown };
     } = {
         _id: user._id,
         hasPerm: (perm: bigint) => user.hasPerm(perm),
         hasPriv: (priv: number) => user.hasPriv(priv),
     };
     if (Array.isArray(user.parentSchoolId)) actor.parentSchoolId = user.parentSchoolId;
+    else if (user._udoc && typeof user._udoc === 'object' && 'parentSchoolId' in user._udoc) {
+        actor._udoc = { parentSchoolId: user._udoc.parentSchoolId };
+    }
     return actor;
 }
 
@@ -181,13 +192,33 @@ function parseOptionalPositiveInt(raw: unknown, fallback: number): number {
     return value;
 }
 
-async function loadCatalog(domainId: string) {
+async function loadCatalog(
+    domainId: string,
+    actor: ReturnType<typeof actorOf>,
+    attachedCourseId?: ObjectId | null,
+) {
     const ub = await userbindOrThrow();
-    const [schools, groups, courseDocs] = await Promise.all([
+    const canSeeAllCourses = actor.hasPerm(PERM.PERM_EDIT_COURSE) || actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+    const courseFilter: Record<string, unknown> = canSeeAllCourses
+        ? { kind: 'course' }
+        : {
+              kind: 'course',
+              $or: [
+                  { owner: actor._id },
+                  { maintainer: actor._id },
+                  ...(attachedCourseId ? [{ docId: attachedCourseId }] : []),
+              ],
+          };
+    const [schools, groups, rawCourseDocs] = await Promise.all([
         typeof ub.listSchools === 'function' ? ub.listSchools(domainId) : Promise.resolve([]),
         typeof ub.listUserGroups === 'function' ? ub.listUserGroups(domainId) : Promise.resolve([]),
-        TrainingModel.getMulti(domainId, { kind: 'course' }).limit(100).toArray(),
+        TrainingModel.getMulti(domainId, courseFilter).limit(100).toArray(),
     ]);
+    const courseDocs = rawCourseDocs.filter(
+        (doc) =>
+            canActorManageCourse(actor, doc)
+            || (attachedCourseId != null && String(doc.docId || doc._id) === String(attachedCourseId)),
+    );
     return {
         schools: (schools as Array<{ _id: ObjectId; name: string }>).map((row) => ({ _id: String(row._id), name: row.name })),
         groups: (groups as Array<{ _id: ObjectId; schoolId: ObjectId; name: string; archivedAt?: Date | null }>).map((row) => ({
@@ -216,10 +247,22 @@ async function loadCatalog(domainId: string) {
     };
 }
 
-async function coursePrefill(domainId: string, courseId: string, chapter: string) {
+async function coursePrefill(
+    domainId: string,
+    actor: ReturnType<typeof actorOf>,
+    courseId: string,
+    chapter: string,
+) {
     if (!courseId) return { prefillGroupIds: [] as string[], prefillSchoolId: '', fromCourse: '', chapter: '' };
-    const tdoc = await TrainingModel.get(domainId, new ObjectId(courseId));
-    if (tdoc.kind !== 'course') {
+    let tdoc: Awaited<ReturnType<typeof TrainingModel.get>> | null = null;
+    try {
+        tdoc = await TrainingModel.get(domainId, new ObjectId(courseId));
+    } catch (error) {
+        if ((error as { name?: string })?.name !== 'TrainingNotFoundError' && !(error instanceof TrainingNotFoundError)) {
+            throw error;
+        }
+    }
+    if (!tdoc || tdoc.kind !== 'course' || !canActorManageCourse(actor, tdoc)) {
         return { prefillGroupIds: [] as string[], prefillSchoolId: '', fromCourse: '', chapter: '' };
     }
     const groupIds = Array.isArray(tdoc.courseGroupIds) ? tdoc.courseGroupIds.map((id: ObjectId) => String(id)) : [];
@@ -344,7 +387,7 @@ class CollectListHandler extends CollectBaseHandler {
                     title: doc.title,
                     dueAt: doc.dueAt.toISOString(),
                     status: doc.status,
-                    submitted: submission?.status === 'submitted',
+                    submitted: isCollectSubmissionComplete(submission),
                     filled,
                     examLocked: examGate.locked,
                 };
@@ -510,7 +553,7 @@ class CollectFileDownloadHandler extends CollectBaseHandler {
         const request = await getRequest(domainIdOf(this), id);
         if (request.status === 'draft' || request.status === 'archived') throw new CollectNotFoundError();
         const file = await getFileForDownload(request, actorOf(this), fileId);
-        const identity = await lookupStudentIdentity(request.domainId, this.user._id);
+        const identity = await lookupStudentIdentity(request.domainId, file.uid);
         const assignedName = await assignedDownloadName(request, file, identity);
         this.response.addHeader('Cache-Control', 'private, no-store');
         this.response.addHeader('X-Content-Type-Options', 'nosniff');
@@ -669,12 +712,11 @@ class AdminCollectEditHandler extends CollectBaseHandler {
     async get(_domainId: string, id?: ObjectId, fromCourse?: ObjectId, chapter?: number) {
         const domainId = domainIdOf(this);
         const actor = actorOf(this);
-        const catalog = await loadCatalog(domainId);
-        const prefill = await coursePrefill(domainId, fromCourse ? String(fromCourse) : '', chapter != null ? String(chapter) : '');
         let requestView = null as ReturnType<typeof serializeRequest> | null;
         let hasSubmissions = false;
         let hasFiles = false;
         let savedGroupIds: ObjectId[] = [];
+        let attachedCourseId: ObjectId | null = null;
         if (id) {
             const request = await getRequest(domainId, id);
             if (collectKind(request) === 'signing') {
@@ -683,6 +725,7 @@ class AdminCollectEditHandler extends CollectBaseHandler {
             }
             await assertCanViewCollectOrHide(this.user, request, domainId, '无权查看该收集');
             savedGroupIds = request.groupIds;
+            attachedCourseId = request.courseRef?.courseId ?? null;
             const [submitted, file] = await Promise.all([
                 submissionsColl.findOne({ domainId, requestId: request._id, status: 'submitted' }),
                 filesColl.findOne({ domainId, requestId: request._id }),
@@ -695,6 +738,10 @@ class AdminCollectEditHandler extends CollectBaseHandler {
                 canEdit: canEditCollect(actor, request),
             });
         }
+        const [catalog, prefill] = await Promise.all([
+            loadCatalog(domainId, actor, attachedCourseId),
+            coursePrefill(domainId, actor, fromCourse ? String(fromCourse) : '', chapter != null ? String(chapter) : ''),
+        ]);
         // Create has no saved ids, so course prefill must be in the selector to be unchecked.
         // Edit ignores fromCourse and only unions this collect's saved ids.
         const editorGroupIds = id
@@ -801,12 +848,21 @@ class AdminCollectEditHandler extends CollectBaseHandler {
                 courseRef = { courseId, chapterId };
             }
         }
+        const actor = actorOf(this);
+        let current: CollectRequestDoc | null = null;
+        if (id) {
+            if (operation !== 'update' && operation !== 'publish') throw new CollectForbiddenError('未知操作');
+            current = await getRequest(domainId, id);
+            await assertCanViewCollectOrHide(this.user, current, domainId, '无权查看该收集');
+        }
         const requireCourseExamComplete = parseRequireCourseExamComplete(body.requireCourseExamComplete);
+        const parsedCourseRefObj = courseRef
+            ? { courseId: new ObjectId(courseId), ...(courseRef.chapterId !== undefined ? { chapterId: courseRef.chapterId } : {}) }
+            : null;
+        await assertCourseRefAttachable(domainId, actor, current?.courseRef ?? null, parsedCourseRefObj);
         await assertCanEnableRequireCourseExamComplete(
             domainId,
-            courseRef
-                ? { courseId: new ObjectId(courseId), ...(courseRef.chapterId !== undefined ? { chapterId: courseRef.chapterId } : {}) }
-                : null,
+            parsedCourseRefObj,
             requireCourseExamComplete,
         );
         const patch: CreateCollectRequestInput & UpdateCollectRequestPatch = {
@@ -835,9 +891,6 @@ class AdminCollectEditHandler extends CollectBaseHandler {
                 return;
             }
         } else {
-            if (operation !== 'update' && operation !== 'publish') throw new CollectForbiddenError('未知操作');
-            const current = await getRequest(domainId, id);
-            await assertCanViewCollectOrHide(this.user, current, domainId, '无权查看该收集');
             saved = await updateRequest(domainId, id, actorOf(this), Number(body.revision), patch);
             if (operation === 'update') {
                 await OplogModel.log(this, 'collect.update', { requestId: String(id), revision: saved.revision });

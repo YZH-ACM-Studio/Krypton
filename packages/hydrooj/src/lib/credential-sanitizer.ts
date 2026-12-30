@@ -9,6 +9,8 @@ const CREDENTIAL_SECRET_KEYS = new Set([
     'salt',
     'secret',
     'token',
+    'pulltoken',
+    'pushtoken',
     'accesstoken',
     'refreshtoken',
     'tfa',

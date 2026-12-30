@@ -510,6 +510,32 @@ describe('vigil entry section', () => {
     expect(screen.queryByLabelText('考后封锁与缓冲（分钟）')).toBeNull();
     expect(screen.queryByLabelText('封锁结束（分钟）')).toBeNull();
   });
+
+  it('rejects non-round screenshotIntervalMs and lockout buffer minutes > 525600 before autosave (#60 & #72)', async () => {
+    const raw = checkedSnapshot(contestEdit({ entryMode: 'client_required', vigilEnabled: true }));
+    const calls = installFetch(raw);
+    renderSection(VigilEntrySection, 'acm', workbench({
+      type: 'acm',
+      rule: 'acm',
+      team: false,
+      systemAdmin: false,
+      manageBatches: false,
+    }), 0);
+    const user = userEvent.setup();
+    const cadence = await screen.findByRole('spinbutton', { name: '截图间隔 (ms)' });
+    await user.clear(cadence);
+    await user.type(cadence, '5500');
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/1000/), { timeout: 2500 });
+    expect(updateBody(calls)).toBeNull();
+
+    await user.clear(cadence);
+    await user.type(cadence, '10000');
+    const afterBox = screen.getByRole('spinbutton', { name: '考后封锁与缓冲（分钟）' });
+    await user.clear(afterBox);
+    await user.type(afterBox, '525601');
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/525600/), { timeout: 2500 });
+    expect(updateBody(calls)).toBeNull();
+  });
 });
 
 describe('planned team batch section', () => {

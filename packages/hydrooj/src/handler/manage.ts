@@ -17,24 +17,34 @@ const logger = new Logger('manage');
 function set(key: string, value: any) {
     if (setting.SYSTEM_SETTINGS_BY_KEY[key]) {
         const s = setting.SYSTEM_SETTINGS_BY_KEY[key];
-        if (s.flag & setting.FLAG_DISABLED) return undefined;
+        if (s.flag & (setting.FLAG_DISABLED | setting.FLAG_HIDDEN)) return undefined;
         if (s.flag & setting.FLAG_SECRET && !value) return undefined;
+        let converted = value;
         if (s.type === 'boolean') {
-            if (value === 'on') return true;
-            return false;
-        }
-        if (s.type === 'number') {
+            converted = value === 'on';
+        } else if (s.type === 'number') {
+            if (typeof value === 'string' && !value.trim()) throw new ValidationError(key);
             if (!Number.isSafeInteger(+value)) throw new ValidationError(key);
-            return +value;
-        }
-        if (s.subType === 'yaml') {
+            converted = +value;
+        } else if (s.type === 'float') {
+            if (typeof value === 'string' && !value.trim()) throw new ValidationError(key);
+            if (Number.isNaN(+value)) throw new ValidationError(key);
+            converted = +value;
+        } else if (s.subType === 'yaml') {
             try {
                 yaml.load(value);
             } catch (e) {
                 throw new ValidationError(key);
             }
+        } else if (s.subType === 'json') {
+            try {
+                JSON.parse(value);
+            } catch (e) {
+                throw new ValidationError(key);
+            }
         }
-        return value;
+        if (s.validation && !s.validation(converted)) throw new ValidationError(key);
+        return converted;
     }
     return undefined;
 }
@@ -145,8 +155,9 @@ export class SystemSettingHandler extends SystemHandler {
     async get() {
         this.response.template = 'manage_setting.html';
         this.response.body.current = {};
-        this.response.body.settings = setting.SYSTEM_SETTINGS;
+        this.response.body.settings = setting.SYSTEM_SETTINGS.filter((s) => !(s.flag & setting.FLAG_HIDDEN));
         for (const s of this.response.body.settings) {
+            if (s.flag & setting.FLAG_SECRET) continue;
             this.response.body.current[s.key] = system.get(s.key);
         }
     }
@@ -185,7 +196,12 @@ export class SystemSettingHandler extends SystemHandler {
                     collectBooleanKeys(raw, fullKey);
                 } else {
                     const def = setting.SYSTEM_SETTINGS_BY_KEY[fullKey];
-                    if (def?.type === 'boolean' && !(def.flag & setting.FLAG_DISABLED) && !hasSubmitted(args, fullKey)) {
+                    if (
+                        def?.type === 'boolean' &&
+                        !(def.flag & (setting.FLAG_DISABLED | setting.FLAG_HIDDEN | setting.FLAG_SECRET)) &&
+                        !hasSubmitted(args, fullKey)
+                    ) {
+                        if (def.validation && !def.validation(false)) throw new ValidationError(fullKey);
                         nextValues.set(fullKey, false);
                     }
                 }
@@ -253,6 +269,7 @@ class SystemConfigHandler extends SystemHandler {
         const oldConfig = yaml.load(this.ctx.setting.configSource);
         let config;
         const processNode = (node: any, old: any, schema: Schema<any, any>, parent?: any, accessKey?: string) => {
+            if (!node) return;
             if (['union', 'intersect'].includes(schema.type)) {
                 for (const item of schema.list) processNode(node, old, item, parent, accessKey);
             }
@@ -260,8 +277,11 @@ class SystemConfigHandler extends SystemHandler {
                 if (node === '[hidden]') parent[accessKey] = old;
                 // TODO support more types
             }
-            if (schema.type === 'object') {
-                for (const key in schema.dict) processNode(node[key] || {}, old[key] || {}, schema.dict[key], node, key);
+            if (schema.type === 'object' && typeof node === 'object') {
+                for (const key in schema.dict) {
+                    const nextOld = old && typeof old === 'object' ? old[key] : undefined;
+                    processNode(node[key], nextOld, schema.dict[key], node, key);
+                }
             }
         };
 
@@ -277,6 +297,7 @@ class SystemConfigHandler extends SystemHandler {
             );
         }
         await this.ctx.setting.saveConfig(config);
+        this.back();
     }
 }
 

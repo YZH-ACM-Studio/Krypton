@@ -44,7 +44,6 @@ interface MindmapNodeRecord {
     parentId: ObjectId | null;
     topic: string;
     tags: string[];
-    courseVisibility?: 'public' | 'hidden' | 'private';
 }
 
 interface AnyMongoDocument {
@@ -153,43 +152,35 @@ export class MongoProblemBatchFactsRepository implements ProblemBatchFactsReposi
 
     async getMindmapFacts(nodeIds: string[]) {
         if (!nodeIds.length) return [];
-        const nodes = (await this.collection('mindmap.nodes')
-            .find({}, { projection: { _id: 1, mapId: 1, parentId: 1, topic: 1, tags: 1, courseVisibility: 1 } })
-            .toArray()) as unknown as MindmapNodeRecord[];
         const maps = await this.collection('mindmap.maps')
-            .find({ visibility: 'public' }, { projection: { _id: 1, title: 1, rootNodeId: 1 } })
+            .find({ kind: 'public', publicVisibility: { $in: ['public', 'teachers_only'] } }, { projection: { _id: 1, title: 1, rootNodeId: 1 } })
             .toArray();
         const mapsById = new Map(maps.map((map) => [String(map._id), map]));
+        const nodes = maps.length
+            ? ((await this.collection('mindmap.nodes')
+                  .find({ mapId: { $in: maps.map((map) => map._id) } }, { projection: { _id: 1, mapId: 1, parentId: 1, topic: 1, tags: 1 } })
+                  .toArray()) as unknown as MindmapNodeRecord[])
+            : [];
         const byId = new Map(nodes.map((node) => [node._id.toHexString(), node]));
         return nodeIds.map((id) => {
             const node = byId.get(id);
-            const ownTags = Array.isArray(node?.tags) ? node.tags.map((tag) => (typeof tag === 'string' ? tag.trim() : '')).filter(Boolean) : [];
-            if (!node || !ownTags.length) {
-                fail(`mindmap node is missing or not selectable: ${id}`, 'BATCH_IMPORT_MINDMAP_CONFLICT');
+            if (!node || !(node.mapId instanceof ObjectId)) {
+                fail(`mindmap node belongs to a missing or hidden map: ${id}`, 'BATCH_IMPORT_MINDMAP_CONFLICT');
             }
-            if (!(node.mapId instanceof ObjectId)) fail(`mindmap node has no canonical map: ${id}`, 'BATCH_IMPORT_MINDMAP_CONFLICT');
             const map = mapsById.get(node.mapId.toHexString());
             if (!map || typeof map.title !== 'string' || !map.title.trim()) {
                 fail(`mindmap node belongs to a missing or hidden map: ${id}`, 'BATCH_IMPORT_MINDMAP_CONFLICT');
             }
+            if (!(map.rootNodeId instanceof ObjectId) || node._id.equals(map.rootNodeId) || node.parentId === null) {
+                fail(`mindmap node is missing or not selectable: ${id}`, 'BATCH_IMPORT_MINDMAP_CONFLICT');
+            }
             const path = mindmapPath(node, byId);
-            if (!(map.rootNodeId instanceof ObjectId) || !path[0]?._id.equals(map.rootNodeId) || path[0].parentId !== null) {
+            if (!path[0]?._id.equals(map.rootNodeId) || path[0].parentId !== null) {
                 fail(`mindmap path does not end at its canonical root: ${id}`, 'BATCH_IMPORT_MINDMAP_CONFLICT');
             }
             if (path.some((part) => !(part.mapId instanceof ObjectId) || !part.mapId.equals(node.mapId))) {
                 fail(`mindmap path crosses maps: ${id}`, 'BATCH_IMPORT_MINDMAP_CONFLICT');
             }
-            const usesCourseNodes = nodes.some(
-                (candidate) => candidate.mapId instanceof ObjectId && candidate.mapId.equals(node.mapId) &&
-                    candidate.parentId instanceof ObjectId && candidate.parentId.equals(map.rootNodeId) &&
-                    (candidate.courseVisibility === 'public' || candidate.courseVisibility === 'hidden' || candidate.courseVisibility === 'private'),
-            );
-            // Match listManagedMindmapOptions: merged labels start at the course,
-            // while inherited tags still include every node on the canonical path.
-            if (usesCourseNodes && (path.length < 2 || !['public', 'hidden', 'private'].includes(path[1].courseVisibility || ''))) {
-                fail(`mindmap path has no valid course node: ${id}`, 'BATCH_IMPORT_MINDMAP_CONFLICT');
-            }
-            const labelPath = usesCourseNodes ? path.slice(1) : path;
             const tags: string[] = [];
             for (const part of path) {
                 for (const rawTag of Array.isArray(part.tags) ? part.tags : []) {
@@ -197,11 +188,15 @@ export class MongoProblemBatchFactsRepository implements ProblemBatchFactsReposi
                     if (tag && !tags.includes(tag)) tags.push(tag);
                 }
             }
+            if (!tags.length) {
+                fail(`mindmap node is missing or not selectable: ${id}`, 'BATCH_IMPORT_MINDMAP_CONFLICT');
+            }
+            const mapTitle = map.title.trim();
             return {
                 id,
                 mapId: node.mapId.toHexString(),
-                mapTitle: map.title.trim(),
-                topic: labelPath.map((part) => part.topic).join(' / '),
+                mapTitle,
+                topic: [mapTitle, ...path.slice(1).map((part) => part.topic)].join(' / '),
                 tags,
             };
         });

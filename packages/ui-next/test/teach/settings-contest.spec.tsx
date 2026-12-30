@@ -1232,4 +1232,16 @@ describe('contest and exam settings', () => {
     expect(inputByLabel(PASS_LABEL)).toHaveValue(editedPass);
     expect(screen.getByTestId('settings-dirty').textContent).toBe('settings');
   });
+
+  it('rejects clientLoginBlockAfterMinutes > 525600 without posting (#72)', async () => {
+    const user = userEvent.setup();
+    const raw = acmDocument('校赛');
+    const calls = renderSettings('acm', 'acm', '校赛', raw, false);
+    const bufferInput = await screen.findByLabelText('考后封锁与缓冲（分钟）');
+    expect(bufferInput).toHaveAttribute('max', '525600');
+    setInputValue(inputByLabel('考后封锁与缓冲（分钟）'), '525601');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/525600/);
+    expectNoEditPost(calls);
+  });
 });

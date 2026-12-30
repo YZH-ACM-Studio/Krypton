@@ -103,13 +103,17 @@ interface ShareCommand {
     schoolIds: ObjectId[] | undefined;
 }
 
-type ScopedTeachActor = TeachActor & { parentSchoolId?: ObjectId[] };
+type ScopedTeachActor = TeachActor & { parentSchoolId?: ObjectId[]; _udoc?: { parentSchoolId?: unknown } };
 
 function staffActorOf(actor: TeachActor): StaffScopeActor {
     const scoped = actor as ScopedTeachActor;
     return {
         _id: actor._id,
-        ...(Array.isArray(scoped.parentSchoolId) ? { parentSchoolId: scoped.parentSchoolId } : {}),
+        ...(Array.isArray(scoped.parentSchoolId)
+            ? { parentSchoolId: scoped.parentSchoolId }
+            : scoped._udoc
+              ? { _udoc: scoped._udoc }
+              : {}),
     };
 }
 

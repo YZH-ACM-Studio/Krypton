@@ -375,6 +375,7 @@ describe('Wave 0 OJ auth & plugin security fixes', () => {
                         edit: async (domainId: string, set: Record<string, any>) => {
                             edits.push({ domainId, set });
                         },
+                        setUserInDomain: async () => undefined,
                         get: async (id: string) => ({
                             _id: id,
                             name: 'Test Domain',
@@ -391,7 +392,7 @@ describe('Wave 0 OJ auth & plugin security fixes', () => {
                 },
                 '../model/discussion': {},
                 '../model/message': { __esModule: true, default: {} },
-                '../model/oplog': {},
+                '../model/oplog': { log: async () => undefined },
                 '../model/system': { __esModule: true, default: { get: () => '' } },
                 '../service/server': {
                     Handler: FakeHandler,
@@ -475,6 +476,32 @@ describe('Wave 0 OJ auth & plugin security fixes', () => {
             expect(Object.hasOwn(h.response.body.joinSettings, 'code')).to.equal(false);
             // Instance property remains intact
             expect(h.joinSettings.code).to.equal('TOP-SECRET-CODE');
+        });
+
+        it('sanitizes redirect targets in DomainJoinHandler.get and post against off-site open redirects', async () => {
+            const { DomainJoinHandler } = setupDomainHandlers();
+            const DomainJoinCtor = DomainJoinHandler as any;
+            for (const badRedirect of ['https://evil.example/phish', '//evil.example', '/\\evil.example']) {
+                const gh = new DomainJoinCtor();
+                gh.joinSettings = { method: 1, role: 'default' };
+                await gh.get({ domainId: 'realDomain' }, '', 'realDomain', badRedirect);
+                expect(gh.response.body.redirect).to.equal('');
+
+                const ph = new DomainJoinCtor();
+                ph.joinSettings = { method: 1, role: 'default' };
+                await ph.post({ domainId: 'realDomain' }, '', 'realDomain', badRedirect);
+                expect(ph.response.redirect).to.equal('/homepage');
+            }
+
+            const okGet = new DomainJoinCtor();
+            okGet.joinSettings = { method: 1, role: 'default' };
+            await okGet.get({ domainId: 'realDomain' }, '', 'realDomain', '/p/1001?tab=1');
+            expect(okGet.response.body.redirect).to.equal('/p/1001?tab=1');
+
+            const okPost = new DomainJoinCtor();
+            okPost.joinSettings = { method: 1, role: 'default' };
+            await okPost.post({ domainId: 'realDomain' }, '', 'realDomain', '/p/1001?tab=1');
+            expect(okPost.response.redirect).to.equal('/p/1001?tab=1');
         });
     });
 

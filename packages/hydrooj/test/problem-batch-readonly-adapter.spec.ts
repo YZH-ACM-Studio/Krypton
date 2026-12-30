@@ -64,7 +64,7 @@ function batch(): ValidatedProblemBatch {
 }
 
 describe('P2.23 read-only production preflight adapter', () => {
-    it('derives one map per problem and permits different maps inside one manifest', async () => {
+    it('derives multi-map sets per problem and permits different maps inside one manifest under Mindmap v3', async () => {
         const input = batch();
         const otherMapId = new ObjectId('64a000000000000000000002');
         const otherNodeId = new ObjectId('64b000000000000000000012');
@@ -88,14 +88,14 @@ describe('P2.23 read-only production preflight adapter', () => {
                     id: selectedNodeId.toHexString(),
                     mapId: mapId.toHexString(),
                     mapTitle: '算法知识图谱',
-                    topic: '模拟',
+                    topic: '算法知识图谱 / 模拟',
                     tags: ['模拟'],
                 },
                 {
                     id: otherNodeId.toHexString(),
                     mapId: otherMapId.toHexString(),
                     mapTitle: '面向对象知识图谱',
-                    topic: '类',
+                    topic: '面向对象知识图谱 / 类',
                     tags: ['类'],
                 },
             ],
@@ -111,9 +111,9 @@ describe('P2.23 read-only production preflight adapter', () => {
             { id: mapId.toHexString(), title: '算法知识图谱' },
             { id: otherMapId.toHexString(), title: '面向对象知识图谱' },
         ]);
-        expect(facts.problems.map((problem) => [problem.sourceProblemCode, problem.knowledgeMapId])).to.deep.equal([
-            ['A', mapId.toHexString()],
-            ['B', otherMapId.toHexString()],
+        expect(facts.problems.map((problem) => [problem.sourceProblemCode, problem.knowledgeMapIds])).to.deep.equal([
+            ['A', [mapId.toHexString()]],
+            ['B', [otherMapId.toHexString()]],
         ]);
 
         repository.getSourceTemplates = async () => MANAGED_SOURCE_TEMPLATES.map((template) => ({ ...template, enabled: false }));
@@ -121,13 +121,8 @@ describe('P2.23 read-only production preflight adapter', () => {
         repository.getSourceTemplates = async () => [...MANAGED_SOURCE_TEMPLATES];
 
         input.problems[0].mindmapNodeIds = [selectedNodeId.toHexString(), otherNodeId.toHexString()];
-        try {
-            await buildProblemBatchProductionFacts(input, repository);
-            expect.fail('expected cross-map problem selection to be rejected');
-        } catch (error) {
-            expect(error).to.have.property('code', 'BATCH_IMPORT_MINDMAP_CONFLICT');
-            expect(error).to.have.property('message').that.includes('A: mindmap nodes must belong to exactly one knowledge map');
-        }
+        const multiFacts = await buildProblemBatchProductionFacts(input, repository);
+        expect(multiFacts.problems[0].knowledgeMapIds).to.deep.equal([mapId.toHexString(), otherMapId.toHexString()].sort());
     });
 
     it('derives canonical production facts using only Mongo find operations', async () => {
@@ -190,7 +185,11 @@ describe('P2.23 read-only production preflight adapter', () => {
             'mindmap.maps': {
                 find: () => {
                     operations.push('mindmap.maps.find');
-                    return { toArray: async () => [{ _id: mapId, rootNodeId, title: '算法知识图谱', visibility: 'public' }] };
+                    return {
+                        toArray: async () => [
+                            { _id: mapId, rootNodeId, title: '算法知识图谱', kind: 'public', publicVisibility: 'public' },
+                        ],
+                    };
                 },
             },
         } as const;
@@ -218,7 +217,7 @@ describe('P2.23 read-only production preflight adapter', () => {
             {
                 id: selectedNodeId.toHexString(),
                 mapId: mapId.toHexString(),
-                topic: '算法 / 模拟',
+                topic: '算法知识图谱 / 模拟',
                 tags: ['基础', '模拟'],
             },
         ]);
@@ -228,10 +227,11 @@ describe('P2.23 read-only production preflight adapter', () => {
                 fingerprint: '2'.repeat(64),
                 pid: 'NK1064',
                 knowledgeMapId: mapId.toHexString(),
+                knowledgeMapIds: [mapId.toHexString()],
                 state: 'new',
             },
         ]);
-        expect(batchProblemProjection).to.include({ knowledgeMapId: 1, knowledgeNodeIds: 1, managedAuthoring: 1 });
+        expect(batchProblemProjection).to.include({ knowledgeNodeIds: 1, managedAuthoring: 1 });
         expect(operations).to.have.members([
             'user.findOne',
             'user.findOne',
@@ -245,44 +245,153 @@ describe('P2.23 read-only production preflight adapter', () => {
         ]);
     });
 
-    it('uses course-relative labels for merged maps while preserving full-path tags and root checks', async () => {
-        const courseId = new ObjectId('64b000000000000000000020');
-        const otherCourseId = new ObjectId('64b000000000000000000021');
-        const course: { _id: ObjectId; mapId: ObjectId; parentId: ObjectId; topic: string; tags: string[]; courseVisibility?: string } = {
-            _id: courseId, mapId, parentId: rootNodeId, topic: '算法', tags: ['基础'], courseVisibility: 'public',
-        };
+    it('enforces Mindmap v3 publicVisibility (public/teachers_only vs draft/teacher), map.title labels, root rejection, and v3 problems without knowledgeMapId', async () => {
+        const branchId = new ObjectId('64b000000000000000000020');
+        const teacherMapId = new ObjectId('64a000000000000000000021');
+        const teacherRootId = new ObjectId('64b000000000000000000021');
+        const teacherLeafId = new ObjectId('64b000000000000000000022');
+        const draftMapId = new ObjectId('64a000000000000000000023');
+        const draftRootId = new ObjectId('64b000000000000000000023');
+        const draftLeafId = new ObjectId('64b000000000000000000024');
+
+        const branch = { _id: branchId, mapId, parentId: rootNodeId, topic: '算法', tags: ['基础'] };
         const nodes = [
-            { _id: rootNodeId, mapId, parentId: null, topic: '知识图谱', tags: ['共享'] },
-            course,
-            { _id: otherCourseId, mapId, parentId: rootNodeId, topic: '其它课程', tags: [], courseVisibility: 'public' },
-            { _id: selectedNodeId, mapId, parentId: courseId, topic: '模拟', tags: ['模拟'] },
+            { _id: rootNodeId, mapId, parentId: null, topic: '旧根节点名称', tags: ['共享'] },
+            branch,
+            { _id: selectedNodeId, mapId, parentId: branchId, topic: '模拟', tags: ['模拟'] },
+            { _id: teacherRootId, mapId: teacherMapId, parentId: null, topic: '教师根', tags: [] },
+            { _id: teacherLeafId, mapId: teacherMapId, parentId: teacherRootId, topic: '教师叶', tags: ['教师标签'] },
+            { _id: draftRootId, mapId: draftMapId, parentId: null, topic: '草稿根', tags: [] },
+            { _id: draftLeafId, mapId: draftMapId, parentId: draftRootId, topic: '草稿叶', tags: ['草稿标签'] },
         ];
-        const map = { _id: mapId, rootNodeId, title: '知识图谱', visibility: 'public' };
+        const publicMap: Record<string, any> = {
+            _id: mapId,
+            rootNodeId,
+            title: '知识图谱标题',
+            kind: 'public',
+            publicVisibility: 'public',
+        };
+        const teacherMap = { _id: teacherMapId, rootNodeId: teacherRootId, title: '私人教师图', kind: 'teacher', domainId: 'system', ownerUid: 2 };
+        const draftMap = { _id: draftMapId, rootNodeId: draftRootId, title: '草稿公共图', kind: 'public', publicVisibility: 'draft' };
+
+        const matchSimple = (doc: Record<string, any>, filter: Record<string, any> = {}) =>
+            Object.entries(filter).every(([key, cond]) => {
+                const actual = doc[key];
+                if (cond && typeof cond === 'object' && '$in' in cond) {
+                    return (cond.$in as unknown[]).some((item) => String(item) === String(actual));
+                }
+                return String(actual) === String(cond);
+            });
+
         const db = {
             collection(name: string) {
                 assert(['mindmap.nodes', 'mindmap.maps'].includes(name));
-                return { find: () => ({ toArray: async () => name === 'mindmap.nodes' ? nodes : [map] }) };
+                const source = name === 'mindmap.nodes' ? nodes : [publicMap, teacherMap, draftMap];
+                return { find: (filter: Record<string, any> = {}) => ({ toArray: async () => source.filter((doc) => matchSimple(doc, filter)) }) };
             },
         };
         const repository = new MongoProblemBatchFactsRepository(db as any);
-        for (const visibility of ['public', 'hidden', 'private']) {
-            course.courseVisibility = visibility;
+
+        for (const publicVisibility of ['public', 'teachers_only'] as const) {
+            publicMap.publicVisibility = publicVisibility;
             assert.deepEqual(await repository.getMindmapFacts([selectedNodeId.toHexString()]), [{
-                id: selectedNodeId.toHexString(), mapId: mapId.toHexString(), mapTitle: '知识图谱',
-                topic: '算法 / 模拟', tags: ['共享', '基础', '模拟'],
+                id: selectedNodeId.toHexString(),
+                mapId: mapId.toHexString(),
+                mapTitle: '知识图谱标题',
+                topic: '知识图谱标题 / 算法 / 模拟',
+                tags: ['共享', '基础', '模拟'],
             }]);
         }
-        course.courseVisibility = 'internal';
-        await assert.rejects(repository.getMindmapFacts([selectedNodeId.toHexString()]), /no valid course node/);
-        await assert.rejects(repository.getMindmapFacts([rootNodeId.toHexString()]), /no valid course node/);
-        course.courseVisibility = undefined;
-        await assert.rejects(repository.getMindmapFacts([selectedNodeId.toHexString()]), /no valid course node/);
-        course.courseVisibility = 'public';
-        map.rootNodeId = new ObjectId('64b000000000000000000099');
-        await assert.rejects(repository.getMindmapFacts([selectedNodeId.toHexString()]), /canonical root/);
-        map.rootNodeId = rootNodeId;
-        course.parentId = selectedNodeId;
+        publicMap.publicVisibility = 'public';
+
+        await assert.rejects(repository.getMindmapFacts([rootNodeId.toHexString()]), /missing or not selectable|root/);
+        await assert.rejects(repository.getMindmapFacts([teacherLeafId.toHexString()]), /missing or hidden/);
+        await assert.rejects(repository.getMindmapFacts([draftLeafId.toHexString()]), /missing or hidden/);
+
+        publicMap.rootNodeId = new ObjectId('64b000000000000000000099');
+        await assert.rejects(repository.getMindmapFacts([selectedNodeId.toHexString()]), /canonical root|missing or not selectable/);
+        publicMap.rootNodeId = rootNodeId;
+
+        branch.parentId = selectedNodeId;
         await assert.rejects(repository.getMindmapFacts([selectedNodeId.toHexString()]), /cycle/);
+        branch.parentId = rootNodeId;
+
+        // Existing batch problem without legacy knowledgeMapId (v3 $unset) passes preflight
+        const fullDb = {
+            collection(name: string) {
+                if (name === 'user') {
+                    return {
+                        findOne: async (filter: any) =>
+                            filter._id === 2
+                                ? { _id: 2, uname: 'root', priv: 1 }
+                                : filter._id === 515
+                                  ? { _id: 515, uname: 'nowcoder-2026', priv: 2 }
+                                  : null,
+                    };
+                }
+                if (name === 'problem.source_templates') {
+                    return { findOne: async () => ({ templates: MANAGED_SOURCE_TEMPLATES.map((t) => ({ ...t, revision: 1 })) }) };
+                }
+                if (name === 'problem.pid_counters') {
+                    return { findOne: async () => ({ value: 1063 }) };
+                }
+                if (name === 'document') {
+                    return {
+                        findOne: async (filter: any) => {
+                            if (filter.docType === 40) {
+                                return {
+                                    docId: new ObjectId(trainingId),
+                                    title: '牛客暑期多校训练集',
+                                    dag: [{ _id: 7, title: '往期', requireNids: [], pids: [99] }],
+                                };
+                            }
+                            if (filter.docType === 10 && filter.tag === '牛客暑期多校') return { docId: 99 };
+                            return null;
+                        },
+                        find: (filter: any) => {
+                            if (filter['batchImport.batchId']) {
+                                return {
+                                    toArray: async () => [
+                                        {
+                                            docId: 3001,
+                                            pid: 'NK1064',
+                                            title: '2090 Virus',
+                                            hidden: false,
+                                            authoringMode: 'managed',
+                                            problemKind: 'programming',
+                                            knowledgeNodeIds: [selectedNodeId],
+                                            managedAuthoring: { metadataStatus: 'confirmed', selectedMindmapNodeIds: [selectedNodeId] },
+                                            batchImport: {
+                                                batchId: 'nowcoder-2026-summer-1',
+                                                sourceProblemCode: 'A',
+                                                identity: 'nowcoder-2026-summer-1:A',
+                                                fingerprint: '2'.repeat(64),
+                                            },
+                                            hasBatchImportIdentity: true,
+                                        },
+                                    ],
+                                };
+                            }
+                            return { toArray: async () => [] };
+                        },
+                    };
+                }
+                if (name === 'problem.permits') {
+                    return { find: () => ({ toArray: async () => [{ uid: 515, role: 'author' }] }) };
+                }
+                if (name === 'oplog') {
+                    return { findOne: async () => null };
+                }
+                return db.collection(name);
+            },
+        };
+        const preflight = await new ReadonlyProblemBatchImportAdapter(new MongoProblemBatchFactsRepository(fullDb as any)).preflight(batch());
+        expect(preflight.problems[0]).to.include({
+            sourceProblemCode: 'A',
+            pid: 'NK1064',
+            state: 'published',
+            docId: 3001,
+        });
     });
 
     it('respects collection mapping and rejects write-side stages', async () => {

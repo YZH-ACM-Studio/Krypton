@@ -458,3 +458,20 @@ it('caps draining map size by evicting oldest entries and clears draining state 
     await handler.cleanup();
     assert.equal(draining.size, 0);
 });
+
+it('ignores non-finite addProgress while persisting finite incremental progress (#51:T04-A-05)', { timeout: 2000 }, async (t) => {
+    t.mock.method(judge.JudgeResultCallbackContext, 'postJudge', async () => {});
+    const incCalls: unknown[] = [];
+    t.mock.method(records, 'update', async (...args: Parameters<typeof records.update>) => {
+        const [, _id, fields, , , inc] = args;
+        incCalls.push(inc);
+        return { _id, ...fields };
+    });
+    const ctx = new judge.JudgeResultCallbackContext({ broadcast() {} } as any, job());
+    await ctx.next({ addProgress: Number.POSITIVE_INFINITY });
+    await ctx.next({ addProgress: Number.NaN });
+    await ctx.next({ addProgress: 50 });
+    await ctx.end({ status: STATUS.STATUS_ACCEPTED, score: 100 });
+    await ctx;
+    assert.deepEqual(incCalls.slice(0, 3), [{}, {}, { progress: 50 }]);
+});

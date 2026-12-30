@@ -216,6 +216,7 @@ const calls = {
     trainingDeletes: [] as any[],
     sequence: [] as string[],
     mindmapCas: [] as any[],
+    docUpdates: [] as Array<{ filter: Record<string, any>; update: Record<string, any>; options?: Record<string, any> }>,
 };
 let usersById: Record<number, { _id: number; uname: string }> = {};
 let denySelection = false;
@@ -598,6 +599,37 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     if (fromSrc && request === '../model/document') {
         return {
             TYPE_PROBLEM: 10,
+            TYPE_TRAINING: 40,
+            coll: {
+                async findOne(filter: Record<string, any>) {
+                    if (
+                        !currentContainer
+                        || currentContainer.domainId !== filter.domainId
+                        || String(currentContainer.docId) !== String(filter.docId)
+                    ) {
+                        return null;
+                    }
+                    return currentContainer;
+                },
+                async updateOne(filter: Record<string, any>, update: { $set?: Record<string, any> }, options?: Record<string, any>) {
+                    calls.docUpdates.push({ filter, update, options });
+                    if (
+                        !currentContainer
+                        || currentContainer.domainId !== filter.domainId
+                        || String(currentContainer.docId) !== String(filter.docId)
+                    ) {
+                        return { matchedCount: 0, modifiedCount: 0 };
+                    }
+                    if ('files' in filter && JSON.stringify(filter.files) !== JSON.stringify(currentContainer.files)) {
+                        return { matchedCount: 0, modifiedCount: 0 };
+                    }
+                    if ('dag' in filter && JSON.stringify(filter.dag) !== JSON.stringify(currentContainer.dag)) {
+                        return { matchedCount: 0, modifiedCount: 0 };
+                    }
+                    currentContainer = { ...currentContainer, ...(update.$set || {}) };
+                    return { matchedCount: 1, modifiedCount: 1 };
+                },
+            },
             getMultiStatus: () => cursor(),
             getMulti(domain: string, docType: number, query: { docId: { $in: number[] } }) {
                 expect(docType).to.equal(10);
@@ -791,6 +823,7 @@ beforeEach(() => {
     calls.trainingDeletes.length = 0;
     calls.sequence.length = 0;
     calls.mindmapCas.length = 0;
+    calls.docUpdates.length = 0;
     editFailuresRemaining = 0;
     clobberMindmapAfterWrite = null;
     mindmapAfterRead = null;
@@ -1784,8 +1817,11 @@ describe('P3.6 protected course files', () => {
 
         expect(calls.containerGets.at(-1)?.domainId).to.equal('system');
         expect(calls.storagePuts.at(-1)?.[0]).to.equal('course/system/course/slides.pdf');
-        expect(calls.edit.at(-1)?.[0]).to.equal('system');
-        expect(calls.edit.at(-1)?.[2].files.map((file: any) => file.name)).to.deep.equal(['slides.pdf']);
+        const lastDocUpdate = calls.docUpdates.at(-1);
+        expect(lastDocUpdate?.filter.domainId).to.equal('system');
+        expect(lastDocUpdate?.options?.upsert).to.equal(false);
+        expect(lastDocUpdate?.update.$set.files.map((file: any) => file.name)).to.deep.equal(['slides.pdf']);
+        expect(currentContainer.files.map((file: any) => file.name)).to.deep.equal(['slides.pdf']);
     });
 
     it('allows only the owner or a system administrator to manage files', async () => {
@@ -1857,6 +1893,7 @@ describe('P3.6 protected course files', () => {
         const error = await captureFailure(() => handler.postDeleteFiles('forged-domain', 'course', ['slides.pdf', 'secret.pdf']));
         expect(error?.name).to.equal('NotFoundError');
         expect(calls.storageDeletes).to.have.length(0);
+        expect(calls.docUpdates).to.have.length(0);
         expect(calls.edit).to.have.length(0);
     });
 
@@ -2150,10 +2187,12 @@ describe('P3.3 problem set access handler gates', () => {
         await visible.get('forged-domain', 'set');
         expect(calls.trainingStatusWrites).to.deep.equal([]);
         expect(visible.response.body.access.accessible).to.equal(true);
+        expect(visible.response.body.canDelete).to.equal(false);
         expect(visible.response.body.canViewRoster).to.equal(false);
         expect(Object.keys(visible.response.body).sort()).to.deep.equal(
             [
                 'access',
+                'canDelete',
                 'canManage',
                 'canViewRoster',
                 'completedProblemCount',

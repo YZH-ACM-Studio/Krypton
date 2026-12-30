@@ -115,4 +115,47 @@ describe('ARCH-005 hydrojudge standalone daemon import decoupling', () => {
             params: ['function', 'public range 1'],
         });
     });
+
+    it('keeps standalone sandbox_host URL unmangled and prioritizes env/CLI overrides over judge.yaml (#58:T04-B3)', async () => {
+        const dir = await mkdtemp(join(tmpdir(), 'hydrojudge-config-order-'));
+        const configFile = join(dir, 'judge.yaml');
+        await writeFile(configFile, 'sandbox_host: http://yaml-host:5050\ntmp_dir: /yaml/tmp\ncache_dir: /yaml/cache\n');
+        const script = `
+            const { getConfig } = require('./packages/hydrojudge/src/config.ts');
+            process.stdout.write(JSON.stringify({
+                sandbox_host: getConfig('sandbox_host'),
+                tmp_dir: getConfig('tmp_dir'),
+                cache_dir: getConfig('cache_dir'),
+            }));
+        `;
+        try {
+            const { stdout } = await execFileAsync(process.execPath, ['-r', '@hydrooj/register', '-e', script], {
+                cwd: repoRoot,
+                env: {
+                    ...process.env,
+                    CONFIG_FILE: configFile,
+                    EXECUTION_HOST: 'http://127.0.0.1:6060',
+                    TEMP_DIR: './env-tmp',
+                    CACHE_DIR: './env-cache',
+                },
+            });
+            const parsed = JSON.parse(stdout);
+            expect(parsed.sandbox_host).to.equal('http://127.0.0.1:6060');
+            expect(parsed.tmp_dir).to.equal(resolve(repoRoot, './env-tmp'));
+            expect(parsed.cache_dir).to.equal(resolve(repoRoot, './env-cache'));
+
+            await writeFile(configFile, 'hosts: {}\n');
+            const { stdout: withoutYamlHost } = await execFileAsync(process.execPath, ['-r', '@hydrooj/register', '-e', script], {
+                cwd: repoRoot,
+                env: {
+                    ...process.env,
+                    CONFIG_FILE: configFile,
+                    EXECUTION_HOST: 'http://127.0.0.1:5050',
+                },
+            });
+            expect(JSON.parse(withoutYamlHost).sandbox_host).to.equal('http://127.0.0.1:5050');
+        } finally {
+            await rm(dir, { recursive: true, force: true });
+        }
+    });
 });

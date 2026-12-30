@@ -34,6 +34,8 @@ export class AccountService {
     stopped = false;
     working = false;
     error = '';
+    private loginInterval?: ReturnType<typeof setInterval>;
+    private taskConsumer?: ReturnType<typeof TaskModel.consume>;
 
     constructor(
         public Provider: BasicProvider,
@@ -230,7 +232,9 @@ export class AccountService {
             do {
                 this.listUpdated = false;
                 for (const listName of this.problemLists) {
+                    if (this.stopped) break;
                     for (const mount of mounts) {
+                        if (this.stopped) break;
                         const from = typeof mount.syncDone?.[listName] === 'number' ? mount.syncDone?.[listName] : 0;
                         const page = await this.sync(mount._id, from, listName, mount.knowledgeMapId);
                         await collMount.updateOne({ _id: mount._id }, { $set: { [`syncDone.${listName}`]: page } });
@@ -248,21 +252,39 @@ export class AccountService {
     }
 
     async stop() {
-        return this.api?.stop?.();
+        if (this.stopped) return;
+        this.stopped = true;
+        this.working = false;
+        if (this.loginInterval !== undefined) {
+            clearInterval(this.loginInterval);
+            this.loginInterval = undefined;
+        }
+        if (this.taskConsumer) {
+            this.taskConsumer.destroy();
+            this.taskConsumer = undefined;
+        }
+        await this.api?.stop?.();
     }
 
     async main() {
         const res = await this.login();
-        if (!res) return;
-        const interval = setInterval(() => this.login(), Time.hour);
-        const consumer = TaskModel.consume({ type: 'remotejudge', subType: this.account.type.split('.')[0] }, this.judge.bind(this), false);
+        if (!res || this.stopped) return;
+        this.loginInterval = setInterval(() => {
+            if (this.stopped) return;
+            this.login().catch((err) => {
+                logger.warn('Periodic login failed for %s/%s: %s', this.account.type, this.account.handle, err?.message || err);
+            });
+        }, Time.hour);
+        if (typeof (this.loginInterval as { unref?: () => void }).unref === 'function') {
+            (this.loginInterval as { unref: () => void }).unref();
+        }
+        this.taskConsumer = TaskModel.consume(
+            { type: 'remotejudge', subType: this.account.type.split('.')[0] },
+            this.judge.bind(this),
+            false,
+        );
         this.working = true;
         this.handleSync();
-        this.stop = async () => {
-            clearInterval(interval);
-            consumer.destroy();
-            this.stopped = true;
-        };
     }
 }
 
@@ -293,15 +315,21 @@ export class VJudgeService extends Service {
         if (!override && this.providers[type]) throw new Error(`duplicate provider ${type}`);
         this.ctx.effect(() => {
             this.providers[type] = provider;
-            const services = [];
+            const services: Array<[string, AccountService]> = [];
             for (const account of this.accounts.filter((a) => a.type === type)) {
                 if (account.enableOn && !account.enableOn.includes(os.hostname())) continue;
                 const service = new AccountService(provider, account, this.ctx);
-                services.push(service);
-                this.pool[`${account.type}/${account.handle}`] = service;
+                const key = `${account.type}/${account.handle}`;
+                services.push([key, service]);
+                this.pool[key] = service;
             }
             return () => {
-                for (const service of services) service.stop();
+                for (const [key, service] of services) {
+                    if (this.pool[key] === service) delete this.pool[key];
+                    void Promise.resolve(service.stop()).catch((err) => {
+                        logger.warn('Failed to stop vjudge account service %s: %s', key, err?.message || err);
+                    });
+                }
                 delete this.providers[type];
             };
         });

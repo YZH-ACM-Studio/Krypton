@@ -485,7 +485,13 @@ export function AdminTasksEditPage() {
   function updateNodeParams(nodeId: string, name: string, value: TaskNodeParamValue) {
     const node = graph.nodes.find((n) => n.id === nodeId);
     if (!node) return;
-    updateNode(nodeId, { params: { ...(node.params || {}), [name]: value } });
+    const nextParams: Record<string, unknown> = { ...(node.params || {}), [name]: value };
+    if (node.presetId === 'group_membership' && name === 'scope') {
+      const prevScope = typeof node.params?.scope === 'string' && node.params.scope ? node.params.scope : 'user_group';
+      const nextScope = typeof value === 'string' && value ? value : 'user_group';
+      if (nextScope !== prevScope) nextParams.targetId = '';
+    }
+    updateNode(nodeId, { params: nextParams });
   }
   function deleteNode(nodeId: string) {
     const node = graph.nodes.find((n) => n.id === nodeId);
@@ -610,7 +616,7 @@ export function AdminTasksEditPage() {
                   value={accessType}
                   onValueChange={(t) => {
                     setAccessType(t as TaskAccess['type']);
-                    if (t === 'public') setAccessTargetId('');
+                    if (t !== accessType) setAccessTargetId('');
                   }}
                   items={[
                     { value: 'public', label: '所有人' },
@@ -861,20 +867,26 @@ function NodeEditor(props: NodeEditorProps) {
         <div className="mb-0.5 font-medium">{preset.name}</div>
         {preset.description}
       </div>
-      {preset.params.map((p) => (
-        <NodeParamInput
-          key={p.name}
-          spec={p}
-          value={props.node.params?.[p.name]}
-          onChange={(v) => props.onChangeParam(p.name, v)}
-          scopeKey={`${props.node.id}:${p.name}`}
-          contests={props.contests}
-          homeworks={props.homeworks}
-          trainings={props.trainings}
-          schools={props.schools}
-          userGroups={props.userGroups}
-        />
-      ))}
+      {preset.params.map((p) => {
+        const effectiveSpec =
+          props.node.presetId === 'group_membership' && p.name === 'targetId' && props.node.params?.scope === 'school'
+            ? { ...p, type: 'school' }
+            : p;
+        return (
+          <NodeParamInput
+            key={p.name}
+            spec={effectiveSpec}
+            value={props.node.params?.[p.name]}
+            onChange={(v) => props.onChangeParam(p.name, v)}
+            scopeKey={`${props.node.id}:${p.name}`}
+            contests={props.contests}
+            homeworks={props.homeworks}
+            trainings={props.trainings}
+            schools={props.schools}
+            userGroups={props.userGroups}
+          />
+        );
+      })}
       <div className="pt-2">
         <Button type="button" size="sm" variant="danger-soft" onClick={props.onDelete}>
           <Trash2 />
@@ -1815,12 +1827,12 @@ function BulkActionForm({
   );
 }
 
-function ExportCSV({ taskId, filter: _filter, label }: { taskId: string; filter: { status: string }; label: string }) {
-  // CSV export piggy-backs on stats?format=csv for now; future endpoint can
-  // narrow by status (TODO).
+function ExportCSV({ taskId, filter, label }: { taskId: string; filter: { status?: string }; label: string }) {
+  const query = new URLSearchParams({ format: 'csv' });
+  if (filter.status) query.set('status', filter.status);
   return (
     <Button asChild size="sm" variant="secondary">
-      <a href={domainPath(`/admin/tasks/${taskId}/stats?format=csv`)}>
+      <a href={domainPath(`/admin/tasks/${taskId}/stats?${query.toString()}`)}>
         <FileDown />
         {label}
       </a>

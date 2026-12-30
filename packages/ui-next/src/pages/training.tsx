@@ -134,6 +134,7 @@ interface TrainingPageData {
   udoc?: { uname?: string };
   access?: ProblemSetAccessDecision | Record<string, ProblemSetAccessDecision | undefined>;
   canManage?: boolean;
+  canDelete?: boolean;
   canViewRoster?: boolean;
 }
 
@@ -962,15 +963,17 @@ export function TrainingDetailPage() {
                 <Button asChild variant="secondary" size="sm">
                   <a href={`/teach/practice/${tdoc.docId}`}>管理</a>
                 </Button>
-                <form
-                  method="post"
-                  onSubmit={(event) => {
-                    void confirmFormSubmit(event, `确定删除题集「${tdoc.title || ''}」？`, { destructive: true });
-                  }}
-                >
-                  <input type="hidden" name="operation" value="delete" />
-                  <Button type="submit" variant="danger-soft" size="sm">删除</Button>
-                </form>
+                {data.canDelete === true ? (
+                  <form
+                    method="post"
+                    onSubmit={(event) => {
+                      void confirmFormSubmit(event, `确定删除题集「${tdoc.title || ''}」？`, { destructive: true });
+                    }}
+                  >
+                    <input type="hidden" name="operation" value="delete" />
+                    <Button type="submit" variant="danger-soft" size="sm">删除</Button>
+                  </form>
+                ) : null}
               </>
             ) : null}
           </>

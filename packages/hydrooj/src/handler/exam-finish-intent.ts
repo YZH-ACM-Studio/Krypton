@@ -129,7 +129,7 @@ async function prepare(
     }
     const issued = await issuedFor(handler, tdoc, team?.teamId ?? null);
     if (issued.controlVersion !== controlVersion || now >= issued.deadline) changed();
-    if (config && planHandIn(config.settings, 'open', now, issued.deadline) !== 'close') {
+    if (config && issued.mode !== 'supplement' && planHandIn(config.settings, 'open', now, issued.deadline) !== 'close') {
         throw new ValidationError('earlyHandIn', null, localizedErrorText`本场不允许提前交卷。`);
     }
     const roundNo = last?.roundNo ?? examAttemptsUsed(status) + 1;
@@ -160,8 +160,7 @@ async function readCommitted(intent: FinishIntent, scope: Scope | null): Promise
     if (!scope || intent.action === 'leave') return null;
     const { tdoc, tid } = scope;
     const { uid, operationId } = intent;
-    const { status, config, controlVersion, rounds, last } = await evidence(scope, uid);
-    if (controlVersion !== intent.controlVersion) return null;
+    const { status, config, rounds, last } = await evidence(scope, uid);
     const marked = contest.isClientFinished(status);
     if (marked && status?.clientFinishedOperationId !== operationId) return null;
     if (intent.action !== 'handIn') return marked ? accepted(operationId) : null;

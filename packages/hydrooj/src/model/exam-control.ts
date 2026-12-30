@@ -2319,7 +2319,7 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                                     },
                                 ],
                             },
-                            $unset: { closeReason: '', supplementPids: '', skippedAppendBatchIds: '' },
+                            $unset: { closeReason: '', finishOperationId: '', supplementPids: '', skippedAppendBatchIds: '' },
                         },
                     );
                     if (updated.matchedCount !== 1) throw new ExamControlActionError('exam_control_stale_version');
@@ -2526,6 +2526,8 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                             $unset: {
                                 paperFinalizedAt: '',
                                 closeReason: '',
+                                finishOperationId: '',
+                                clientFinishedOperationId: '',
                                 clientFinishedAt: '',
                                 clientFinishedReason: '',
                                 clientFinishedSessionId: '',

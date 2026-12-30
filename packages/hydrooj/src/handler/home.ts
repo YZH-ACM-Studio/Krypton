@@ -409,6 +409,7 @@ class HomeSecurityHandler extends Handler {
         if (this.session.sudoUid) {
             const udoc = await user.getById(domainId, this.session.sudoUid);
             if (!udoc) throw new UserNotFoundError(this.session.sudoUid);
+            assertImpersonationActorPrivileges(udoc, [PRIV.PRIV_EDIT_SYSTEM, PRIV.PRIV_USER_PROFILE]);
             await udoc.checkPassword(current);
         } else await this.user.checkPassword(current);
         await user.setPassword(this.user._id, password);
@@ -425,6 +426,7 @@ class HomeSecurityHandler extends Handler {
         if (this.session.sudoUid) {
             const udoc = await user.getById(domainId, this.session.sudoUid);
             if (!udoc) throw new UserNotFoundError(this.session.sudoUid);
+            assertImpersonationActorPrivileges(udoc, [PRIV.PRIV_EDIT_SYSTEM, PRIV.PRIV_USER_PROFILE]);
             await udoc.checkPassword(current);
         } else await this.user.checkPassword(current);
         const udoc = await user.getByEmail(domainId, email);

@@ -3,6 +3,7 @@ import { it } from 'node:test';
 import { MongoClient, ObjectId } from 'mongodb';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { parseVigilTask, resolveVigilLayers, validateVigilLayer, type VigilLayer } from '@hydrooj/common';
+import { PermissionError, ValidationError } from '../src/error';
 import { ReadinessRepository, assertVigilMediaChange } from '../src/model/exam-readiness-store';
 import { preflightSources, preflightSteps, RuntimeRepository, type RuntimeSnapshot, type RuntimeCall } from '../src/model/vigil-runtime-settings';
 
@@ -387,4 +388,474 @@ it('versions only the self-check whose input changed', () => {
     assert.equal(same.build, changed.build);
     assert.equal(same.microphone, changed.microphone);
     assert.ok(Object.values(same).every((v) => Number.isSafeInteger(v) && v > 0));
+});
+
+it('authorizes up to 1000 seats in one call, skips seat/profile lookups on pause/cancel, and scopes preflight machineIds (#100)', async () => {
+    const mongo = await MongoMemoryServer.create();
+    const client = await MongoClient.connect(mongo.getUri());
+    try {
+        const domainId = 'lab';
+        const eventId = new ObjectId().toHexString();
+        const tid = new ObjectId().toHexString();
+        const seats = Array.from({ length: 500 }, (_, i) => ({
+            machineId: `m${i + 1}`, seatId: `seat${i + 1}`, bindingRev: 1, roomId: 'r1', label: `教室 ${i + 1}`,
+            sitting: { domainId, eventId, tid, uid: i + 1, machineId: `m${i + 1}`, bindingRev: 1, bindingEpoch: 1, sessionId: `s${i + 1}` },
+        }));
+        const current: RuntimeSnapshot = {
+            domainId, eventId, tid, eventRev: 1, schoolId: 'school', endsAt: Date.now() + 600000, record: false, live: true,
+            legacyMs: 60000, seats, policy: { revision: 2, required: [] },
+            rights: { prepare: true, adjust: true, infrastructure: false, system: false },
+        };
+        const scopes: unknown[] = [];
+        const db = client.db('runtime_scale_500');
+        const profileColl = db.collection('vigil.runtimeProfiles');
+        let profileQueries = 0;
+        const origFind = profileColl.find.bind(profileColl);
+        profileColl.find = ((...args: Parameters<typeof origFind>) => {
+            profileQueries += 1;
+            return origFind(...args);
+        }) as typeof origFind;
+
+        const expiresByOp = new Map<string, string>();
+        const policyRevByOp = new Map<string, number>();
+        let duringConfirmAllowed: number | null = null;
+        const holder: { repo?: RuntimeRepository } = {};
+        const repo = new RuntimeRepository(
+            db,
+            async (_d, _e, _u, _single, scope) => {
+                scopes.push(scope ?? null);
+                const s = structuredClone(current);
+                if (scope?.skipSeats) s.seats = [];
+                else if (scope?.machineIds) {
+                    const allow = new Set(scope.machineIds);
+                    s.seats = s.seats.filter((seat) => allow.has(seat.machineId));
+                }
+                return s;
+            },
+            async (path, data) => {
+                const opId = String(data.operationId);
+                if (typeof data.expiresAt === 'string') expiresByOp.set(opId, data.expiresAt);
+                if (typeof data.policyRev === 'number') policyRevByOp.set(opId, data.policyRev);
+                if (path === 'settings/control' && data.action === 'confirm') {
+                    const authRes = await holder.repo!.authorize('settings', {
+                        domainId, eventId, tid, operationId: opId, policyRev: 1, actorUid: 4,
+                        action: 'confirm', targets: seats.map((s) => s.sitting),
+                    });
+                    duringConfirmAllowed = authRes.allowed.length;
+                }
+                return {
+                    operationId: data.operationId, policyRev: policyRevByOp.get(opId) ?? 1, revision: data.action === 'confirm' ? 2 : 1,
+                    state: data.action === 'confirm' ? 'confirmed' : path === 'preflight/submit' ? 'preflight' : 'preview',
+                    cancelled: false,
+                    previewUntil: new Date(Date.now() + 60000).toISOString(), expiresAt: expiresByOp.get(opId), batch: 0,
+                    machines: current.seats.map(({ sitting }) => ({
+                        target: sitting, requested: { jpegQuality: 65 }, source: { jpegQuality: 'event' }, actual: { jpegQuality: 75 },
+                        denied: [], restart: [], lastVerified: {}, state: 'pending', batch: 0,
+                    })),
+                    seats: current.seats.map(({ machineId, seatId, bindingRev }) => ({ machineId, seatId, bindingRev, state: 'pending', items: {} })),
+                };
+            },
+        );
+        holder.repo = repo;
+        await repo.indexes();
+        const v = (await repo.read(domainId, eventId, 4)).version;
+        const preview = await repo.run(domainId, eventId, 4, {
+            action: 'preview', reason: '500机压测', version: v, layer: { scope: 'event', values: { jpegQuality: 65 } },
+        });
+        await repo.run(domainId, eventId, 4, {
+            action: 'confirm', operationId: preview.operationId, revision: 1, confirmRestart: false, reason: '确认', version: v,
+        });
+        assert.equal(duringConfirmAllowed, 500);
+        const res = await repo.authorize('settings', {
+            domainId, eventId, tid, operationId: preview.operationId, policyRev: 1, actorUid: 4,
+            action: 'apply', targets: seats.map((s) => s.sitting),
+        });
+        assert.equal(res.allowed.length, 500);
+
+        profileQueries = 0;
+        scopes.length = 0;
+        const pauseRes = await repo.authorize('settings', {
+            domainId, eventId, tid, operationId: preview.operationId, policyRev: 1, actorUid: 4,
+            action: 'pause', targets: [seats[0].sitting],
+        });
+        assert.deepEqual(pauseRes.allowed, ['m1']);
+        assert.equal(profileQueries, 0);
+        assert.deepEqual(scopes[0], { skipSeats: true });
+
+        // Preflight authorize passes machineIds subset and skips profiles
+        const pre = await repo.run(domainId, eventId, 4, {
+            action: 'check', reason: '自检', version: (await repo.read(domainId, eventId, 4)).version,
+        });
+        const preChunk = seats.slice(0, 64).map(({ machineId, seatId, bindingRev }) => ({ machineId, seatId, bindingRev }));
+        profileQueries = 0;
+        scopes.length = 0;
+        const opDoc = await db.collection<{ _id: string; expiresAt: Date }>('vigil.runtimeOperations').findOne({ _id: pre.operationId });
+        const preAuth = await repo.authorize('preflight', {
+            domainId, eventId, operationId: pre.operationId, actorUid: 4, reason: '自检', policyRev: 2,
+            expiresAt: opDoc!.expiresAt.toISOString(),
+            targets: preChunk, steps: preflightSteps(), force: false, sourceVersions: preflightSources(preflightSteps()),
+        });
+        assert.equal(preAuth.allowed.length, 64);
+        assert.equal(profileQueries, 0);
+        assert.deepEqual(scopes[0], { machineIds: preChunk.map((t) => t.machineId) });
+
+        // > 1000 still rejected
+        const over = Array.from({ length: 1001 }, (_, i) => ({
+            ...seats[0].sitting, machineId: `m${i + 1}`,
+        }));
+        await assert.rejects(repo.authorize('settings', {
+            domainId, eventId, tid, operationId: preview.operationId, policyRev: 1, actorUid: 4, targets: over,
+        }));
+    } finally {
+        await client.close();
+        await mongo.stop();
+    }
+});
+
+it('validates permanent layers against both record=false and record=true constraints (#31)', async () => {
+    const mongo = await MongoMemoryServer.create();
+    const client = await MongoClient.connect(mongo.getUri());
+    try {
+        const domainId = 'lab';
+        const eventId = new ObjectId().toHexString();
+        const tid = new ObjectId().toHexString();
+        const current: RuntimeSnapshot = {
+            domainId, eventId, tid, eventRev: 1, schoolId: 'school', endsAt: Date.now() + 600000, record: false, live: true,
+            legacyMs: 60000, seats: [], policy: { revision: 1, required: [] },
+            rights: { prepare: true, adjust: true, infrastructure: true, system: true },
+        };
+        const repo = new RuntimeRepository(client.db('runtime_permanent_dual'), async () => structuredClone(current), async () => {
+            throw new Error('unexpected remote call');
+        });
+        await repo.indexes();
+        const readV = async () => (await repo.read(domainId, eventId, 4)).version;
+
+        // (A) From non-recording exam, platform camera.maxKbps=1500 fails record=true cap (1000)
+        const p1 = await repo.run(domainId, eventId, 4, {
+            action: 'preview', reason: '全局高码率', version: await readV(),
+            layer: { scope: 'platform', values: { screenshotSec: 45, 'camera.maxKbps': 1500 } },
+        });
+        assert.ok(p1.machines[0].denied.includes('camera.maxKbps:out_of_range:128:1000'));
+        await assert.rejects(repo.run(domainId, eventId, 4, {
+            action: 'confirm', operationId: p1.operationId, revision: 1, confirmRestart: false, reason: '确认', version: await readV(),
+        }));
+
+        // (B) From recording exam, narrowing platform bounds.camera.maxKbps={min:128,max:1000} without explicit value breaks record=false default (2000)
+        current.record = true;
+        const p2 = await repo.run(domainId, eventId, 4, {
+            action: 'preview', reason: '限制码率上限', version: await readV(),
+            layer: { scope: 'platform', values: {}, bounds: { 'camera.maxKbps': { min: 128, max: 1000 } } },
+        });
+        assert.ok(p2.machines[0].denied.includes('camera.maxKbps:out_of_range:128:1000'));
+        const p3 = await repo.run(domainId, eventId, 4, {
+            action: 'preview', reason: '限制码率并设默认值', version: await readV(),
+            layer: { scope: 'platform', values: { 'camera.maxKbps': 1000 }, bounds: { 'camera.maxKbps': { min: 128, max: 1000 } } },
+        });
+        assert.deepEqual(p3.machines[0].denied, []);
+    } finally {
+        await client.close();
+        await mongo.stop();
+    }
+});
+
+it('allows resuming a paused rollout when unrelated seats change after pause while still validating eventRev (#77)', async () => {
+    const mongo = await MongoMemoryServer.create();
+    const client = await MongoClient.connect(mongo.getUri());
+    try {
+        const domainId = 'lab';
+        const eventId = new ObjectId().toHexString();
+        const tid = new ObjectId().toHexString();
+        const seat = (i: number, occupied: boolean) => ({
+            machineId: `m${i}`, seatId: `seat${i}`, bindingRev: 1, roomId: 'r1', label: `教室 ${i}`,
+            ...(occupied ? {
+                sitting: { domainId, eventId, tid, uid: i, machineId: `m${i}`, bindingRev: 1, bindingEpoch: 1, sessionId: `s${i}` },
+            } : {}),
+        });
+        const current: RuntimeSnapshot = {
+            domainId, eventId, tid, eventRev: 1, schoolId: 'school', endsAt: Date.now() + 600000, record: true, live: true,
+            legacyMs: 60000, seats: [seat(1, true), seat(2, true), seat(3, false)], policy: { revision: 2, required: [] },
+            rights: { prepare: true, adjust: true, infrastructure: false, system: false },
+        };
+        const expiresByOp = new Map<string, string>();
+        const policyRevByOp = new Map<string, number>();
+        const repo = new RuntimeRepository(client.db('runtime_resume_stale_view_version'), async () => structuredClone(current), async (path, data) => {
+            const opId = String(data.operationId);
+            if (typeof data.expiresAt === 'string') expiresByOp.set(opId, data.expiresAt);
+            if (typeof data.policyRev === 'number') policyRevByOp.set(opId, data.policyRev);
+            const revision = path === 'settings/preview' ? 1 : Number(data.revision) + 1;
+            const state = path === 'settings/preview' ? 'preview' : data.action === 'pause' ? 'paused' : data.action === 'resume' ? 'running' : 'confirmed';
+            return {
+                operationId: data.operationId, policyRev: policyRevByOp.get(opId) ?? 1, revision, state,
+                previewUntil: new Date(Date.now() + 60000).toISOString(), expiresAt: expiresByOp.get(opId), batch: 0,
+                machines: [seat(1, true), seat(2, true)].map(({ sitting }) => ({
+                    target: sitting, requested: { jpegQuality: 60 }, source: { jpegQuality: 'event' }, actual: { jpegQuality: 75 },
+                    denied: [], restart: [], lastVerified: {}, state: 'pending', batch: 0,
+                })),
+            };
+        });
+        await repo.indexes();
+        const staleVersion = (await repo.read(domainId, eventId, 4)).version;
+        const preview = await repo.run(domainId, eventId, 4, {
+            action: 'preview', reason: '分批调整', version: staleVersion, layer: { scope: 'event', values: { jpegQuality: 60 } },
+        });
+        await repo.run(domainId, eventId, 4, {
+            action: 'confirm', operationId: preview.operationId, revision: 1, confirmRestart: false, reason: '确认', version: staleVersion,
+        });
+        await repo.run(domainId, eventId, 4, {
+            action: 'pause', operationId: preview.operationId, revision: 2, confirmRestart: false, reason: '暂停', version: staleVersion,
+        });
+        // An unrelated unoccupied seat logs in, changing view.version from staleVersion
+        current.seats[2] = seat(3, true);
+        const newVersion = (await repo.read(domainId, eventId, 4)).version;
+        assert.notEqual(newVersion, staleVersion);
+
+        const resumed = await repo.run(domainId, eventId, 4, {
+            action: 'resume', operationId: preview.operationId, revision: 3, confirmRestart: false, reason: '继续分批', version: staleVersion,
+        });
+        assert.equal(resumed.state, 'running');
+
+        // Mutating eventRev still rejects resume via this.current(..., false)
+        current.eventRev = 2;
+        await assert.rejects(repo.run(domainId, eventId, 4, {
+            action: 'resume', operationId: preview.operationId, revision: 4, confirmRestart: false, reason: '继续', version: staleVersion,
+        }));
+    } finally {
+        await client.close();
+        await mongo.stop();
+    }
+});
+
+it('enforces assignedRooms, listedTargets, active client sessions and active classrooms in live scopedPreflightSeats (#W2-F3)', async () => {
+    const mongo = await MongoMemoryServer.create();
+    const client = await MongoClient.connect(mongo.getUri());
+    const Module = require('node:module') as {
+        _load: (request: string, parent: NodeModule | null | undefined, isMain: boolean) => unknown;
+    };
+    const handlerPath = require.resolve('../src/handler/vigil-runtime-settings.ts');
+    const originalLoad = Module._load;
+    try {
+        const db = client.db('runtime_scoped_preflight');
+        const domainId = 'lab';
+        const eventId = new ObjectId();
+        const tid = new ObjectId();
+        const schoolId = new ObjectId();
+        const roomA = new ObjectId();
+        const roomB = new ObjectId();
+        const roomC = new ObjectId();
+        const seat1 = new ObjectId();
+        const seat2 = new ObjectId();
+        const seat3 = new ObjectId();
+        const targetRefId = new ObjectId();
+        const futureStart = new Date(Date.now() + 60000);
+        const futureEnd = new Date(Date.now() + 600000);
+
+        await db.collection('exam.classrooms').insertMany([
+            { _id: roomA, domainId, schoolId, name: '机房A', status: 'active' },
+            { _id: roomB, domainId, schoolId, name: '机房B', status: 'active' },
+            { _id: roomC, domainId, schoolId, name: '机房C', status: 'active' },
+        ]);
+        await db.collection('exam.endpointSeatBindings').insertMany([
+            { _id: seat1, domainId, schoolId, classroomId: roomA, endpointId: 'm1', sourceSeatId: '01', revision: 1, status: 'active' },
+            { _id: seat2, domainId, schoolId, classroomId: roomB, endpointId: 'm2', sourceSeatId: '02', revision: 1, status: 'active' },
+            { _id: seat3, domainId, schoolId, classroomId: roomC, endpointId: 'm3', sourceSeatId: '03', revision: 1, status: 'active' },
+        ]);
+
+        const assignmentId = new ObjectId();
+        let publishedRooms: ObjectId[] = [roomA, roomB];
+        let targetEndpointIds: string[] = [];
+
+        class StubHandler {}
+        Module._load = function load(request: string, parent: NodeModule | null | undefined, isMain: boolean) {
+            if (parent?.filename === handlerPath) {
+                if (request === 'hydrooj') {
+                    return {
+                        Context: class {},
+                        Handler: StubHandler,
+                        OplogModel: { log: async () => undefined },
+                        PermissionError,
+                        ValidationError,
+                        requireServiceToken: () => undefined,
+                        UserModel: { getById: async () => ({ _id: 4, isVirtual: false, hasPriv: () => true }) },
+                    };
+                }
+                if (request === '../service/db') return { __esModule: true, default: db };
+                if (request === '../lib/teach-permissions') {
+                    return { resolveTeachCapabilitiesForContestDoc: async () => ({ canAdjustClientPerformance: true }) };
+                }
+                if (request === '../model/contest') {
+                    return {
+                        get: async () => ({
+                            domainId, docId: tid, vigilEnabled: true, liveEnabled: true, recordEnabled: true, screenshotIntervalMs: 60000,
+                        }),
+                    };
+                }
+                if (request === '../model/contest-team-gate') {
+                    return { withContestTeamBoundary: async (_d: string, _t: ObjectId, w: () => Promise<unknown>) => w() };
+                }
+                if (request === '../model/exam-classroom') {
+                    return { examClassroomColl: db.collection('exam.classrooms') };
+                }
+                if (request === '../model/exam-event') {
+                    return {
+                        examEventService: {
+                            get: async () => ({
+                                _id: eventId, domainId, schoolId, contestId: tid, ownerUid: 4,
+                                type: 'krypton', lifecycle: 'scheduled', startAt: futureStart, endAt: futureEnd, revision: 1,
+                            }),
+                        },
+                    };
+                }
+                if (request === '../model/exam-event-access') {
+                    return { assertCanManageExamEvent: async () => undefined, isExamInfrastructureAdmin: () => false };
+                }
+                if (request === '../model/exam-network-config') {
+                    return {
+                        examEventNetworkConfigColl: db.collection('exam.eventNetworkConfigs'),
+                        loadExamTargetRevisionByFrozenRef: async () => ({ endpointIds: [...targetEndpointIds] }),
+                    };
+                }
+                if (request === '../model/exam-seat-assignment') {
+                    return {
+                        examSeatAssignmentService: {
+                            getPublication: async () => (publishedRooms.length
+                                ? { assignment: { assignmentId, revision: 1, fingerprint: 'fp' } }
+                                : null),
+                            getRevision: async () => ({
+                                _id: assignmentId,
+                                schoolId,
+                                fingerprint: 'fp',
+                                classrooms: publishedRooms.map((classroomId) => ({ classroomId })),
+                            }),
+                        },
+                        isExamSeatAssignmentV2: () => true,
+                    };
+                }
+                if (request === './exam-readiness') {
+                    return {
+                        readiness: {
+                            readPolicy: async () => ({ revision: 2, required: [] }),
+                            policy: async () => ({ revision: 2, required: [] }),
+                        },
+                    };
+                }
+                if (request === './vigil-integration') return { resolveRuntimeStudentWindow: async () => null };
+                if (request === '../service/vigil-bridge') {
+                    return { VigilHttpError: class extends Error {}, runtimeOnVigil: async () => ({}) };
+                }
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+
+        delete require.cache[handlerPath];
+        const loadedHandler = require(handlerPath) as typeof import('../src/handler/vigil-runtime-settings');
+        const liveSnapshot = loadedHandler.runtimeSnapshot;
+
+        // Provide matching assignmentId in getRevision without keeping closure mutable twice
+        const calls: Array<Record<string, unknown>> = [];
+        const repo = new RuntimeRepository(db, liveSnapshot, async (_path, data) => {
+            calls.push(data);
+            return {
+                operationId: data.operationId,
+                policyRev: data.policyRev,
+                cancelled: false,
+                expiresAt: data.expiresAt,
+                seats: (data.targets as Array<{ machineId: string; seatId: string; bindingRev: number }>).map((target) => ({
+                    ...target,
+                    state: 'pending',
+                    items: {},
+                })),
+            };
+        });
+        await repo.indexes();
+
+        const domainIdStr = domainId;
+        const eventIdStr = eventId.toHexString();
+        const tidStr = tid.toHexString();
+
+        // Sanity check: issue preflight while roomA and roomB are both assigned
+        const v0 = (await repo.read(domainIdStr, eventIdStr, 4)).version;
+        await repo.run(domainIdStr, eventIdStr, 4, { action: 'check', reason: '分室自检', version: v0 });
+        const order = calls.at(-1)!;
+        assert.deepEqual((await repo.authorize('preflight', order)).allowed, ['m1', 'm2']);
+
+        // 1. Republish seat assignment removing roomA (event.revision and m1 binding unchanged)
+        publishedRooms = [roomB];
+        const snapRemoved = await liveSnapshot(domainIdStr, eventIdStr, 4, undefined, { machineIds: ['m1'] });
+        assert.deepEqual(snapRemoved?.seats, []);
+        assert.deepEqual((await repo.authorize('preflight', {
+            ...order,
+            targets: [{ machineId: 'm1', seatId: seat1.toHexString(), bindingRev: 1 }],
+        })).allowed, []);
+        assert.deepEqual((await repo.authorize('preflight', order)).allowed, ['m2']);
+
+        // 2. Deactivate roomA while published: m1 excluded cleanly without failing healthy m2
+        publishedRooms = [roomA, roomB];
+        await db.collection('exam.classrooms').updateOne({ _id: roomA }, { $set: { status: 'disabled' } });
+        const snapDeactivated = await liveSnapshot(domainIdStr, eventIdStr, 4, undefined, { machineIds: ['m1', 'm2'] });
+        assert.deepEqual(snapDeactivated?.seats.map((s) => s.machineId), ['m2']);
+        assert.deepEqual((await repo.authorize('preflight', order)).allowed, ['m2']);
+
+        // 3a. Empty rooms, targets and sessions returns [] without Mongo $or error
+        publishedRooms = [];
+        const snapEmpty = await liveSnapshot(domainIdStr, eventIdStr, 4, undefined, { machineIds: ['m1', 'm2'] });
+        assert.deepEqual(snapEmpty?.seats, []);
+        assert.deepEqual((await repo.authorize('preflight', order)).allowed, []);
+
+        // 3b. Explicit listedTargets(event) authorizes m3 in active roomC with classroom · seat label
+        targetEndpointIds = ['m3'];
+        await db.collection('exam.eventNetworkConfigs').insertOne({
+            domainId, eventId, revision: 1, target: { id: targetRefId, revision: 1, fingerprint: 'fp' },
+        });
+        const snapListed = await liveSnapshot(domainIdStr, eventIdStr, 4, undefined, { machineIds: ['m3'] });
+        assert.deepEqual(snapListed?.seats, [{
+            machineId: 'm3',
+            roomId: roomC.toHexString(),
+            seatId: seat3.toHexString(),
+            label: '机房C · 03',
+            bindingRev: 1,
+        }]);
+        const v1 = (await repo.read(domainIdStr, eventIdStr, 4)).version;
+        await repo.run(domainIdStr, eventIdStr, 4, { action: 'check', machineId: 'm3', reason: '目标设备自检', version: v1 });
+        const orderM3 = calls.at(-1)!;
+        assert.deepEqual((await repo.authorize('preflight', orderM3)).allowed, ['m3']);
+
+        // 3c. Active vigil.client_sessions authorizes m1 once roomA is active again; expired session does not
+        targetEndpointIds = [];
+        await db.collection('exam.eventNetworkConfigs').deleteMany({});
+        await db.collection('exam.classrooms').updateOne({ _id: roomA }, { $set: { status: 'active' } });
+        await db.collection('vigil.client_sessions').insertOne({
+            domainId, contestId: tid, uid: 101, machineId: 'm1', vigilSessionId: 'ses-m1',
+            bindingRevision: 1, bindingEpoch: 1, active: true, expiresAt: futureEnd,
+        });
+        const snapSession = await liveSnapshot(domainIdStr, eventIdStr, 4, undefined, { machineIds: ['m1'] });
+        assert.equal(snapSession?.seats.length, 1);
+        assert.equal(snapSession?.seats[0].machineId, 'm1');
+        assert.equal(snapSession?.seats[0].label, '机房A · 01');
+        assert.deepEqual((await repo.authorize('preflight', {
+            ...order,
+            targets: [{ machineId: 'm1', seatId: seat1.toHexString(), bindingRev: 1 }],
+        })).allowed, ['m1']);
+
+        // Conflicting active client sessions for the same machine fail closed
+        await db.collection('vigil.client_sessions').insertOne({
+            domainId, contestId: tid, uid: 102, machineId: 'm1', vigilSessionId: 'ses-m1-conflict',
+            bindingRevision: 1, bindingEpoch: 2, active: true, expiresAt: futureEnd,
+        });
+        await assert.rejects(liveSnapshot(domainIdStr, eventIdStr, 4, undefined, { machineIds: ['m1'] }));
+
+        // Expired client session does not authorize
+        await db.collection('vigil.client_sessions').deleteMany({});
+        await db.collection('vigil.client_sessions').insertOne({
+            domainId, contestId: tid, uid: 101, machineId: 'm1', vigilSessionId: 'ses-m1',
+            bindingRevision: 1, bindingEpoch: 1, active: true, expiresAt: new Date(Date.now() - 1000),
+        });
+        assert.deepEqual((await liveSnapshot(domainIdStr, eventIdStr, 4, undefined, { machineIds: ['m1'] }))?.seats, []);
+
+        assert.ok(tidStr);
+    } finally {
+        Module._load = originalLoad;
+        delete require.cache[handlerPath];
+        await client.close();
+        await mongo.stop();
+    }
 });

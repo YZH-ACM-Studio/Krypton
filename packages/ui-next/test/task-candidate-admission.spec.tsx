@@ -117,4 +117,20 @@ describe('task candidate admission actions', () => {
     expect(screen.queryByRole('button', { name: '确认录取并生效' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '撤销录取' })).not.toBeInTheDocument();
   });
+
+  it('includes status query filter on admitted and qualified ExportCSV links', async () => {
+    const user = userEvent.setup();
+    renderCandidates();
+
+    await user.click(checkboxFor('qualified-user'));
+
+    expect(screen.getByRole('link', { name: '导出录取名单' })).toHaveAttribute(
+      'href',
+      `/admin/tasks/${taskId}/stats?format=csv&status=admitted`,
+    );
+    expect(screen.getByRole('link', { name: '导出候选名单' })).toHaveAttribute(
+      'href',
+      `/admin/tasks/${taskId}/stats?format=csv&status=qualified`,
+    );
+  });
 });

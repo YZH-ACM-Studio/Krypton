@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PracticeIntegrityPolicyPanel } from '../src/components/practice-integrity-policy-panel';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
 import { postContestProblemEntryUrl } from '../src/lib/contest-exam-display';
-import { examModeTidFromPath } from '../src/lib/exam-mode-path';
+import { examModeTidFromPath, isExamModeSelectorPath, paperTidFromPath } from '../src/lib/exam-mode-path';
+import { AppShell } from '../src/router';
 import {
   fetchSelfCheckStatus,
   loadReferenceSolutionFromTestdata,
@@ -409,6 +410,65 @@ describe('p0-01: exam mode path domain preservation', () => {
       </BootstrapProvider>,
     );
     expect(screen.getByRole('link', { name: '返回考试' })).toHaveAttribute('href', `/d/schoolA/exam-mode/${tid}`);
+  });
+
+  it('confines exam selector and Vigil-client /paper/:tid errors inside exam shell without home link, while keeping normal browser /paper/:tid errors in DefaultAppShell', async () => {
+    expect(isExamModeSelectorPath('/exam-mode')).toBe(true);
+    expect(isExamModeSelectorPath('/d/schoolA/exam-mode/')).toBe(true);
+    expect(isExamModeSelectorPath('/d//exam-mode')).toBe(false);
+    expect(isExamModeSelectorPath(`/exam-mode/${tid}`)).toBe(false);
+    expect(paperTidFromPath(`/d/schoolA/paper/${tid}`)).toBe(tid);
+    expect(paperTidFromPath(`/d//paper/${tid}`)).toBeNull();
+
+    window.history.replaceState(null, '', '/d/schoolA/exam-mode');
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap('error.html', { code: 500, error: 'boom' })}>
+        <AppShell />
+      </BootstrapProvider>,
+    );
+    expect(await screen.findByRole('link', { name: /考试入口/ })).toHaveAttribute('href', '/d/schoolA/exam-mode');
+    expect(screen.queryByRole('link', { name: '首页' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '打开菜单' })).toBeNull();
+
+    cleanup();
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap('bsod.html', { error: 'boom' })}>
+        <BsodPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.queryByRole('link', { name: '首页' })).toBeNull();
+
+    cleanup();
+    window.history.replaceState(null, '', `/d/schoolA/paper/${tid}`);
+    render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap('error.html', { code: 403, error: 'forbidden' }, { examClientSession: true })}
+      >
+        <AppShell />
+      </BootstrapProvider>,
+    );
+    expect(await screen.findByRole('link', { name: '返回考试' })).toHaveAttribute('href', `/d/schoolA/paper/${tid}`);
+    expect(screen.queryByRole('link', { name: '首页' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '打开菜单' })).toBeNull();
+
+    cleanup();
+    render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap('bsod.html', { error: 'boom' }, { examClientSession: true })}
+      >
+        <BsodPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.queryByRole('link', { name: '首页' })).toBeNull();
+
+    cleanup();
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap('error.html', { code: 403, error: 'forbidden' })}>
+        <AppShell />
+      </BootstrapProvider>,
+    );
+    expect((await screen.findAllByRole('link', { name: '首页' })).every((el) => el.getAttribute('href') === '/d/schoolA/')).toBe(true);
+    expect(screen.getByRole('button', { name: '打开菜单' })).toBeInTheDocument();
   });
 });
 

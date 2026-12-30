@@ -235,7 +235,16 @@ function ContestList({ chapter, contests }: { chapter: CourseChapter; contests: 
       <ul className="grid gap-2 sm:grid-cols-2">
         {chapter.tids.map((contestId) => {
           const contest = contests[contestId] || {};
-          const homework = contest.rule === 'homework';
+          const rawSetConfig = isRecord(contest) ? (contest as unknown as { setConfig?: unknown }).setConfig : undefined;
+          const rawPurpose = isRecord(rawSetConfig) && typeof rawSetConfig.purpose === 'string' ? rawSetConfig.purpose : null;
+          const purpose = rawPurpose === 'homework' || rawPurpose === 'exam' || rawPurpose === 'contest'
+            ? rawPurpose
+            : contest.rule === 'homework'
+              ? 'homework'
+              : contest.rule === 'exam'
+                ? 'exam'
+                : 'contest';
+          const homework = purpose === 'homework';
           const href = domainPath(homework ? `/homework/${contestId}` : `/contest/${contestId}`);
           return (
             <li key={contestId}>
@@ -250,7 +259,7 @@ function ContestList({ chapter, contests }: { chapter: CourseChapter; contests: 
                 {homework ? <ClipboardPlus className="size-4 text-fg-subtle" strokeWidth={1.75} /> : <Trophy className="size-4 text-fg-subtle" strokeWidth={1.75} />}
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-sm font-medium text-fg">{contest.title || '比赛'}</span>
-                  <span className="text-xs text-fg-subtle">{homework ? '作业' : '比赛'}</span>
+                  <span className="text-xs text-fg-subtle">{homework ? '作业' : purpose === 'exam' ? '考试' : '比赛'}</span>
                 </span>
                 <ChevronRight className="size-4 shrink-0 text-fg-subtle" strokeWidth={1.75} />
               </a>

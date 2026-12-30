@@ -1175,9 +1175,23 @@ export function AdminUserbindClasssigninPage() {
                     </span>
                   </div>
 
-                  {c.status === 'open' ? (
+                  {c.status === 'open' ? (() => {
+                    const canBindUid =
+                      c.existingBoundUserId == null &&
+                      c.kind !== 'name_mismatch_bound' &&
+                      c.kind !== 'invalid_student_fields' &&
+                      c.kind !== 'student_id_collision';
+                    const canAcceptClasssignin =
+                      c.kind !== 'invalid_student_fields' &&
+                      Boolean(c.existingStudentRecordId || c.kind === 'name_mismatch_bound' || c.kind === 'student_id_collision');
+                    const canKeepUnbound =
+                      c.existingBoundUserId == null &&
+                      c.kind !== 'name_mismatch_bound' &&
+                      c.kind !== 'invalid_student_fields' &&
+                      c.kind !== 'student_id_collision';
+                    return (
                     <div className="space-y-2 border-t border-line-subtle pt-3">
-                      {c.candidateUserIds.length > 0 ? (
+                      {canBindUid && c.candidateUserIds.length > 0 ? (
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-xs text-fg-subtle">候选账号：</span>
                           {c.candidateUserIds.map((uid) => {
@@ -1199,25 +1213,27 @@ export function AdminUserbindClasssigninPage() {
                       ) : null}
 
                       <div className="flex flex-wrap items-center gap-2">
-                        <form method="post" action={ACTION_PATH} className="flex flex-wrap items-center gap-2">
-                          <input type="hidden" name="operation" value="resolveConflict" />
-                          <input type="hidden" name="conflictId" value={c._id} />
-                          <input type="hidden" name="action" value="bind_uid" />
-                          <Input
-                            name="targetUid"
-                            type="number"
-                            min={2}
-                            required
-                            placeholder="指定 OJ UID"
-                            aria-label={`为 ${c.sourceStudentNumber} 指定 UID`}
-                            className="w-36"
-                          />
-                          <Button type="submit" variant="secondary" size="sm">
-                            指定 UID 绑定
-                          </Button>
-                        </form>
+                        {canBindUid ? (
+                          <form method="post" action={ACTION_PATH} className="flex flex-wrap items-center gap-2">
+                            <input type="hidden" name="operation" value="resolveConflict" />
+                            <input type="hidden" name="conflictId" value={c._id} />
+                            <input type="hidden" name="action" value="bind_uid" />
+                            <Input
+                              name="targetUid"
+                              type="number"
+                              min={2}
+                              required
+                              placeholder="指定 OJ UID"
+                              aria-label={`为 ${c.sourceStudentNumber} 指定 UID`}
+                              className="w-36"
+                            />
+                            <Button type="submit" variant="secondary" size="sm">
+                              指定 UID 绑定
+                            </Button>
+                          </form>
+                        ) : null}
 
-                        {(c.existingStudentRecordId || c.kind === 'name_mismatch_bound' || c.kind === 'student_id_collision') ? (
+                        {canAcceptClasssignin ? (
                           <form method="post" action={ACTION_PATH} className="inline-block">
                             <input type="hidden" name="operation" value="resolveConflict" />
                             <input type="hidden" name="conflictId" value={c._id} />
@@ -1228,14 +1244,16 @@ export function AdminUserbindClasssigninPage() {
                           </form>
                         ) : null}
 
-                        <form method="post" action={ACTION_PATH} className="inline-block">
-                          <input type="hidden" name="operation" value="resolveConflict" />
-                          <input type="hidden" name="conflictId" value={c._id} />
-                          <input type="hidden" name="action" value="keep_unbound" />
-                          <Button type="submit" variant="secondary" size="sm">
-                            暂保持未绑定
-                          </Button>
-                        </form>
+                        {canKeepUnbound ? (
+                          <form method="post" action={ACTION_PATH} className="inline-block">
+                            <input type="hidden" name="operation" value="resolveConflict" />
+                            <input type="hidden" name="conflictId" value={c._id} />
+                            <input type="hidden" name="action" value="keep_unbound" />
+                            <Button type="submit" variant="secondary" size="sm">
+                              暂保持未绑定
+                            </Button>
+                          </form>
+                        ) : null}
 
                         <form method="post" action={ACTION_PATH} className="inline-block">
                           <input type="hidden" name="operation" value="resolveConflict" />
@@ -1256,7 +1274,8 @@ export function AdminUserbindClasssigninPage() {
                         </form>
                       </div>
                     </div>
-                  ) : (
+                    );
+                  })() : (
                     <div className="flex flex-wrap items-center gap-3 border-t border-line-subtle pt-2 text-xs text-fg-subtle">
                       <span>处理结果：{c.resolvedAction || '—'}</span>
                       {c.resolvedBy ? <span>处理人 UID {c.resolvedBy}</span> : null}

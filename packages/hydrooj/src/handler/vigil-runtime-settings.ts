@@ -15,7 +15,8 @@ import { withExamEventBoundary } from '../model/exam-event-boundary';
 import { examEventNetworkConfigColl, loadExamTargetRevisionByFrozenRef } from '../model/exam-network-config';
 import { examSeatAssignmentService, isExamSeatAssignmentV2 } from '../model/exam-seat-assignment';
 import {
-    discoverRuntimeTarget, parseBaselineRequest, runtimeDeadline, RuntimeRepository, scopedRuntimeSeat, type RuntimeSnapshot,
+    discoverRuntimeTarget, normalizeRuntimeLoadScope, parseBaselineRequest, runtimeDeadline, RuntimeRepository, scopedRuntimeSeat,
+    type RuntimeLoadScope, type RuntimeSnapshot,
 } from '../model/vigil-runtime-settings';
 import db from '../service/db';
 import { runtimeOnVigil, VigilHttpError } from '../service/vigil-bridge';
@@ -47,16 +48,15 @@ async function listedTargets({ domainId, _id: eventId, schoolId }: ExamEventDoc)
     return (await loadExamTargetRevisionByFrozenRef({ domainId, eventId, schoolId, reference: config.target })).endpointIds;
 }
 
-/** Published rooms, explicit network targets and authorized replacements are independent of the pre-login batch. */
-export async function runtimeSeats(event: ExamEventDoc) {
-    const { domainId, schoolId, contestId } = event;
-    if (!contestId) throw new ValidationError('contestId');
-    const [rooms, targets, sessions] = await Promise.all([
-        assignedRooms(event), listedTargets(event),
-        db.collection<VigilClientSessionDoc>('vigil.client_sessions').find({
-            domainId, contestId, active: true, expiresAt: { $gt: new Date() },
-        }, { projection: { uid: 1, machineId: 1, vigilSessionId: 1, bindingRevision: 1, bindingEpoch: 1 } }).toArray(),
-    ]);
+async function activeMachineSessions(domainId: string, contestId: ObjectId, machineIds?: string[]) {
+    const sessions = await db.collection<VigilClientSessionDoc>('vigil.client_sessions').find({
+        domainId, contestId, active: true, expiresAt: { $gt: new Date() },
+        ...(machineIds && { machineId: { $in: machineIds } }),
+    }, {
+        projection: {
+            uid: 1, machineId: 1, vigilSessionId: 1, bindingEpoch: 1, ...(!machineIds && { bindingRevision: 1 }),
+        },
+    }).toArray();
     const byMachine = new Map<string, VigilClientSessionDoc>();
     for (const row of sessions) {
         const previous = byMachine.get(row.machineId);
@@ -64,6 +64,16 @@ export async function runtimeSeats(event: ExamEventDoc) {
             || previous.bindingEpoch !== row.bindingEpoch)) throw new ValidationError('vigilSessionId');
         byMachine.set(row.machineId, row);
     }
+    return byMachine;
+}
+
+/** Published rooms, explicit network targets and authorized replacements are independent of the pre-login batch. */
+export async function runtimeSeats(event: ExamEventDoc) {
+    const { domainId, schoolId, contestId } = event;
+    if (!contestId) throw new ValidationError('contestId');
+    const [rooms, targets, byMachine] = await Promise.all([
+        assignedRooms(event), listedTargets(event), activeMachineSessions(domainId, contestId),
+    ]);
     const bindings = await db.collection<EndpointSeatBindingDoc>('exam.endpointSeatBindings').find({
         domainId, schoolId, status: 'active',
         $or: [{ classroomId: { $in: rooms } }, { endpointId: { $in: [...targets, ...byMachine.keys()] } }],
@@ -88,9 +98,48 @@ export async function runtimeSeats(event: ExamEventDoc) {
     });
 }
 
+async function scopedPreflightSeats(event: ExamEventDoc, machineIds: string[]) {
+    const { domainId, schoolId, contestId } = event;
+    if (!machineIds.length || !contestId) return [];
+    const [rooms, targets, byMachine] = await Promise.all([
+        assignedRooms(event), listedTargets(event), activeMachineSessions(domainId, contestId, machineIds),
+    ]);
+    const requested = new Set(machineIds);
+    const directIds = [...new Set([...targets, ...byMachine.keys()])].filter((machineId) => requested.has(machineId));
+    const orClauses: Array<{ classroomId: { $in: ObjectId[] } } | { endpointId: { $in: string[] } }> = [];
+    if (rooms.length) orClauses.push({ classroomId: { $in: rooms } });
+    if (directIds.length) orClauses.push({ endpointId: { $in: directIds } });
+    if (!orClauses.length) return [];
+    const bindings = await db.collection<EndpointSeatBindingDoc>('exam.endpointSeatBindings').find({
+        domainId, schoolId, status: 'active', endpointId: { $in: machineIds }, $or: orClauses,
+    }, { projection: { endpointId: 1, classroomId: 1, sourceSeatId: 1, revision: 1 } }).toArray();
+    if (!bindings.length) return [];
+    const uniqueClassroomIds = Array.from(new Map(bindings.map((b) => [b.classroomId.toHexString(), b.classroomId])).values());
+    const classrooms = await examClassroomColl.find({
+        domainId, schoolId, status: 'active', _id: { $in: uniqueClassroomIds },
+    }, { projection: { name: 1 } }).toArray();
+    const labels = new Map(classrooms.map((doc) => [doc._id.toHexString(), doc.name]));
+    return bindings.flatMap((seat) => {
+        const roomId = seat.classroomId.toHexString();
+        const roomName = labels.get(roomId);
+        if (!seat.endpointId || roomName === undefined) return [];
+        return [{
+            machineId: seat.endpointId,
+            roomId,
+            seatId: seat._id.toHexString(),
+            label: `${roomName} · ${seat.sourceSeatId}`,
+            bindingRev: seat.revision,
+        }];
+    });
+}
+
 export async function runtimeSnapshot(
-    domainId: string, eventId: string, uid: number, single?: VigilSitting,
+    domainId: string, eventId: string, uid: number, singleOrScope?: VigilSitting | RuntimeLoadScope, extraScope?: RuntimeLoadScope,
 ): Promise<RuntimeSnapshot | null> {
+    const baseScope = normalizeRuntimeLoadScope(singleOrScope);
+    const { single, skipSeats, machineIds } = extraScope
+        ? { ...baseScope, ...extraScope, single: extraScope.single ?? baseScope.single }
+        : baseScope;
     const [event, actor] = await Promise.all([examEventService.get(domainId, oid(eventId)), UserModel.getById(domainId, uid)]);
     if (!event || event.type !== 'krypton' || !event.contestId || event.lifecycle === 'archived'
         || !actor || actor.isVirtual || !actor.hasPriv(PRIV.PRIV_USER_PROFILE)) return null;
@@ -110,7 +159,13 @@ export async function runtimeSnapshot(
     if (single && (!prepare || uid !== event.ownerUid || event.lifecycle !== 'scheduled')) return null;
     const now = new Date();
     const [seats, policy, window] = await Promise.all([
-        single ? scopedRuntimeSeat(db, event, single).then((seat) => (seat ? [seat] : [])) : runtimeSeats(event),
+        skipSeats
+            ? Promise.resolve([])
+            : single
+                ? scopedRuntimeSeat(db, event, single).then((seat) => (seat ? [seat] : []))
+                : machineIds
+                    ? scopedPreflightSeats(event, machineIds)
+                    : runtimeSeats(event),
         readiness.readPolicy({
             domainId, tid: event.contestId, schoolId: event.schoolId, eventId: event._id,
         }),
@@ -134,7 +189,7 @@ const runtime = new RuntimeRepository(db, runtimeSnapshot, runtimeOnVigil, async
             schoolId: oid(s.schoolId), tid: oid(s.tid),
         });
     });
-});
+}, (domain, eventId, work) => withExamEventBoundary(domain, oid(eventId), work));
 
 export class VigilActivitiesHandler extends Handler {
     async get() {
@@ -159,10 +214,9 @@ export class VigilRuntimeHandler extends Handler {
         const domainId = this.domain._id;
         const eventId = oid(params.eventId);
         const action = isRecord(body) && typeof body.action === 'string' ? body.action : '';
-        const work = () => runtime.run(domainId, eventId.toHexString(), this.user._id, body);
         try {
             const read = action === 'status' || action === 'current' || action === 'effective';
-            const result = await (read ? work() : withExamEventBoundary(domainId, eventId, work));
+            const result = await runtime.run(domainId, eventId.toHexString(), this.user._id, body);
             if (!read) {
                 await OplogModel.log(this, 'exam.runtime', {
                     eventId, action, operationId: result.operationId, state: result.state, revision: result.revision,

@@ -7,6 +7,7 @@ import moment from 'moment-timezone';
 import { ObjectId } from 'mongodb';
 import {
     assertSetCreateAllowed,
+    contestBufferEndAt,
     deadlineMode,
     effectiveProblemKind,
     formalSetEnd,
@@ -89,6 +90,9 @@ import {
     assertLegacySettingsPaper, competitionPaperRetryVersion, finishLegacyPaperRecalc, legacyPaperVersion, planLegacyPaperEdit, planLegacyScoreEdit,
 } from '../lib/legacy-paper-edit';
 import { rejectSetConfigError, setValidationError } from '../lib/set-config-error';
+import { effectiveLockoutWindow } from '../lib/contest-lockout';
+import { MAX_POST_EXAM_BUFFER_MINUTES } from '../lib/set-settings-edit';
+import { assertVigilMediaChange } from '../model/exam-readiness-store';
 import {
     allowsPostContestView,
     contestMembershipUsesContainerFace,
@@ -182,6 +186,10 @@ const logger = new Logger('contest-handler');
 
 function examControlModel() {
     return require('../model/exam-control') as typeof import('../model/exam-control');
+}
+
+function serviceDb() {
+    return (require('../service/db') as typeof import('../service/db')).default;
 }
 
 async function loadControlProjection(
@@ -2924,6 +2932,101 @@ export class ContestEditHandler extends Handler {
         else if (!vigilEnabled) entryMode = 'open';
         if (setConfig) rated = false;
 
+        // ── Krypton: Vigil anti-cheat normalization & pre-write validation ─────
+        if (!vigilEnabled) {
+            networkLockdownMode = false;
+            networkLockdownFailurePolicy = 'off';
+        } else if (!networkLockdownMode) {
+            networkLockdownFailurePolicy = 'off';
+        }
+
+        // Default lockout-window values when the editor leaves them blank
+        // (i.e., the param decoded to `null`). The 60/30 default mirrors
+        // §7.2 and the v1 migration backfill in krypton-vigilguard.
+        const beforeMin = clientLoginBlockBeforeMinutes ?? 60;
+        const afterMin = clientLoginBlockAfterMinutes ?? 30;
+        if (!Number.isSafeInteger(beforeMin) || beforeMin < 0 || beforeMin > MAX_POST_EXAM_BUFFER_MINUTES) {
+            throw new ValidationError('clientLoginBlockBeforeMinutes', null, localizedErrorText`开考前封锁时长必须是 0 到 ${MAX_POST_EXAM_BUFFER_MINUTES} 之间的整数分钟。`);
+        }
+        if (!Number.isSafeInteger(afterMin) || afterMin < 0 || afterMin > MAX_POST_EXAM_BUFFER_MINUTES) {
+            throw new ValidationError('clientLoginBlockAfterMinutes', null, localizedErrorText`考后封锁与缓冲时长必须是 0 到 ${MAX_POST_EXAM_BUFFER_MINUTES} 之间的整数分钟。`);
+        }
+        if (beginAt instanceof Date && Number.isFinite(beginAt.getTime())) {
+            const blockStart = new Date(beginAt.getTime() - beforeMin * 60_000);
+            if (Number.isNaN(blockStart.getTime())) {
+                throw new ValidationError('clientLoginBlockBeforeMinutes', null, localizedErrorText`开考前封锁时长超出有效时间范围。`);
+            }
+        }
+        if (endAt instanceof Date && Number.isFinite(endAt.getTime())) {
+            try {
+                contestBufferEndAt(endAt, {
+                    entryMode,
+                    clientLoginBlockAfterMinutes: afterMin,
+                    postExamBufferMinutes: this.tdoc?.postExamBufferMinutes,
+                });
+            } catch (error) {
+                if (error instanceof TypeError && (error.message === 'exam_control_time_invalid' || error.message === 'exam_control_buffer_invalid')) {
+                    throw new ValidationError('clientLoginBlockAfterMinutes', null, localizedErrorText`考后封锁与缓冲时长过大，已超出有效时间范围。`);
+                }
+                throw error;
+            }
+        }
+        if (
+            entryMode === 'client_required'
+            && beginAt instanceof Date && Number.isFinite(beginAt.getTime())
+            && endAt instanceof Date && Number.isFinite(endAt.getTime())
+            && beginAt < endAt
+        ) {
+            try {
+                effectiveLockoutWindow({
+                    beginAt,
+                    endAt,
+                    entryMode,
+                    clientLoginBlockBeforeMinutes: beforeMin,
+                    clientLoginBlockAfterMinutes: afterMin,
+                } as Tdoc);
+            } catch (error) {
+                if (error instanceof TypeError) {
+                    throw new ValidationError('clientLoginBlockAfterMinutes', null, localizedErrorText`封锁时间窗口超出有效时间范围。`);
+                }
+                throw error;
+            }
+        }
+
+        const shotMs = screenshotIntervalMs ?? 60000;
+        if (vigilEnabled && shotMs !== this.tdoc?.screenshotIntervalMs && (shotMs < 5000 || shotMs > 600000 || shotMs % 1000)) {
+            throw new ValidationError('screenshotIntervalMs', null, localizedErrorText`截图间隔必须是 5 到 600 秒之间的整秒值。`);
+        }
+        const jitterMs = screenshotJitterMs ?? 30000;
+        const networkHosts = parseStringList(networkWhitelistHosts);
+        const networkIps = parseStringList(networkWhitelistIps);
+        const networkPorts = parsePortList(networkWhitelistPorts);
+        const processWhitelist = parseStringList(vigilProcessWhitelist);
+        if (reviewProcessStarts && vigilEnabled) {
+            const names = new Set([...parseStringList(system.get('vigil.processWhitelistGlobal')), ...processWhitelist]);
+            if (!names.size || names.size > 256 || [...names].some((name) => name.length > 260)) {
+                throw new ValidationError('vigilProcessWhitelist', null, localizedErrorText`请填写待核程序白名单。合并全局配置后需要 1 至 256 个名称，每个最多 260 个字符。`);
+            }
+        }
+
+        // recordEnabled implies liveEnabled (cannot record without streaming).
+        // If admin set recordEnabled=true but liveEnabled=false, force liveEnabled.
+        if (recordEnabled && !liveEnabled) liveEnabled = true;
+        // When vigilEnabled=false, all media switches are moot.
+        if (!vigilEnabled) {
+            liveEnabled = false;
+            recordEnabled = false;
+            cameraEnabled = false;
+        }
+        if (!creatingContest && this.tdoc?.recordEnabled && (!vigilEnabled || !recordEnabled || !liveEnabled)) {
+            const readinessDb = (this.ctx as { db?: Parameters<typeof assertVigilMediaChange>[0] } | undefined)?.db ?? serviceDb();
+            await assertVigilMediaChange(readinessDb, authoritativeDomainId, tid, {
+                vigilEnabled,
+                liveEnabled,
+                recordEnabled,
+            });
+        }
+
         const editNow = new Date();
         if (!creatingContest && this.tdoc) {
             await examControlModel().latchContestFeedbackBeforeSettingsChange(authoritativeDomainId, this.tdoc.docId, this.tdoc, editNow);
@@ -3015,47 +3118,6 @@ export class ContestEditHandler extends Handler {
             }
             return tid;
         }, { autoHide, endAt });
-        // ── Krypton: Vigil anti-cheat normalization ─────
-        //
-        // Cross-field invariants (CLIENT_REQUIRED_CONTEST_DESIGN.md §5.1) for
-        // entryMode/vigilEnabled were already normalized above before persistence.
-        if (!vigilEnabled) {
-            networkLockdownMode = false;
-            networkLockdownFailurePolicy = 'off';
-        } else if (!networkLockdownMode) {
-            networkLockdownFailurePolicy = 'off';
-        }
-
-        // Default lockout-window values when the editor leaves them blank
-        // (i.e., the param decoded to `null`). The 60/30 default mirrors
-        // §7.2 and the v1 migration backfill in krypton-vigilguard.
-        const beforeMin = clientLoginBlockBeforeMinutes ?? 60;
-        const afterMin = clientLoginBlockAfterMinutes ?? 30;
-        const shotMs = screenshotIntervalMs ?? 60000;
-        if (vigilEnabled && shotMs !== this.tdoc?.screenshotIntervalMs && (shotMs < 5000 || shotMs > 600000 || shotMs % 1000)) {
-            throw new ValidationError('screenshotIntervalMs', null, localizedErrorText`截图间隔必须是 5 到 600 秒之间的整秒值。`);
-        }
-        const jitterMs = screenshotJitterMs ?? 30000;
-        const networkHosts = parseStringList(networkWhitelistHosts);
-        const networkIps = parseStringList(networkWhitelistIps);
-        const networkPorts = parsePortList(networkWhitelistPorts);
-        const processWhitelist = parseStringList(vigilProcessWhitelist);
-        if (reviewProcessStarts && vigilEnabled) {
-            const names = new Set([...parseStringList(system.get('vigil.processWhitelistGlobal')), ...processWhitelist]);
-            if (!names.size || names.size > 256 || [...names].some((name) => name.length > 260)) {
-                throw new ValidationError('vigilProcessWhitelist', null, localizedErrorText`请填写待核程序白名单。合并全局配置后需要 1 至 256 个名称，每个最多 260 个字符。`);
-            }
-        }
-
-        // recordEnabled implies liveEnabled (cannot record without streaming).
-        // If admin set recordEnabled=true but liveEnabled=false, force liveEnabled.
-        if (recordEnabled && !liveEnabled) liveEnabled = true;
-        // When vigilEnabled=false, all media switches are moot.
-        if (!vigilEnabled) {
-            liveEnabled = false;
-            recordEnabled = false;
-            cameraEnabled = false;
-        }
 
         const unsetExamPassScore = !setConfig && rule === 'exam' && nextExamPassScore === null && this.tdoc?.examPassScore != null;
         const unsetExamAttemptLimit = !setConfig && rule === 'exam' && nextExamAttemptLimit <= 1 && this.tdoc?.examAttemptLimit != null;

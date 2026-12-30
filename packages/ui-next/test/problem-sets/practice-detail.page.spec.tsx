@@ -341,6 +341,49 @@ describe('practice detail page', () => {
     expect(screen.getByRole('link', { name: '附件' })).toHaveAttribute('href', `/problem-sets/${TID}/file`);
   });
 
+  it('hides destructive delete action for collaborators with canManage=true and canDelete=false (#57:T07-D-09)', () => {
+    const collab = render(
+      <BootstrapProvider
+        bootstrap={{
+          ...bootstrap({ canManage: true }),
+          page: {
+            ...bootstrap({ canManage: true }).page,
+            data: {
+              ...(bootstrap({ canManage: true }).page.data as Record<string, unknown>),
+              canManage: true,
+              canDelete: false,
+            },
+          },
+        }}
+      >
+        <TrainingDetailPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('link', { name: '管理' })).toHaveAttribute('href', `/teach/practice/${TID}`);
+    expect(screen.queryByRole('button', { name: '删除' })).toBeNull();
+    collab.unmount();
+
+    render(
+      <BootstrapProvider
+        bootstrap={{
+          ...bootstrap({ canManage: true }),
+          page: {
+            ...bootstrap({ canManage: true }).page,
+            data: {
+              ...(bootstrap({ canManage: true }).page.data as Record<string, unknown>),
+              canManage: true,
+              canDelete: true,
+            },
+          },
+        }}
+      >
+        <TrainingDetailPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('link', { name: '管理' })).toHaveAttribute('href', `/teach/practice/${TID}`);
+    expect(screen.getByRole('button', { name: '删除' })).toBeVisible();
+  });
+
   it('disables the primary action when no stage can be entered', () => {
     renderDetail({
       nsdict: {

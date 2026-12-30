@@ -52,10 +52,10 @@ const courseVideoLocks = new Map<string, Promise<void>>();
 
 export async function withCourseVideoMutationBoundary<T>(
     domainId: string,
-    tid: ObjectId,
+    tid: ObjectId | string,
     work: () => Promise<T>,
 ): Promise<T> {
-    const key = `${domainId}:${tid.toHexString()}`;
+    const key = `${domainId}:${String(tid)}`;
     const prev = courseVideoLocks.get(key) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -74,18 +74,19 @@ export async function withCourseVideoMutationBoundary<T>(
     }
 }
 
-async function updateCourseDagWithoutUpsert<T>(
+export async function updateCourseFieldWithoutUpsert<K extends 'dag' | 'files', T>(
     handler: Handler,
     domainId: string,
     tid: ObjectId,
-    mutate: (latestTdoc: TrainingDoc) => { dag: TrainingDoc['dag']; result: T },
+    field: K,
+    mutate: (latestTdoc: TrainingDoc) => { value: TrainingDoc[K]; result: T },
 ): Promise<T> {
     return withCourseVideoMutationBoundary(domainId, tid, async () => {
         const maxAttempts = 3;
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
             const latestTdoc = await loadCourse(domainId, tid);
             await assertCanManage(handler, domainId, latestTdoc);
-            const { dag: nextDag, result } = mutate(latestTdoc);
+            const { value: nextValue, result } = mutate(latestTdoc);
             const filter: Record<string, unknown> = {
                 _id: latestTdoc._id,
                 domainId,
@@ -93,14 +94,15 @@ async function updateCourseDagWithoutUpsert<T>(
                 docId: tid,
                 kind: 'course',
             };
-            if (latestTdoc.dag === undefined) {
-                filter.$or = [{ dag: { $exists: false } }, { dag: null }];
+            const currentValue = latestTdoc[field];
+            if (currentValue === undefined) {
+                filter.$or = [{ [field]: { $exists: false } }, { [field]: null }];
             } else {
-                filter.dag = latestTdoc.dag;
+                filter[field] = currentValue;
             }
             const writeResult = await document.coll.updateOne(
                 filter as any,
-                { $set: { dag: nextDag } },
+                { $set: { [field]: nextValue } },
                 { upsert: false },
             );
             if (writeResult.matchedCount === 1) {
@@ -114,14 +116,27 @@ async function updateCourseDagWithoutUpsert<T>(
                 throw new TrainingNotFoundError(domainId, tid);
             }
             logger.warn(
-                'Course video dag CAS retry domain=%s tid=%s attempt=%d/%d',
+                'Course %s CAS retry domain=%s tid=%s attempt=%d/%d',
+                field,
                 domainId,
                 tid,
                 attempt,
                 maxAttempts,
             );
         }
-        throw new ValidationError('dag', null, localizedErrorText`课程章节已被同时修改，请重试`);
+        throw new ValidationError(field, null, localizedErrorText`课程章节已被同时修改，请重试`);
+    });
+}
+
+async function updateCourseDagWithoutUpsert<T>(
+    handler: Handler,
+    domainId: string,
+    tid: ObjectId,
+    mutate: (latestTdoc: TrainingDoc) => { dag: TrainingDoc['dag']; result: T },
+): Promise<T> {
+    return updateCourseFieldWithoutUpsert(handler, domainId, tid, 'dag', (latestTdoc) => {
+        const { dag, result } = mutate(latestTdoc);
+        return { value: dag, result };
     });
 }
 

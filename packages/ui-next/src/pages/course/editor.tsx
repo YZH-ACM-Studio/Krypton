@@ -312,6 +312,8 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
   const course = data.tdoc;
   const title = course?.title ?? '';
   const [chapters, setChapters] = useState<ChapterDraft[]>(() => editorChapters(data.chapters));
+  const chaptersRef = useRef<ChapterDraft[]>(chapters);
+  chaptersRef.current = chapters;
   const [groupIds, setGroupIds] = useState(() => new Set((course?.courseGroupIds || []).map(String)));
   const [tab, setTab] = useState<CourseTab>(panelTab);
   const [dirty, setDirty] = useState(false);
@@ -363,6 +365,7 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
   const replaceChapters = useCallback(
     (next: ChapterDraft[]) => {
       if (next.length === 0) throw new TypeError('课程至少保留一章');
+      chaptersRef.current = next;
       setChapters(next);
       markDirty();
     },
@@ -371,13 +374,19 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
 
   const syncServerChapters = useCallback((next: ChapterDraft[]) => {
     if (next.length === 0) return;
+    chaptersRef.current = next;
     setChapters(next);
   }, []);
 
   const replaceChapter = useCallback(
     (next: ChapterDraft) => {
-      setChapters((current) => current.map((chapter) => (chapter._id === next._id ? next : chapter)));
-      markDirty();
+      const previous = chaptersRef.current.find((chapter) => chapter._id === next._id);
+      const nextList = chaptersRef.current.map((chapter) => (chapter._id === next._id ? next : chapter));
+      chaptersRef.current = nextList;
+      setChapters(nextList);
+      if (!previous || !isServerMediaOnlyChapterPatch(previous, next)) {
+        markDirty();
+      }
     },
     [markDirty],
   );
@@ -613,6 +622,15 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
         </SheetContent>
       </Sheet>
     </Page>
+  );
+}
+
+function isServerMediaOnlyChapterPatch(previous: ChapterDraft, next: ChapterDraft): boolean {
+  if (chaptersJson([previous]) !== chaptersJson([next])) return false;
+  return (
+    previous.files !== next.files
+    || previous.videos !== next.videos
+    || previous.sections.some((section, index) => section.videos !== next.sections[index]?.videos)
   );
 }
 

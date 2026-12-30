@@ -27,6 +27,7 @@ interface RedemptionBatch {
   targetKind?: string;
   targetId?: string;
   stageId?: number;
+  allowedGroupIds?: string[];
   firstRedeemedAt?: string | null;
   createdAt?: string;
   stats?: { total?: number; active?: number; disabled?: number; used?: number; remaining?: number };
@@ -83,6 +84,12 @@ export function RedemptionCodeManagePage() {
   const bs = useBootstrap();
   const data = bs.page.data as RedemptionManageData;
   const [targetKind, setTargetKind] = useState('problem_set');
+  const [kind, setKind] = useState('single');
+  const [maxUses, setMaxUses] = useState('1');
+  const [count, setCount] = useState('1');
+  const [manualCodes, setManualCodes] = useState('');
+  const maxUsesLocked = kind === 'single';
+  const countLocked = kind === 'limited' && manualCodes.trim() === '';
   const lookupUid = typeof data.lookupUid === 'number' && Number.isSafeInteger(data.lookupUid) && data.lookupUid > 0 ? data.lookupUid : 0;
   const entitlements = parseActiveEntitlements(data.entitlements);
   const [revokeUid, setRevokeUid] = useState(lookupUid ? String(lookupUid) : '');
@@ -163,7 +170,8 @@ export function RedemptionCodeManagePage() {
             <SimpleSelect
               id="redemption-kind"
               name="kind"
-              defaultValue="single"
+              value={kind}
+              onValueChange={setKind}
               options={[
                 { value: 'single', label: '单次码' },
                 { value: 'limited', label: '限量通用码' },
@@ -171,16 +179,40 @@ export function RedemptionCodeManagePage() {
             />
           </FormField>
           <FormField label="每码次数上限" htmlFor="redemption-max-uses">
-            <Input id="redemption-max-uses" name="maxUses" defaultValue="1" />
+            <>
+              <Input
+                id="redemption-max-uses"
+                name={maxUsesLocked ? undefined : 'maxUses'}
+                value={maxUsesLocked ? '1' : maxUses}
+                onChange={(event) => setMaxUses(event.target.value)}
+                disabled={maxUsesLocked}
+              />
+              {maxUsesLocked ? <input type="hidden" name="maxUses" value="1" /> : null}
+            </>
           </FormField>
           <FormField label="有效期" htmlFor="redemption-expires">
             <Input id="redemption-expires" name="expiresAt" placeholder="ISO 时间，可空" />
           </FormField>
           <FormField label="自动生成数量" htmlFor="redemption-count">
-            <Input id="redemption-count" name="count" defaultValue="1" />
+            <>
+              <Input
+                id="redemption-count"
+                name={countLocked ? undefined : 'count'}
+                value={countLocked ? '1' : count}
+                onChange={(event) => setCount(event.target.value)}
+                disabled={countLocked}
+              />
+              {countLocked ? <input type="hidden" name="count" value="1" /> : null}
+            </>
           </FormField>
           <FormField label="手工码（每行一个，可空）" htmlFor="redemption-manual" className="md:col-span-2">
-            <Textarea id="redemption-manual" name="manualCodes" rows={4} />
+            <Textarea
+              id="redemption-manual"
+              name="manualCodes"
+              rows={4}
+              value={manualCodes}
+              onChange={(event) => setManualCodes(event.target.value)}
+            />
           </FormField>
           <div>
             <Button type="submit" variant="primary">创建并显示明文</Button>
@@ -319,6 +351,7 @@ export function RedemptionCodeManagePage() {
 function BatchRow({ batch }: { batch: RedemptionBatch }) {
   const frozen = !!batch.firstRedeemedAt;
   const [open, setOpen] = useState(false);
+  const [editTargetKind, setEditTargetKind] = useState(batch.targetKind || 'problem_set');
   const summary = useMemo(
     () => `${batch.targetKind || ''} ${batch.targetId || ''} 阶段 ${batch.stageId ?? 0}${frozen ? ' · 已冻结目标' : ''}`,
     [batch, frozen],
@@ -353,13 +386,36 @@ function BatchRow({ batch }: { batch: RedemptionBatch }) {
           {frozen ? null : (
             <>
               <FormField label="目标类型" htmlFor={`redemption-batch-kind-${batchId}`}>
-                <Input id={`redemption-batch-kind-${batchId}`} name="targetKind" defaultValue={batch.targetKind || 'problem_set'} />
+                <SimpleSelect
+                  id={`redemption-batch-kind-${batchId}`}
+                  name="targetKind"
+                  value={editTargetKind}
+                  onValueChange={setEditTargetKind}
+                  options={[
+                    { value: 'problem_set', label: '整集' },
+                    { value: 'problem_set_stage', label: '题集阶段' },
+                    { value: 'course', label: '课程' },
+                  ]}
+                />
               </FormField>
               <FormField label="目标 ID" htmlFor={`redemption-batch-target-${batchId}`}>
                 <Input id={`redemption-batch-target-${batchId}`} name="targetId" defaultValue={String(batch.targetId || '')} />
               </FormField>
+              {editTargetKind === 'problem_set_stage' ? (
+                <FormField label="阶段 ID" htmlFor={`redemption-batch-stage-${batchId}`}>
+                  <Input
+                    id={`redemption-batch-stage-${batchId}`}
+                    name="stageId"
+                    defaultValue={String(batch.stageId && batch.stageId > 0 ? batch.stageId : 1)}
+                  />
+                </FormField>
+              ) : null}
               <FormField label="允许用户组" htmlFor={`redemption-batch-groups-${batchId}`} className="md:col-span-2">
-                <Input id={`redemption-batch-groups-${batchId}`} name="allowedGroupIds" />
+                <Input
+                  id={`redemption-batch-groups-${batchId}`}
+                  name="allowedGroupIds"
+                  defaultValue={Array.isArray(batch.allowedGroupIds) ? batch.allowedGroupIds.join(',') : ''}
+                />
               </FormField>
             </>
           )}

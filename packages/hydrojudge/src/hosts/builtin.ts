@@ -1,5 +1,6 @@
 // Hydro Integration
 
+import { randomUUID } from 'node:crypto';
 import path from 'path';
 import { fs } from '@hydrooj/utils';
 import * as sysinfo from '@hydrooj/utils/lib/sysinfo';
@@ -33,7 +34,7 @@ export const session: Omit<Session, 'getReporter'> = {
     async fetchFile(namespace, files) {
         if (namespace === null) {
             const name = Object.keys(files)[0].split('#')[0];
-            const target = path.join(getConfig('tmp_dir'), name.replace(/\//g, '_'));
+            const target = path.join(getConfig('tmp_dir'), `${randomUUID()}_${name.replace(/\//g, '_')}`);
             await StorageModel.get(`submission/${name}`, target);
             return target as any;
         }
@@ -69,7 +70,8 @@ export async function apply(ctx: HydroContext) {
     }
     await fs.ensureDir(getConfig('tmp_dir'));
     const info = await sysinfo.get();
-    const handle = async (t) => {
+    const ridChains = new Map<string, Promise<void>>();
+    const runTask = async (t: any) => {
         const rdoc = await RecordModel.get(t.domainId, t.rid);
         if (!rdoc) {
             logger.debug('Record not found: %o', t);
@@ -92,36 +94,75 @@ export async function apply(ctx: HydroContext) {
             throw error;
         }
     };
+    const handle = async (t: any) => {
+        const ridKey = t?.rid !== undefined && t?.rid !== null ? String(t.rid) : '';
+        if (!ridKey) {
+            await runTask(t);
+            return;
+        }
+        const prev = ridChains.get(ridKey) ?? Promise.resolve();
+        const next = prev.catch(() => undefined).then(() => runTask(t));
+        const settled = next.catch(() => undefined);
+        ridChains.set(ridKey, settled);
+        try {
+            await next;
+        } finally {
+            if (ridChains.get(ridKey) === settled) ridChains.delete(ridKey);
+        }
+    };
     const parallelism = Math.max(1, getConfig('parallelism') || 1);
-    async function collectInfo() {
-        const coll = db.collection('status');
-        const [compilers, size] = await Promise.all([compilerVersions(langs), stackSize()]);
-        await coll.updateOne({ mid: info.mid, type: 'server' }, { $set: { compilers, stackSize: size } }, { upsert: true });
+    let disposed = false;
+    let collectingInfo: Promise<void> | null = null;
+    let collectInfoPending = false;
+    async function collectInfo(): Promise<void> {
+        if (disposed) return;
+        if (collectingInfo) {
+            collectInfoPending = true;
+            return collectingInfo;
+        }
+        collectingInfo = (async () => {
+            do {
+                collectInfoPending = false;
+                if (disposed) return;
+                try {
+                    const coll = db.collection('status');
+                    const [compilers, size] = await Promise.all([compilerVersions(langs), stackSize()]);
+                    if (disposed) return;
+                    await coll.updateOne({ mid: info.mid, type: 'server' }, { $set: { compilers, stackSize: size } }, { upsert: true });
+                } catch (error) {
+                    logger.error('Failed to collect judge info: %o', error);
+                }
+            } while (collectInfoPending && !disposed);
+        })().finally(() => {
+            collectingInfo = null;
+        });
+        return collectingInfo;
     }
     ctx.effect(() => {
+        disposed = false;
         const taskConsumer = TaskModel.consume({ type: 'judge' }, handle, false, parallelism);
-        collectInfo();
+        void collectInfo();
         const disposeSettingListener = ctx.on('system/setting', (args?: Record<string, any>) => {
             if (!args || typeof args !== 'object') return;
             if (Object.hasOwn(args, 'hydrooj.langs')) {
-                collectInfo();
+                void collectInfo();
             }
         });
         const disposeConfigListener = typeof onConfigChange === 'function'
             ? onConfigChange(() => {
                 taskConsumer.setConcurrency?.(Math.max(1, getConfig('parallelism') || 1));
-                collectInfo();
+                void collectInfo();
             })
             : undefined;
         return () => {
-            taskConsumer.destroy();
+            disposed = true;
+            taskConsumer?.destroy?.();
             disposeSettingListener();
             disposeConfigListener?.();
         };
     });
     ctx.effect(() => {
         const generateConsumer = TaskModel.consume({ type: 'generate' }, handle, false);
-        return () => generateConsumer.destroy();
+        return () => generateConsumer?.destroy?.();
     });
-    collectInfo();
 }

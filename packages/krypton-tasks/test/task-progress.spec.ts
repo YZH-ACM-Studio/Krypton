@@ -13,6 +13,8 @@ const userBindModel = {
     findStudentsByStudentId: async (_domain: string, id: string) => id === 'S1' ? [student] : [],
     getStudent: async (_domain: string, id: ObjectId) => student._id.equals(id) ? student : null,
     getUserGroup: async () => ({ name: '竞赛组' }),
+    listSchools: async () => [],
+    listUserGroups: async () => [],
     findStudentsByUserIds: async () => ({ [uid]: student }),
 };
 
@@ -47,12 +49,42 @@ before(async () => {
     const db = client.db('task_progress');
     const Module = require('node:module');
     const original = Module._load;
+    const ContestNotFoundError = class extends Error {};
     const hydro = {
         ...require('@hydrooj/framework'),
         ...require('@hydrooj/common'),
         db,
         ObjectId,
-        DocumentModel: { TYPE_CONTEST: 30, collStatus: db.collection('contest_status') },
+        ContestNotFoundError,
+        ContestModel: {
+            RULES: {
+                oi: {
+                    statusSort: { score: -1 },
+                    stat: (_tdoc: unknown, journal: Array<{ score?: number }>) => ({
+                        score: journal.length ? (journal[journal.length - 1].score ?? 0) : 0,
+                    }),
+                },
+            },
+            async get(targetDomain: string, docId: ObjectId) {
+                const doc = await db.collection('document').findOne({ domainId: targetDomain, docType: 30, docId });
+                if (!doc) throw new ContestNotFoundError('contest not found');
+                return doc;
+            },
+        },
+        ProblemModel: {
+            assertProblemAclDomain: () => undefined,
+        },
+        TrainingModel: require('../../hydrooj/src/lib/training-kind'),
+        listCanonicalProblemTagOptions: async () => [],
+        listAttachableGroups: async () => [],
+        describeGroupRefs: async () => [],
+        DocumentModel: {
+            TYPE_PROBLEM: 10,
+            TYPE_CONTEST: 30,
+            TYPE_TRAINING: 40,
+            coll: db.collection('document'),
+            collStatus: db.collection('contest_status'),
+        },
         UserModel: { getList: async () => ({ [uid]: { uname: 'tester' } }) },
         Handler: class {
             response = {};
@@ -96,6 +128,7 @@ beforeEach(async () => {
 
 function handler(route: string, userId = uid, admin = false) {
     const instance = new routes[route]();
+    instance.domain = { _id: domainId };
     instance.user = { _id: userId, uname: 'tester', hasPerm: () => admin, hasPriv: () => admin };
     return instance;
 }
@@ -312,4 +345,281 @@ it('reports invalidation failures with the event, domain, user and record', asyn
     const rid = new ObjectId();
     await assert.rejects(async () => events['record/judge']({ domainId, uid, _id: rid }), failure);
     assert.deepEqual(log.mock.calls[0].arguments.slice(1), [{ event: 'record/judge', domainId, uid, rid }, failure]);
+});
+
+it('evaluates exam_finalized by paperFinalizedAt / setRoundClosedAt instead of journal length and ranks setConfig contests cleanly', async () => {
+    const { createDraftConfig } = require('@hydrooj/common');
+    const docsColl = client.db('task_progress').collection('document');
+    const statusColl = client.db('task_progress').collection('contest_status');
+
+    const legacyExamId = new ObjectId();
+    const setExamId = new ObjectId();
+    const setContestId = new ObjectId();
+
+    const setExamCfg = createDraftConfig('exam');
+    setExamCfg.publication = 'published';
+    const setContestAcmCfg = createDraftConfig('contest');
+    setContestAcmCfg.publication = 'published';
+    setContestAcmCfg.settings.codePolicy = 'acm';
+
+    await docsColl.insertMany([
+        { _id: new ObjectId(), domainId, docType: 30, docId: legacyExamId, title: '传统期中考试', rule: 'exam' },
+        { _id: new ObjectId(), domainId, docType: 30, docId: setExamId, title: '新题集考试', rule: 'exam', setConfig: setExamCfg },
+        { _id: new ObjectId(), domainId, docType: 30, docId: setContestId, title: '新题集竞赛', rule: 'contest', setConfig: setContestAcmCfg },
+    ]);
+
+    const tLegacy = await task({
+        title: 'Legacy Exam Task',
+        graph: {
+            nodes: [
+                { id: 's', type: 'start', position: { x: 0, y: 0 } },
+                { id: 'ex', type: 'task', position: { x: 0, y: 1 }, presetId: 'exam_finalized', params: { contestId: legacyExamId } },
+                { id: 'e', type: 'end', position: { x: 0, y: 2 } },
+            ],
+            edges: [{ id: 'a', from: 's', to: 'ex' }, { id: 'b', from: 'ex', to: 'e' }],
+        },
+    });
+    const tSetExam = await task({
+        title: 'SetConfig Exam Task',
+        graph: {
+            nodes: [
+                { id: 's', type: 'start', position: { x: 0, y: 0 } },
+                { id: 'ex', type: 'task', position: { x: 0, y: 1 }, presetId: 'exam_finalized', params: { contestId: setExamId } },
+                { id: 'e', type: 'end', position: { x: 0, y: 2 } },
+            ],
+            edges: [{ id: 'a', from: 's', to: 'ex' }, { id: 'b', from: 'ex', to: 'e' }],
+        },
+    });
+    const tSetRank = await task({
+        title: 'SetConfig Contest Rank Task',
+        graph: {
+            nodes: [
+                { id: 's', type: 'start', position: { x: 0, y: 0 } },
+                { id: 'rk', type: 'task', position: { x: 0, y: 1 }, presetId: 'contest_rank_top_n', params: { contestId: setContestId, topN: 1 } },
+                { id: 'e', type: 'end', position: { x: 0, y: 2 } },
+            ],
+            edges: [{ id: 'a', from: 's', to: 'rk' }, { id: 'b', from: 'rk', to: 'e' }],
+        },
+    });
+
+    await model.assignTask(domainId, tLegacy, uid, 1);
+    await model.assignTask(domainId, tSetExam, uid, 1);
+    await model.assignTask(domainId, tSetRank, uid, 1);
+
+    // 1. In-progress legacy exam with journal entry but NO paperFinalizedAt must NOT complete.
+    //    Open setConfig exam round without setRoundClosedAt must NOT complete.
+    //    Unranked participant (uid 99) has higher score than uid, so uid must rank #1!
+    await statusColl.insertMany([
+        { domainId, docType: 30, docId: legacyExamId, uid, attend: 1, journal: [{ pid: 1, rid: new ObjectId() }] },
+        { domainId, docType: 30, docId: setExamId, uid, attend: 1, setRoundId: new ObjectId(), journal: [{ pid: 1, rid: new ObjectId() }] },
+        { domainId, docType: 30, docId: setContestId, uid: 99, attend: 1, unrank: true, score: 4, accept: 4, time: 10 },
+        { domainId, docType: 30, docId: setContestId, uid, attend: 1, score: 3, accept: 3, time: 200 },
+        { domainId, docType: 30, docId: setContestId, uid: uid + 1, attend: 1, score: 3, accept: 3, time: 300 },
+    ]);
+
+    const mine = handler('tasks_my');
+    await mine.get({ domainId });
+    const byTaskId = new Map<string, TaskAssignmentDoc>();
+    for (const a of mine.response.body.assignments as TaskAssignmentDoc[]) {
+        byTaskId.set(String(a.taskId), a);
+    }
+
+    assert.equal(byTaskId.get(String(tLegacy))?.progress.ex.completed, false, 'unfinalized legacy exam with journal must stay incomplete');
+    assert.equal(byTaskId.get(String(tSetExam))?.progress.ex.completed, false, 'open setConfig exam round must stay incomplete');
+    assert.equal(byTaskId.get(String(tSetRank))?.progress.rk.completed, true, 'uid should be rank #1 ignoring unrank participant without throwing');
+
+    // 2. Finalize blank legacy exam with paperFinalizedAt, and close setConfig exam round with setRoundClosedAt (empty journal)
+    await statusColl.updateOne(
+        { domainId, docType: 30, docId: legacyExamId, uid },
+        { $set: { journal: [], paperFinalizedAt: new Date() } },
+    );
+    await statusColl.updateOne(
+        { domainId, docType: 30, docId: setExamId, uid },
+        { $set: { journal: [], setRoundClosedAt: new Date() } },
+    );
+
+    const statsLegacy = handler('admin_tasks_stats', 1, true);
+    await statsLegacy.get({ domainId }, tLegacy);
+    assert.equal(statsLegacy.response.body.assignments[0].progress.ex.completed, true, 'blank finalized legacy exam must pass');
+
+    const statsSetExam = handler('admin_tasks_stats', 1, true);
+    await statsSetExam.get({ domainId }, tSetExam);
+    assert.equal(statsSetExam.response.body.assignments[0].progress.ex.completed, true, 'closed setConfig exam round must pass');
+});
+
+it('computes training_progress dynamically for ordinary and integrity sets, excludes courses, and filters AdminTasksEditHandler.get', async () => {
+    const { createDraftConfig } = require('@hydrooj/common');
+    const docsColl = client.db('task_progress').collection('document');
+    const statusColl = client.db('task_progress').collection('contest_status');
+    const integrityColl = client.db('task_progress').collection('practice.integrityRevisions');
+    const completionColl = client.db('task_progress').collection('practice.contextualCompletions');
+
+    const ordinarySetId = new ObjectId();
+    const integritySetId = new ObjectId();
+    const courseId = new ObjectId();
+    const hwSetId = new ObjectId();
+    const examSetId = new ObjectId();
+    const legacyHwId = new ObjectId();
+
+    const hwCfg = createDraftConfig('homework');
+    const examCfg = createDraftConfig('exam');
+
+    await docsColl.insertMany([
+        {
+            _id: new ObjectId(),
+            domainId,
+            docType: 40,
+            docId: ordinarySetId,
+            title: '基础题单',
+            kind: 'problem_set',
+            dag: [
+                { _id: 1, title: '阶段一', pids: [1001, 1002], requireNids: [] },
+                { _id: 2, title: '阶段二', pids: [1003], requireNids: [1] },
+            ],
+        },
+        {
+            _id: new ObjectId(),
+            domainId,
+            docType: 40,
+            docId: integritySetId,
+            title: '真实性题单',
+            kind: 'problem_set',
+            dag: [{ _id: 1, title: '唯一阶段', pids: [2001], requireNids: [] }],
+        },
+        {
+            _id: new ObjectId(),
+            domainId,
+            docType: 40,
+            docId: courseId,
+            title: '不应出现的课程',
+            kind: 'course',
+            dag: [{ _id: 1, title: '第一章', pids: [1001], requireNids: [] }],
+        },
+        { _id: new ObjectId(), domainId, docType: 30, docId: hwSetId, title: '题集作业', rule: 'contest', setConfig: hwCfg },
+        { _id: new ObjectId(), domainId, docType: 30, docId: examSetId, title: '题集考试', rule: 'homework', setConfig: examCfg },
+        { _id: new ObjectId(), domainId, docType: 30, docId: legacyHwId, title: '旧版作业', rule: 'homework' },
+    ]);
+
+    const tOrdinary = await task({
+        title: 'Ordinary ProblemSet',
+        graph: {
+            nodes: [
+                { id: 's', type: 'start', position: { x: 0, y: 0 } },
+                { id: 'tr', type: 'task', position: { x: 0, y: 1 }, presetId: 'training_progress', params: { trainingId: ordinarySetId, stages: 1 } },
+                { id: 'e', type: 'end', position: { x: 0, y: 2 } },
+            ],
+            edges: [{ id: 'a', from: 's', to: 'tr' }, { id: 'b', from: 'tr', to: 'e' }],
+        },
+    });
+    const tIntegrity = await task({
+        title: 'Integrity ProblemSet',
+        graph: {
+            nodes: [
+                { id: 's', type: 'start', position: { x: 0, y: 0 } },
+                { id: 'tr', type: 'task', position: { x: 0, y: 1 }, presetId: 'training_progress', params: { trainingId: integritySetId, stages: 1 } },
+                { id: 'e', type: 'end', position: { x: 0, y: 2 } },
+            ],
+            edges: [{ id: 'a', from: 's', to: 'tr' }, { id: 'b', from: 'tr', to: 'e' }],
+        },
+    });
+    const tCourse = await task({
+        title: 'Course Rejected',
+        graph: {
+            nodes: [
+                { id: 's', type: 'start', position: { x: 0, y: 0 } },
+                { id: 'tr', type: 'task', position: { x: 0, y: 1 }, presetId: 'training_progress', params: { trainingId: courseId, stages: 1 } },
+                { id: 'e', type: 'end', position: { x: 0, y: 2 } },
+            ],
+            edges: [{ id: 'a', from: 's', to: 'tr' }, { id: 'b', from: 'tr', to: 'e' }],
+        },
+    });
+
+    await model.assignTask(domainId, tOrdinary, uid, 1);
+    await model.assignTask(domainId, tIntegrity, uid, 1);
+    await model.assignTask(domainId, tCourse, uid, 1);
+
+    // Enrolled (no tsdoc.done field!), AC'd stage-1 problems [1001, 1002] AND raw AC on [2001]
+    await statusColl.insertMany([
+        { domainId, docType: 40, docId: ordinarySetId, uid, enroll: 1 },
+        { domainId, docType: 40, docId: integritySetId, uid, enroll: 1 },
+        { domainId, docType: 40, docId: courseId, uid, enroll: 1 },
+        { domainId, docType: 10, docId: 1001, uid, status: STATUS.STATUS_ACCEPTED },
+        { domainId, docType: 10, docId: 1002, uid, status: STATUS.STATUS_ACCEPTED },
+        { domainId, docType: 10, docId: 2001, uid, status: STATUS.STATUS_ACCEPTED },
+    ]);
+    await integrityColl.insertOne({
+        _id: new ObjectId(),
+        domainId,
+        containerKind: 'problemSet',
+        containerId: integritySetId,
+        revision: 1,
+        state: 'published',
+    });
+
+    const sOrd = handler('admin_tasks_stats', 1, true);
+    await sOrd.get({ domainId }, tOrdinary);
+    assert.equal(sOrd.response.body.assignments[0].progress.tr.current, 1);
+    assert.equal(sOrd.response.body.assignments[0].progress.tr.completed, true);
+
+    const sInt = handler('admin_tasks_stats', 1, true);
+    await sInt.get({ domainId }, tIntegrity);
+    assert.equal(sInt.response.body.assignments[0].progress.tr.completed, false, 'integrity set ignores raw TYPE_PROBLEM AC');
+
+    await completionColl.insertOne({
+        _id: new ObjectId(),
+        domainId,
+        uid,
+        containerKind: 'problemSet',
+        containerId: integritySetId,
+        scopeKind: 'stage',
+        scopeId: 1,
+        pid: 2001,
+    });
+    await model.markUserAssignmentsStale(domainId, uid);
+    const sIntDone = handler('admin_tasks_stats', 1, true);
+    await sIntDone.get({ domainId }, tIntegrity);
+    assert.equal(sIntDone.response.body.assignments[0].progress.tr.completed, true, 'contextual completion completes integrity stage');
+
+    const sCourse = handler('admin_tasks_stats', 1, true);
+    await sCourse.get({ domainId }, tCourse);
+    assert.equal(sCourse.response.body.assignments[0].progress.tr.completed, false);
+    assert.equal(sCourse.response.body.assignments[0].progress.tr.details, 'Training 不存在');
+
+    const edit = handler('admin_tasks_edit', 1, true);
+    await edit.get({ domainId });
+    assert.deepEqual(
+        edit.response.body.trainings.map((t: any) => t.title).sort(),
+        ['基础题单', '真实性题单'],
+    );
+    assert.deepEqual(
+        edit.response.body.homeworks.map((h: any) => h.title).sort(),
+        ['旧版作业', '题集作业'],
+    );
+});
+
+it('filters AdminTasksStatsHandler CSV export by validated status query param', async () => {
+    const tid = await task({ title: 'Stats CSV Filter', admissionMode: 'quota', quota: 2 });
+    const aPending = await model.assignTask(domainId, tid, uid, 1);
+    const aQualified = await model.assignTask(domainId, tid, uid + 1, 1);
+    const aAdmitted = await model.assignTask(domainId, tid, uid + 2, 1);
+    await collections.assignmentsColl.updateOne({ _id: aPending }, { $set: { status: 'pending', progressUpdatedAt: new Date() } });
+    await collections.assignmentsColl.updateOne({ _id: aQualified }, { $set: { status: 'qualified', progressUpdatedAt: new Date() } });
+    await collections.assignmentsColl.updateOne({ _id: aAdmitted }, { $set: { status: 'admitted', progressUpdatedAt: new Date() } });
+
+    const statsAdmitted = handler('admin_tasks_stats', 1, true);
+    await statsAdmitted.get({ domainId }, tid, 'csv', 'admitted');
+    assert.equal(statsAdmitted.response.body.includes(`"${uid + 2}"`), true);
+    assert.equal(statsAdmitted.response.body.includes(`"${uid + 1}"`), false);
+    assert.equal(statsAdmitted.response.body.includes(`"${uid}"`), false);
+
+    const statsQualified = handler('admin_tasks_stats', 1, true);
+    await statsQualified.get({ domainId }, tid, 'csv', 'qualified');
+    assert.equal(statsQualified.response.body.includes(`"${uid + 1}"`), true);
+    assert.equal(statsQualified.response.body.includes(`"${uid + 2}"`), false);
+
+    const statsInvalid = handler('admin_tasks_stats', 1, true);
+    await assert.rejects(
+        () => statsInvalid.get({ domainId }, tid, 'csv', 'bogus'),
+        (err: any) => err?.name === 'ValidationError',
+    );
 });

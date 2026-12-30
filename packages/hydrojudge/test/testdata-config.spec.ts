@@ -23,3 +23,26 @@ it('judges the sole case-insensitive YAML config and rejects ambiguity', async (
     await writeFile(join(folder, 'config.yaml'), 'time: 1s\n');
     await rejects(run, FormatError);
 });
+
+it('prevents problem config.yaml detail from loosening stricter task or session detail suppression (#51:T04-A-02)', async (t) => {
+    const previous = global.Hydro;
+    (global as any).Hydro = {};
+    t.after(() => { global.Hydro = previous; });
+    const readCases = require('../src/cases').default as typeof import('../src/cases').default;
+    const folder = await mkdtemp(join(tmpdir(), 'judge-detail-'));
+    t.after(() => rm(folder, { recursive: true, force: true }));
+    await writeFile(join(folder, '1.in'), '1');
+    await writeFile(join(folder, '1.out'), '1');
+
+    for (const yamlDetail of ['full', 'true']) {
+        await writeFile(join(folder, 'config.yaml'), `time: 1s\ndetail: ${yamlDetail}\ncases: [{ input: 1.in, output: 1.out }]\n`);
+        const caseOnly = await readCases(folder, { detail: false }, { key: '', next() {}, isSelfSubmission: false, trusted: true, lang: 'cpp' });
+        strictEqual(caseOnly.detail, 'case', `detail=${yamlDetail} must not widen cfg.detail=false`);
+        const noneOnly = await readCases(folder, { detail: 'none' }, { key: '', next() {}, isSelfSubmission: false, trusted: true, lang: 'cpp' });
+        strictEqual(noneOnly.detail, 'none', `detail=${yamlDetail} must not widen cfg.detail='none'`);
+    }
+
+    await writeFile(join(folder, 'config.yaml'), 'time: 1s\ndetail: none\ncases: [{ input: 1.in, output: 1.out }]\n');
+    const narrowed = await readCases(folder, { detail: 'full' }, { key: '', next() {}, isSelfSubmission: false, trusted: true, lang: 'cpp' });
+    strictEqual(narrowed.detail, 'none', 'problem YAML detail: none may still tighten cfg.detail=full');
+});

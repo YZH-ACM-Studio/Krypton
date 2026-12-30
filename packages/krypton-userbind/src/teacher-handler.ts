@@ -33,8 +33,15 @@ function parseToggleBoolean(value: unknown, field: string): boolean {
 }
 
 function actorOf(handler: Handler): StaffScopeActor {
-    const user = handler.user as { _id: number; parentSchoolId?: ObjectId[] };
-    return { _id: user._id, parentSchoolId: user.parentSchoolId };
+    const user = handler.user as { _id: number; parentSchoolId?: ObjectId[]; _udoc?: { parentSchoolId?: unknown } };
+    return {
+        _id: user._id,
+        ...(Array.isArray(user.parentSchoolId)
+            ? { parentSchoolId: user.parentSchoolId }
+            : user._udoc
+              ? { _udoc: user._udoc }
+              : {}),
+    };
 }
 
 function recordObjectIds(domainId: string, uid: number, stage: string, field: string, raw: string[]): ObjectId[] {

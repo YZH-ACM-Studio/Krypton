@@ -154,6 +154,17 @@ class RedemptionManageHandler extends Handler {
         maxUses?: number,
     ) {
         const domainId = String(this.domain?._id);
+        const body = this.request?.body as Record<string, unknown> | undefined;
+        let effectiveAllowedGroupIds = allowedGroupIds;
+        if (effectiveAllowedGroupIds === undefined && body && Object.hasOwn(body, 'allowedGroupIds')) {
+            const rawAllowedGroups = body.allowedGroupIds;
+            if (
+                (typeof rawAllowedGroups === 'string' && rawAllowedGroups.trim() === '')
+                || (Array.isArray(rawAllowedGroups) && rawAllowedGroups.length === 0)
+            ) {
+                effectiveAllowedGroupIds = [];
+            }
+        }
         await redemptionService.editBatch({
             domainId,
             user: this.user,
@@ -162,7 +173,7 @@ class RedemptionManageHandler extends Handler {
             targetKind: targetKind ? parseTargetKind(targetKind) : undefined,
             targetId,
             stageId,
-            allowedGroupIds,
+            allowedGroupIds: effectiveAllowedGroupIds,
             expiresAt: expiresAt === undefined ? undefined : parseOptionalDate(expiresAt),
             maxUses,
         });

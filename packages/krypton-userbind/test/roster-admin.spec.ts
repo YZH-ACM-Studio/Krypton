@@ -214,10 +214,13 @@ function loadRosterAdminModules() {
 }
 
 const {
+    assignStudentsToGroup,
     bindMatchedStudent,
+    createUserGroup,
     unbindStudent,
     diagnoseBindingRequestApproval,
     approveBindingRequest,
+    joinUserGroup,
     updateSchool,
     updateUserGroup,
     deleteStudent,
@@ -677,5 +680,51 @@ describe('roster admin source contracts', () => {
         expect(readFileSync(resolve(__dirname, '../src/model.ts'), 'utf8')).to.include(
             'deleteOne({ domainId, _id: id, boundUserId: null })',
         );
+    });
+});
+
+describe('UserModel._deleteUserCache synchronization across direct UserModel.coll mutations (T01A-06)', () => {
+    beforeEach(async () => {
+        for (const coll of collections.values()) coll.clear();
+        usersColl.clear();
+        deletedUserCaches.length = 0;
+        schoolId = new ObjectId();
+        school = {
+            _id: schoolId,
+            domainId,
+            name: '缓存同步学院',
+            createdAt: new Date('2026-09-01T00:00:00Z'),
+            createdBy: 2,
+        };
+        await schools.insertOne(school);
+    });
+
+    it('evicts UserModel cache on bindMatchedStudent, unbindStudent, joinUserGroup, assignStudentsToGroup, and removeStudentsFromGroup', async () => {
+        const groupA = await createUserGroup(domainId, schoolId, '缓存组A', 2);
+        const groupB = await createUserGroup(domainId, schoolId, '缓存组B', 2);
+        const rec = studentRecord({ _id: new ObjectId(), studentId: '240340999', realName: '缓存生' });
+        await students.insertOne(rec);
+        await usersColl.insertOne({ _id: 501, uname: 'cache_stu', mail: 'cache@example.com' });
+
+        deletedUserCaches.length = 0;
+        await bindMatchedStudent(rec, 501);
+        expect(deletedUserCaches.some((entry: any) => entry?._id === 501)).to.equal(true);
+
+        deletedUserCaches.length = 0;
+        const bound = await students.findOne({ _id: rec._id });
+        await joinUserGroup(501, bound, groupA._id);
+        expect(deletedUserCaches.some((entry: any) => entry?._id === 501)).to.equal(true);
+
+        deletedUserCaches.length = 0;
+        await assignStudentsToGroup(domainId, groupB._id, [rec._id]);
+        expect(deletedUserCaches.some((entry: any) => entry?._id === 501)).to.equal(true);
+
+        deletedUserCaches.length = 0;
+        await removeStudentsFromGroup(domainId, groupB._id, [rec._id]);
+        expect(deletedUserCaches.some((entry: any) => entry?._id === 501)).to.equal(true);
+
+        deletedUserCaches.length = 0;
+        await unbindStudent(domainId, rec._id, 501);
+        expect(deletedUserCaches.some((entry: any) => entry?._id === 501)).to.equal(true);
     });
 });

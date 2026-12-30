@@ -223,6 +223,11 @@ async function handleSaveConfig(
         ...(pollIntervalSeconds !== undefined ? { pollIntervalSeconds } : {}),
     });
 
+    if (handler.args) {
+        delete handler.args.pullToken;
+        delete handler.args.pushToken;
+    }
+
     await OplogModel.log(handler, 'userbind.classsignin.save_config', {
         domainId,
         mode: saved.mode,

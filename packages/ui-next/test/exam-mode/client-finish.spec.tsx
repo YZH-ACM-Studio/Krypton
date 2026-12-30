@@ -199,4 +199,81 @@ describe('one in-shell finish coordinator', () => {
     expect(next).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledTimes(2);
   });
+
+  it('treats definitive 4xx rejections (400 confirm / 403 restore) as terminal without polling forever while keeping 5xx retryable', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const drain = async () => {
+      await act(async () => {
+        for (let i = 0; i < 8; i += 1) await Promise.resolve();
+      });
+    };
+    const message = '作答状态已变化，请刷新页面后重新确认。';
+    send.mockReset()
+      .mockResolvedValueOnce(Response.json({ preview }))
+      .mockResolvedValueOnce(
+        Response.json(
+          { error: { name: 'ValidationError', errorCode: 'ValidationError', code: 400, status: 400, params: ['target_changed'], message } },
+          { status: 400 },
+        ),
+      );
+    const ui = render(show());
+    trigger();
+    await drain();
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认交卷' }));
+    await drain();
+    expect(screen.getByText('无法结束考试')).toBeInTheDocument();
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '取消' })).toBeInTheDocument();
+    expect(progress()).toMatchObject({ state: 'rejected' });
+    expect(sessionStorage.length).toBe(0);
+    expect(send).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      vi.advanceTimersByTime(15_000);
+      await Promise.resolve();
+    });
+    expect(send).toHaveBeenCalledTimes(2);
+    ui.unmount();
+
+    // restore() hitting HTTP 403 must terminate cleanly and clear sessionStorage.
+    sessionStorage.setItem(
+      `vigil.finish.${info.sessionTag}.${info.bindingEpoch}.${tid}`,
+      JSON.stringify({ operationId, revision, editRev: 'a' }),
+    );
+    send.mockReset().mockResolvedValueOnce(
+      Response.json({ error: { message: 'forbidden' } }, { status: 403 }),
+    );
+    const ui2 = render(show());
+    await drain();
+    expect(screen.getByText('无法结束考试')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '取消' })).toBeInTheDocument();
+    expect(sessionStorage.length).toBe(0);
+    expect(send).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      vi.advanceTimersByTime(15_000);
+      await Promise.resolve();
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    ui2.unmount();
+
+    // 5xx remains retryable via poll.
+    send.mockReset()
+      .mockResolvedValueOnce(Response.json({ preview }))
+      .mockResolvedValueOnce(Response.json({ error: { message: 'server_error' } }, { status: 502 }))
+      .mockResolvedValueOnce(Response.json({ error: { message: 'server_error' } }, { status: 502 }))
+      .mockResolvedValueOnce(response('accepted', { next: 'overview' }));
+    render(show());
+    trigger();
+    await drain();
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认交卷' }));
+    await drain();
+    expect(screen.getByText(/正在自动重查/)).toBeInTheDocument();
+    expect(send).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      vi.advanceTimersByTime(2_600);
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    });
+    expect(next).toHaveBeenCalledWith('overview');
+    expect(send).toHaveBeenCalledTimes(4);
+  });
 });

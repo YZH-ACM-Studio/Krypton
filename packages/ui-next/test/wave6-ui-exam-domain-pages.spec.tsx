@@ -784,7 +784,21 @@ describe('system management pages', () => {
     expect(document.querySelector('input[type="hidden"][name="booleanKeys.server.xff"]')).not.toBeNull();
   });
 
-  it('renders ManageConfigPage visual schema editor, syncs hidden YAML, and surfaces parse error on invalid YAML', () => {
+  it('masks FLAG_SECRET settings in ManageSettingPage even when type is text', () => {
+    renderWithBootstrap(<ManageSettingPage />, 'manage_setting.html', {
+      current: { 'smtp.pass': 'leaked-plaintext' },
+      settings: [
+        { key: 'smtp.pass', family: 'setting_smtp', name: 'SMTP 密码', type: 'text', flag: 4 },
+      ],
+    });
+
+    const input = document.querySelector<HTMLInputElement>('input[name="smtp.pass"]');
+    expect(input).not.toBeNull();
+    expect(input?.type).toBe('password');
+    expect(input?.value).toBe('');
+  });
+
+  it('renders ManageConfigPage visual schema editor, syncs hidden YAML, preserves [hidden] secret after clear, and surfaces parse error on invalid YAML', () => {
     const schema = {
       uid: 1,
       refs: {
@@ -814,12 +828,19 @@ describe('system management pages', () => {
     expect(screen.getByRole('heading', { name: '系统配置' })).toBeInTheDocument();
     expect(screen.getByText('站点标题')).toBeInTheDocument();
     expect(screen.getByText('v2')).toBeInTheDocument();
-    expect(screen.getByPlaceholderText('（已设置，留空保持不变）')).toHaveAttribute('type', 'password');
+    const secretInput = screen.getByPlaceholderText('（已设置，留空保持不变）') as HTMLInputElement;
+    expect(secretInput).toHaveAttribute('type', 'password');
+
+    // Typing then clearing a secret that started as [hidden] restores [hidden] in hidden YAML
+    const hiddenYaml = document.querySelector<HTMLInputElement>('input[type="hidden"][name="value"]');
+    fireEvent.change(secretInput, { target: { value: 'x' } });
+    expect(hiddenYaml?.value).toContain('apiSecret: x');
+    fireEvent.change(secretInput, { target: { value: '' } });
+    expect(hiddenYaml?.value).toContain('apiSecret: "[hidden]"');
 
     // Editing a visual field updates the hidden YAML value
     const titleInput = screen.getByDisplayValue('Krypton');
     fireEvent.change(titleInput, { target: { value: 'Krypton Pro' } });
-    const hiddenYaml = document.querySelector<HTMLInputElement>('input[type="hidden"][name="value"]');
     expect(hiddenYaml?.value).toContain('siteTitle: Krypton Pro');
 
     // Switch to YAML tab, enter invalid YAML, switch back to visual -> parse error alert

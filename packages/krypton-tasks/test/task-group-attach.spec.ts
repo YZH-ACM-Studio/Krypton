@@ -939,4 +939,21 @@ describe('task user-group attach', { concurrency: false }, () => {
         expect(source.params.targetId).to.equal(upper);
         expect(copied.params).to.not.equal(source.params);
     });
+
+    it('school 可见范围缺 targetId、格式非法或指向不存在的学校时拒绝保存且不回退 public', async () => {
+        for (const payload of [
+            JSON.stringify({ type: 'school' }),
+            JSON.stringify({ type: 'school', targetId: '' }),
+            JSON.stringify({ type: 'school', targetId: 'not-a-school' }),
+            JSON.stringify({ type: 'school', targetId: otherId.toHexString() }),
+        ]) {
+            writes.create = 0;
+            lastCreateData = null;
+            const error = await rejection(() => using(() => save(handler(false), undefined, payload, bareGraph())));
+            expect(error.name).to.equal('ValidationError');
+            expect(error.name).to.not.equal('BSONError');
+            expect(writes.create).to.equal(0);
+            expect(lastCreateData).to.equal(null);
+        }
+    });
 });

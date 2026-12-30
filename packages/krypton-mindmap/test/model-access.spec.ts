@@ -936,4 +936,161 @@ describe('teacher mindmaps: strict owner isolation, zero tags, 500-problem point
         const visible = await harness.model.listTeacherNodeProblems({ domainId: DOMAIN, actor: fencedStudent, scope, mode: 'visible' });
         expect(visible.map((p) => p.docId)).to.deep.equal([952]);
     });
+
+    it('protects hidden managed drafts across delete/reparent/tag-edit/map-demotion and redacts hidden titles for non-superadmin conflicts', async () => {
+        const { map: pubMap, root: pubRoot } = await harness.model.createPublicMindmap({
+            domainId: DOMAIN,
+            actor: pubMgr,
+            title: '托管保护图',
+            publicVisibility: 'public',
+        });
+        const parentA = await harness.model.createPublicNode({
+            domainId: DOMAIN,
+            actor: pubMgr,
+            mapId: pubMap._id,
+            expectedMapUpdatedAt: pubMap.updatedAt,
+            parentId: pubRoot._id,
+            expectedParentUpdatedAt: pubRoot.updatedAt,
+            topic: '基础分支',
+            tags: ['基础'],
+        });
+        const latestAfterA = (await harness.model.getPublicMindmap(pubMap._id))!;
+        const latestRootA = (await harness.model.listAllNodes(pubMap._id)).find((n) => n._id.equals(pubRoot._id))!;
+        const parentB = await harness.model.createPublicNode({
+            domainId: DOMAIN,
+            actor: pubMgr,
+            mapId: pubMap._id,
+            expectedMapUpdatedAt: latestAfterA.updatedAt,
+            parentId: pubRoot._id,
+            expectedParentUpdatedAt: latestRootA.updatedAt,
+            topic: '图论分支',
+            tags: ['图论'],
+        });
+        const latestAfterB = (await harness.model.getPublicMindmap(pubMap._id))!;
+        const managedLeaf = await harness.model.createPublicNode({
+            domainId: DOMAIN,
+            actor: pubMgr,
+            mapId: pubMap._id,
+            expectedMapUpdatedAt: latestAfterB.updatedAt,
+            parentId: parentA._id,
+            expectedParentUpdatedAt: parentA.updatedAt,
+            topic: '背包',
+            tags: ['背包'],
+        });
+        const { map: draftMap, root: draftRoot } = await harness.model.createPublicMindmap({
+            domainId: DOMAIN,
+            actor: pubMgr,
+            title: '草稿接收图',
+            publicVisibility: 'draft',
+        });
+        const draftLeaf = await harness.model.createPublicNode({
+            domainId: DOMAIN,
+            actor: pubMgr,
+            mapId: draftMap._id,
+            expectedMapUpdatedAt: draftMap.updatedAt,
+            parentId: draftRoot._id,
+            expectedParentUpdatedAt: draftRoot.updatedAt,
+            topic: '草稿叶',
+            tags: ['草稿叶'],
+        });
+
+        harness.documents.push({
+            domainId: DOMAIN,
+            docType: 10,
+            docId: 961,
+            pid: 'P961',
+            title: '绝密托管草稿题',
+            hidden: true,
+            owner: 10,
+            authoringMode: 'managed',
+            managedAuthoring: { metadataStatus: 'draft', selectedMindmapNodeIds: [managedLeaf._id] },
+            tag: ['基础', '背包'],
+            knowledgeNodeIds: [],
+        });
+
+        const refs = await harness.model.findProtectedPublicNodeReferences([managedLeaf._id], DOMAIN);
+        expect(refs.map((r) => r.docId)).to.deep.equal([961]);
+
+        // Non-superadmin pubMgr is blocked by MindmapConflictError AND must not see hidden managed title/pid
+        const latestPubMap1 = (await harness.model.getPublicMindmap(pubMap._id))!;
+        const delErrPubMgr = await expectError(() =>
+            harness.model.deletePublicNode({
+                domainId: DOMAIN,
+                actor: pubMgr,
+                mapId: pubMap._id,
+                expectedMapUpdatedAt: latestPubMap1.updatedAt,
+                id: managedLeaf._id,
+                expectedUpdatedAt: managedLeaf.updatedAt,
+            }),
+        );
+        expect(delErrPubMgr.name).to.equal('MindmapConflictError');
+        expect((delErrPubMgr as any).params[1].reason).to.equal('node-referenced');
+        expect((delErrPubMgr as any).params[1].problems).to.deep.equal([]);
+
+        // Superadmin admin is also blocked AND sees problem summary 961
+        const delErrAdmin = await expectError(() =>
+            harness.model.deletePublicNode({
+                domainId: DOMAIN,
+                actor: admin,
+                mapId: pubMap._id,
+                expectedMapUpdatedAt: latestPubMap1.updatedAt,
+                id: managedLeaf._id,
+                expectedUpdatedAt: managedLeaf.updatedAt,
+            }),
+        );
+        expect(delErrAdmin.name).to.equal('MindmapConflictError');
+        expect((delErrAdmin as any).params[1].problems.map((p: any) => p.docId)).to.deep.equal([961]);
+
+        const tagErr = await expectError(() =>
+            harness.model.updatePublicNode({
+                domainId: DOMAIN,
+                actor: pubMgr,
+                mapId: pubMap._id,
+                expectedMapUpdatedAt: latestPubMap1.updatedAt,
+                id: managedLeaf._id,
+                expectedUpdatedAt: managedLeaf.updatedAt,
+                patch: { tags: ['背包', '进阶'] },
+            }),
+        );
+        expect(tagErr.name).to.equal('MindmapConflictError');
+        expect((tagErr as any).params[1].problems).to.deep.equal([]);
+
+        const freshParentB = (await harness.model.listAllNodes(pubMap._id)).find((n) => n._id.equals(parentB._id))!;
+        const moveErr = await expectError(() =>
+            harness.model.movePublicNode({
+                domainId: DOMAIN,
+                actor: pubMgr,
+                mapId: pubMap._id,
+                expectedMapUpdatedAt: latestPubMap1.updatedAt,
+                id: managedLeaf._id,
+                expectedUpdatedAt: managedLeaf.updatedAt,
+                newParentId: parentB._id,
+                expectedParentUpdatedAt: freshParentB.updatedAt,
+                targetIndex: 0,
+            }),
+        );
+        expect(moveErr.name).to.equal('MindmapConflictError');
+        expect((moveErr as any).params[1].reason).to.equal('inherited-tags-change');
+        expect((moveErr as any).params[1].problems).to.deep.equal([]);
+
+        const demoteErr = await expectError(() =>
+            harness.model.updatePublicMindmap({
+                domainId: DOMAIN,
+                actor: pubMgr,
+                mapId: pubMap._id,
+                expectedUpdatedAt: latestPubMap1.updatedAt,
+                patch: { publicVisibility: 'draft' },
+            }),
+        );
+        expect(demoteErr.name).to.equal('MindmapConflictError');
+        expect((demoteErr as any).params[1].reason).to.equal('public-problem-requires-published-node');
+        expect((demoteErr as any).params[1].problems).to.deep.equal([]);
+
+        const migrateDraftErr = await expectError(() =>
+            harness.model.migratePublicNodeProblems(managedLeaf._id, draftLeaf._id, pubMgr, { domainId: DOMAIN }),
+        );
+        expect(migrateDraftErr.name).to.equal('MindmapConflictError');
+        expect((migrateDraftErr as any).params[1].reason).to.equal('target-map-is-draft');
+        expect((migrateDraftErr as any).params[1].problems).to.deep.equal([]);
+    });
 });

@@ -16,7 +16,9 @@ import { compileProgrammingStatement, emptyProgrammingStatement } from '../src/l
 
 const trainingId = new ObjectId('68486d8165edbb11e9ec9036');
 const knowledgeMapId = new ObjectId('6a50935a53f083fa84681fb7');
+const otherKnowledgeMapId = new ObjectId('6a50935a53f083fa84681fc0');
 const nodeId = '6a50935a53f083fa84681fb8';
+const otherNodeId = '6a50935a53f083fa84681fc1';
 const actor = { _id: 2, uname: 'root', perm: 1n };
 const author = { _id: 515, uname: '2025多校' };
 const counter = { value: 1063 };
@@ -149,8 +151,8 @@ const ProblemModelStub = {
             authoringMode: 'managed',
             pidNamespaceId: input.pidNamespaceId,
             sourceMeta: clone(input.sourceMeta),
-            tag: [...sourceTags, '模拟'],
-            knowledgeMapId,
+            tag: [...sourceTags, ...(input.mindmapNodeIds.includes(otherNodeId) ? ['模拟', '图论'] : ['模拟'])],
+            ...(input.knowledgeMapId ? { knowledgeMapId } : {}),
             knowledgeNodeIds: input.mindmapNodeIds.map((id: string) => new ObjectId(id)),
             structureRevision: 1,
             managedAuthoring: {
@@ -269,14 +271,30 @@ const cacheStubs: Array<[string, any]> = [
                         id: nodeId,
                         mapId: knowledgeMapId.toHexString(),
                         mapTitle: '算法知识图谱',
-                        label: '模拟',
+                        label: '算法知识图谱 / 模拟',
                         tags: ['模拟'],
+                    },
+                    {
+                        id: otherNodeId,
+                        mapId: otherKnowledgeMapId.toHexString(),
+                        mapTitle: '图论知识图谱',
+                        label: '图论知识图谱 / 图论',
+                        tags: ['图论'],
                     },
                 ];
             },
             async materializeManagedMindmapTags(ids: string[]) {
-                if (ids.length !== 1 || ids[0] !== nodeId) throw new Error('unknown mindmap node');
-                return { mapId: knowledgeMapId, nodeIds: [new ObjectId(nodeId)], tags: ['模拟'] };
+                const allowed = new Set([nodeId, otherNodeId]);
+                if (!ids.length || ids.some((id) => !allowed.has(id))) throw new Error('unknown mindmap node');
+                const mapIds = [
+                    ...(ids.includes(nodeId) ? [knowledgeMapId] : []),
+                    ...(ids.includes(otherNodeId) ? [otherKnowledgeMapId] : []),
+                ];
+                const tags = [
+                    ...(ids.includes(nodeId) ? ['模拟'] : []),
+                    ...(ids.includes(otherNodeId) ? ['图论'] : []),
+                ];
+                return { ...(mapIds.length === 1 ? { mapId: mapIds[0] } : {}), mapIds, nodeIds: ids.map((id) => new ObjectId(id)), tags };
             },
         },
     ],
@@ -878,16 +896,16 @@ describe('P2.23 Hydro production batch adapter', () => {
         const originalKnowledgeNodeIds = [...pdoc.knowledgeNodeIds];
         const originalManagedNodeIds = [...pdoc.managedAuthoring.selectedMindmapNodeIds];
         const otherMapId = new ObjectId('6a50935a53f083fa84681fc7');
-        const otherNodeId = new ObjectId('6a50935a53f083fa84681fc8');
+        const altNodeId = new ObjectId('6a50935a53f083fa84681fc8');
         const variants = [
             () => {
                 pdoc.knowledgeMapId = otherMapId;
             },
             () => {
-                pdoc.knowledgeNodeIds = [otherNodeId];
+                pdoc.knowledgeNodeIds = [altNodeId];
             },
             () => {
-                pdoc.managedAuthoring.selectedMindmapNodeIds = [otherNodeId];
+                pdoc.managedAuthoring.selectedMindmapNodeIds = [altNodeId];
             },
         ];
 
@@ -1008,5 +1026,41 @@ describe('P2.23 Hydro production batch adapter', () => {
             expect(error).to.have.property('message').that.includes('published batch problems exist');
         }
         expect(calls).to.have.length(callsBeforeRetry);
+    });
+
+    it('verifies v3 problems without knowledgeMapId and imports/verifies multi-public-map selections', async () => {
+        const batch = await validateProblemBatchManifest(manifestPath);
+        const adapter = new HydroProblemBatchImportAdapter();
+        const plan = await preflightProblemBatchImport(batch, adapter);
+        await adapter.apply(batch, plan, createProblemBatchExecutionReport(plan, 2), async () => {});
+
+        // Simulate real Mindmap v3 persisted doc where knowledgeMapId is $unset
+        delete problemDocs[0].knowledgeMapId;
+        const v3Verify = await adapter.verify(batch, plan);
+        expect(v3Verify.ok).to.equal(true);
+
+        // Multi-public-map selection on a single problem succeeds preflight -> apply -> verify without knowledgeMapId
+        problemDocs.length = 0;
+        authorPermits.length = 0;
+        storageObjects.clear();
+        oplogs.length = 0;
+        calls.length = 0;
+        managedDraftInputs.length = 0;
+        counter.value = 1063;
+        training.dag = [{ _id: 1, title: '2025年牛客-第10场', requireNids: [], pids: [99] }];
+
+        const multiBatch = await validateProblemBatchManifest(manifestPath);
+        multiBatch.problems[0].mindmapNodeIds = [nodeId, otherNodeId];
+        const multiPlan = await preflightProblemBatchImport(multiBatch, adapter);
+        expect(multiPlan.facts.problems[0].knowledgeMapIds).to.deep.equal(
+            [knowledgeMapId.toHexString(), otherKnowledgeMapId.toHexString()].sort(),
+        );
+        expect(multiPlan.facts.problems[0].knowledgeMapId).to.equal(undefined);
+
+        const multiResult = await adapter.apply(multiBatch, multiPlan, createProblemBatchExecutionReport(multiPlan, 2), async () => {});
+        expect(multiResult.ok).to.equal(true);
+        expect(problemDocs[0].knowledgeMapId).to.equal(undefined);
+        const multiVerify = await adapter.verify(multiBatch, multiPlan);
+        expect(multiVerify.ok).to.equal(true);
     });
 });

@@ -133,6 +133,7 @@ export interface KryptonBootstrap {
   udict: Record<string, GenericUserDoc>;
   footer?: KryptonFooter;
   browserCompat?: KryptonBrowserCompat;
+  examClientSession?: boolean;
   page: KryptonPage;
 }
 

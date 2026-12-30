@@ -56,29 +56,27 @@ export async function runSyncNow(
         };
     }
 
-    const existing = activeSyncLocks.get(domainId);
-    if (existing) {
-        if (options.coalesce) {
-            return {
-                status: 'busy',
-                mode: config.mode,
-                pullKind: 'none',
-                pulledEntities: 0,
-                appliedStudents: 0,
-                autoBoundStudents: 0,
-                conflictsCreated: 0,
-                appliedGroups: 0,
-                archivedGroups: 0,
-                pushedGroups: 0,
-                pushFailedGroups: 0,
-                shadowReport: null,
-                error: null,
-            };
-        }
-        await existing.catch(() => undefined);
+    const previous = activeSyncLocks.get(domainId);
+    if (previous && options.coalesce) {
+        return {
+            status: 'busy',
+            mode: config.mode,
+            pullKind: 'none',
+            pulledEntities: 0,
+            appliedStudents: 0,
+            autoBoundStudents: 0,
+            conflictsCreated: 0,
+            appliedGroups: 0,
+            archivedGroups: 0,
+            pushedGroups: 0,
+            pushFailedGroups: 0,
+            shadowReport: null,
+            error: null,
+        };
     }
 
     const task = (async () => {
+        if (previous) await previous.catch(() => undefined);
         const pushWait = activePushLocks.get(domainId);
         if (pushWait) await pushWait.catch(() => undefined);
         return await runClassSigninSync(domainId, {

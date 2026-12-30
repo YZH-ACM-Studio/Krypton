@@ -7,10 +7,10 @@ import { Context } from './interface';
 export async function judge({ next, end, config, code }: Context) {
     next({ status: STATUS.STATUS_JUDGING, progress: 0 });
     const answer = 'src' in code ? await fs.readFile(code.src, 'utf-8') : 'content' in code ? code.content.toString().replace(/\r\n/g, '\n') : '';
-    let answers: { [x: string]: string | string[] } = {};
+    let answers: Record<string, unknown> = {};
     try {
         answers = yaml.load(answer) as any;
-        assert(typeof answers === 'object');
+        assert(answers !== null && typeof answers === 'object' && !Array.isArray(answers));
     } catch (e) {
         end({
             status: STATUS.STATUS_WRONG_ANSWER,
@@ -50,19 +50,40 @@ export async function judge({ next, end, config, code }: Context) {
                 },
             });
         };
-        if (!answers[key]) {
+        const raw = Object.hasOwn(answers, key) ? answers[key] : undefined;
+        if (raw === undefined || raw === null || raw === '') {
             report(STATUS.STATUS_WRONG_ANSWER, 0, 'No answer');
             continue;
         }
-        const usrAns = answers[key].toString().trim();
-        if (ansInfo instanceof Array) {
-            const grade = gradeObjectiveAnswer(ansInfo, answers[key]);
+        const isPrimitive = (value: unknown): value is string | number | boolean =>
+            typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean';
+        if (Array.isArray(raw)) {
+            if (!(ansInfo instanceof Array) || !raw.every(isPrimitive)) {
+                report(STATUS.STATUS_WRONG_ANSWER, 0, 'Incorrect');
+                continue;
+            }
+            const grade = gradeObjectiveAnswer(ansInfo, raw.map(String));
             if (grade.outcome === 'correct') report(STATUS.STATUS_ACCEPTED, grade.score, 'Correct');
             else if (grade.outcome === 'partial') {
                 report(STATUS.STATUS_WRONG_ANSWER, grade.score, 'Partially Correct');
             } else report(STATUS.STATUS_WRONG_ANSWER, 0, 'Incorrect');
-        } else if (!ansInfo[usrAns]) report(STATUS.STATUS_WRONG_ANSWER, 0, 'Incorrect');
-        else report(STATUS.STATUS_ACCEPTED, +ansInfo[usrAns] || 0, 'Correct');
+            continue;
+        }
+        if (!isPrimitive(raw)) {
+            report(STATUS.STATUS_WRONG_ANSWER, 0, 'Incorrect');
+            continue;
+        }
+        if (ansInfo instanceof Array) {
+            const grade = gradeObjectiveAnswer(ansInfo, raw);
+            if (grade.outcome === 'correct') report(STATUS.STATUS_ACCEPTED, grade.score, 'Correct');
+            else if (grade.outcome === 'partial') {
+                report(STATUS.STATUS_WRONG_ANSWER, grade.score, 'Partially Correct');
+            } else report(STATUS.STATUS_WRONG_ANSWER, 0, 'Incorrect');
+        } else {
+            const usrAns = String(raw).trim();
+            if (!Object.hasOwn(ansInfo, usrAns) || !ansInfo[usrAns]) report(STATUS.STATUS_WRONG_ANSWER, 0, 'Incorrect');
+            else report(STATUS.STATUS_ACCEPTED, +ansInfo[usrAns] || 0, 'Correct');
+        }
     }
     end({
         status: totalStatus,

@@ -312,14 +312,18 @@ function deriveEffectiveWorkspace(
     && Boolean(base.urls.start)
     && base.mode !== 'preview'
     && !base.action.invitationRequired
-    && base.team?.role !== 'member';
+    && (base.team?.role !== 'member' || (base.mode === 'client' && base.officialRound === undefined));
   const canSubmit = (structuralEligible && !disconnected && st.canWrite) || postPracticeAllowed;
   const canFinalize = structuralEligible
     && !disconnected
     && st.canWrite
     && Boolean(base.urls.finalize)
     && ((st.roundState === 'open' && st.earlyHandInAllowed) || supplementActive);
-  const canRetake = base.action.canRetake && !disconnected && !st.paused && !st.networkWait.waiting;
+  const canRetake = base.action.canRetake && canStart;
+  const locked = base.mode === 'client' && phase === 'ready'
+    && (base.locked?.reason === 'not_started' || base.locked?.reason === 'not_open')
+    ? { reason: 'need_start' as const }
+    : base.locked;
   const nextOfficialRound = base.officialRound
     ? {
         ...base.officialRound,
@@ -329,6 +333,7 @@ function deriveEffectiveWorkspace(
   return {
     ...base,
     phase,
+    locked,
     ...(base.officialRound !== undefined ? { officialRound: nextOfficialRound } : {}),
     window: {
       ...base.window,

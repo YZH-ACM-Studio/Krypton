@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { it } from 'node:test';
 import { MongoClient, ObjectId } from 'mongodb';
 import { MongoMemoryServer } from 'mongodb-memory-server';
-import { type VigilSitting } from '@hydrooj/common';
+import { createDraftConfig, type VigilSitting } from '@hydrooj/common';
 import { decideReadiness } from '../src/model/exam-readiness';
 import { ReadinessRepository } from '../src/model/exam-readiness-store';
 
@@ -25,7 +25,10 @@ it('rechecks authority, seat, control and policy before an immutable exception a
             schema: 1, target, bootId: 'boot1', processId: 'process1', policyRev, sequence: 3, observedAt: new Date().toISOString(),
             validUntil: new Date(Date.now() + 10000).toISOString(), items: [],
         });
-        const service = new ReadinessRepository(db, facts, async () => null);
+        const { settings } = createDraftConfig('exam');
+        settings.personalLimit.hours = 1;
+        const schedule = async () => ({ settings, endAt: new Date(Date.now() + 2 * 3600_000) });
+        const service = new ReadinessRepository(db, facts, async () => null, schedule);
         await service.indexes();
         const candidateId = new ObjectId();
         const copy = { ...identity, uid: 8, machineId: 'pc8', vigilSessionId: 'ses8', sid: 'private' };
@@ -85,6 +88,22 @@ it('rechecks authority, seat, control and policy before an immutable exception a
         const resumed = await service.prepare(owner);
         assert.ok(resumed);
         assert.equal(decideReadiness(resumed.current).action, 'reconnect');
+        const rounds = db.collection('contest.rounds');
+        await rounds.updateOne({ _id: roundId }, { $set: {
+            state: 'closed', closeReason: 'student_hand_in', startedAt: new Date(Date.now() - 3700_000), supplementPids: [11],
+        } });
+        const retake = { roundId: null, roundNo: 2 };
+        const nextRound = await service.prepare(owner);
+        assert.deepEqual(nextRound.current.intent, retake);
+        assert.equal(decideReadiness(nextRound.current).mayOpen, false);
+        await rounds.updateOne({ _id: roundId }, { $set: { effectiveDeadlineAt: new Date(Date.now() + 200000) } });
+        assert.equal(await nextRound.revalidate(), false);
+        assert.deepEqual((await service.prepare(owner)).current.intent, admitted.intent);
+        await rounds.updateOne({ _id: roundId }, { $set: { 'legacy.scoreLocked': true } });
+        assert.deepEqual((await service.prepare(owner)).current.intent, retake);
+        await rounds.updateOne({ _id: roundId }, {
+            $set: { state: 'open' }, $unset: { legacy: 1, supplementPids: 1, closeReason: 1, effectiveDeadlineAt: 1 },
+        });
         await db.collection('vigil.client_sessions').updateOne({ uid: 7 }, { $set: { machineId: 'pc8' } });
         await db.collection('exam.endpointSeatBindings').insertOne({ domainId, schoolId, endpointId: 'pc8', revision: 3, status: 'active' });
         const switching = new ReadinessRepository(db, async (target, revision) => ({
@@ -93,7 +112,7 @@ it('rechecks authority, seat, control and policy before an immutable exception a
                 item, state: 'passed', measuredAt: new Date(Date.now() - 50).toISOString(),
                 validUntil: new Date(Date.now() + 10000).toISOString(), sourceRev: revision,
             })),
-        }), async () => null);
+        }), async () => null, schedule);
         const control = db.collection('contest.examControls');
         for (const condition of [
             { paused: true },

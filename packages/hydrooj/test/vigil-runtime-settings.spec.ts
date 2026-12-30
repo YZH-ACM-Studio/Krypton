@@ -202,11 +202,13 @@ it('blocks disabling required recordings, permits archives and rebinds policy af
         const domainId = 'lab';
         const events = db.collection('exam.events');
         await events.insertOne({ _id: eventId, domainId, type: 'krypton', schoolId, lifecycle: 'scheduled', contestId: tid });
-        const gates = new ReadinessRepository(db, async () => null, async () => null);
+        const gates = new ReadinessRepository(db, async () => null, async () => null, async () => assert.fail('no supplement'));
         const input = { domainId, eventId, tid, schoolId, actorUid: 4, expectedRevision: 0, required: ['recording' as const] };
         await gates.policy(input);
         const media = { vigilEnabled: true, liveEnabled: true, recordEnabled: true };
         await assertVigilMediaChange(db, domainId, tid, media);
+        await assertVigilMediaChange(db, domainId, tid, { vigilEnabled: true, recordEnabled: true });
+        await assert.rejects(assertVigilMediaChange(db, domainId, tid, { ...media, liveEnabled: false }));
         await assert.rejects(assertVigilMediaChange(db, domainId, tid, { ...media, recordEnabled: false }));
         await events.updateOne({ _id: eventId }, { $set: { lifecycle: 'archived' } });
         await assertVigilMediaChange(db, domainId, tid, { ...media, liveEnabled: false });

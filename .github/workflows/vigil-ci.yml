@@ -1,0 +1,76 @@
+name: Vigil validation
+
+on:
+  push:
+    branches: ['astra-ci/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vigil-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [build, workspace, exam, ui]
+    env:
+      NODE_OPTIONS: --max-old-space-size=8192
+      MONGOMS_VERSION: 8.2.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.3.11'
+      - name: Install locked dependencies
+        run: |
+          # Keep integrity hashes and versions, use the npm origin on hosted runners.
+          cp bun.lock "$RUNNER_TEMP/bun.lock"
+          trap 'cp "$RUNNER_TEMP/bun.lock" bun.lock' EXIT
+          sed -i 's|https://registry.npmmirror.com/|https://registry.npmjs.org/|g' bun.lock
+          bun install --frozen-lockfile
+          node build/prepare.js
+          bun run build:ui:iconfont
+      - name: Compile workspace and UI
+        if: matrix.suite == 'build'
+        run: |
+          bun run build
+          (cd packages/ui-next && bun run typecheck)
+          bun run build:ui:production:webpack
+      - name: Check source and tests
+        if: matrix.suite == 'workspace'
+        run: bun run lint:ci
+      - name: Run workspace, common and judge tests
+        if: matrix.suite == 'workspace' && !cancelled()
+        run: |
+          bun run test:common
+          bun run test:judge:unit
+          bun run test
+      - name: Exercise exam, contest and Vigil flows
+        if: matrix.suite == 'exam'
+        run: |
+          # The private server job runs the joint recording download contract.
+          tests=()
+          for file in packages/hydrooj/test/{vigil*,exam-*,legacy-paper*,set-*,contest-workspace*,course-exam*,teach-collab*}.spec.ts; do
+            if [[ "$file" != */vigil-recording-download.spec.ts ]]; then
+              tests+=("$file")
+            fi
+          done
+          node -r @hydrooj/register --test --test-concurrency=2 \
+            packages/common/tests/{vigil-runtime,teach-collaboration,exam-control}.spec.ts \
+            packages/krypton-vigilguard/test/*.spec.ts "${tests[@]}"
+      - name: Run UINext tests with coverage
+        if: matrix.suite == 'ui'
+        working-directory: packages/ui-next
+        run: bun run test:coverage --maxWorkers=2

@@ -377,7 +377,7 @@ async function openStudentRound(uid: number, now: Date) {
         settings: contestDoc.setConfig.settings,
         beginAt: T_BEGIN,
         endAt: T_END,
-        now,
+        clock: () => now,
         issuedWithPaperPoints: true,
         poolPids: [...contestDoc.pids],
         poolKinds,

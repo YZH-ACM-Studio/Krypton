@@ -775,6 +775,32 @@ describe('TIME.3 backend student control-status, obscurePaper and submit gating'
         });
     });
 
+    it('opens client-only legacy contests explicitly while preserving existing browser timing', async () => {
+        currentTdoc = makeLegacyAcmTdoc();
+        currentTsdoc = { attend: 1, startAt: null };
+        currentControl = makeDefaultControl();
+        const before = await invokeControlStatusRoute('paper', '2026-10-18T09:20:00.000Z');
+        expect(before.body.roundState).to.equal(null);
+        expect(before.body.canWrite).to.equal(false);
+        expect(before.body.canStart).to.equal(true);
+        hasClientSession = false;
+        const browser = await invokeControlStatusRoute('contest', '2026-10-18T09:20:00.000Z', { client: false });
+        expect(browser.body.roundState).to.equal('open');
+        expect(browser.body.canStart).to.equal(false);
+    });
+
+    it('rechecks the next legacy attempt when polling a finalized paper', async () => {
+        currentTdoc = makeLegacyExamTdoc({ duration: 0.25, examPassScore: 60, examAttemptLimit: 2 });
+        currentTsdoc = { attend: 1, startAt: new Date('2026-10-18T09:05:00.000Z'), examAttemptsUsed: 1,
+            paperFinalizedAt: new Date('2026-10-18T09:18:00.000Z'), closeReason: 'student_hand_in' };
+        currentControl = makeDefaultControl();
+        const retake = await invokeControlStatusRoute('paper', '2026-10-18T09:20:00.000Z');
+        expect(retake.body.canStart).to.equal(true);
+        currentTsdoc.examAttemptsUsed = 2;
+        const exhausted = await invokeControlStatusRoute('paper', '2026-10-18T09:20:00.000Z');
+        expect(exhausted.body.canStart).to.equal(false);
+    });
+
     it('supports legacy rule===exam and legacy rule===acm contests on control-status route', async () => {
         currentTdoc = makeLegacyExamTdoc();
         currentTsdoc = { attend: 1, startAt: new Date('2026-10-18T09:05:00.000Z') };

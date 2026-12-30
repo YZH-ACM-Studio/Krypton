@@ -203,12 +203,15 @@ describe('exam paper wiring', () => {
         const drawOff = write.slice(write.indexOf('if (!isExamPaperDrawEnabled'), write.indexOf('const quotas'));
         expect(drawOff).to.include('captureLegacyPaper(domainId, tdoc, tdoc.pids)');
         expect(drawOff).to.include('{ startAt, examJournalAfter, ...issued }');
+        expect(drawOff).to.match(/await captureLegacyPaper[^;]+;\s*await requireReady[\s\S]+await document\.setStatusIfCondition/);
+        expect(write.slice(write.indexOf('const quotas'))).to.match(/await captureLegacyPaper[^;]+;\s*await requireReady[\s\S]+await document\.setStatusIfCondition/);
         expect(drawOff).not.to.include('examPaperPids');
         expect(write).to.include('{ startAt: { $exists: false } }');
         expect(write).to.include('captureLegacyPaper(domainId, tdoc, examPaperPids)');
         expect(write).to.include('{ startAt, examPaperPids, examJournalAfter, ...issued }');
         const retake = extractFunction(paper, 'writeExamPaperRetakeStart');
         expect(retake).to.include('captureLegacyPaper(domainId, live, examPaperPids ?? live.pids)');
+        expect(retake).to.match(/await captureLegacyPaper[^;]+;\s*await requireReady[\s\S]+await document\.collStatus\.findOneAndUpdate/);
         expect(retake).to.include('{ startAt, examJournalAfter, examAttemptsUsed: used, ...issued }');
         expect(write).to.include('examJournalAfter');
         expect(write).to.not.include('{ examPaperPids: { $exists: false } }');
@@ -240,8 +243,10 @@ describe('exam paper wiring', () => {
         const contest = readHydrooj('src/handler/contest.ts');
         expect(contest).to.include("this.tdoc.rule !== 'exam' && !this.tsdoc.startAt");
         const vigil = readHydrooj('src/lib/vigil-integration-attendance.ts');
-        expect(vigil).to.include("tdoc.rule !== 'exam'");
-        expect(vigil).to.include('contestModel.isOngoing(tdoc, tsdoc)');
+        expect(vigil).not.to.include('startLegacyClock');
+        const paper = readHydrooj('src/handler/paper.ts');
+        expect(paper).to.include("'/exam-mode/:tid/start'");
+        expect(paper).to.include('await remember({ roundId:');
     });
 
     it('exam-shell countdown consumes projected tdoc.endAt and paper UI does not reread the pool', () => {

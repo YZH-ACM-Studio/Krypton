@@ -310,7 +310,7 @@ export function buildWorkspaceUrls(
         print: client && options.allowPrint ? url('exam_mode_print', { tid }) : null,
         start: options.useRoundRoutes
             ? url(`set_round_start_${roundPrefix}`, { tid })
-            : (paper ? url('paper_start', { tid }) : null),
+            : (paper ? url('paper_start', { tid }) : client ? url('exam_mode_start', { tid }) : null),
         attend: client || !options.canAttend ? null : url('contest_detail', { tid }),
         draftList: options.useRoundRoutes ? url(`set_round_answers_${roundPrefix}`, { tid }) : paper ? url('paper_draft_list', { tid }) : null,
         saveAnswers: options.useRoundRoutes ? url(`set_round_save_${roundPrefix}`, { tid }) : null,

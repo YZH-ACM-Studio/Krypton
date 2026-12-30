@@ -16,6 +16,8 @@ interface Endpoint {
 for (const legacy of [true, false]) {
     it(`only the active student on the issued ${legacy ? 'legacy' : 'configured'} paper can recover`, async () => {
         const tid = new ObjectId();
+        const teamId = new ObjectId();
+        let captain = false;
         const now = Date.now();
         const tdoc = {
             domainId: 'school', docId: tid, rule: 'exam', pids: [1, 2], beginAt: new Date(now - 120000), endAt: new Date(now + 60000),
@@ -47,7 +49,7 @@ for (const legacy of [true, false]) {
                 return {
                     findOne: async (filter: Record<string, unknown>) => {
                         assert.equal(name, 'contest.rounds');
-                        assert.equal(filter.participantKey, 'u:202');
+                        assert.equal(filter.participantKey, captain ? `t:${teamId}` : 'u:202');
                         return round;
                     },
                     find: (filter: Record<string, unknown>) => ({
@@ -71,7 +73,7 @@ for (const legacy of [true, false]) {
             '../service/db': { __esModule: true, default: db },
             '../model/contest': { get: async () => tdoc, getStatus: async () => status, isClientFinished: () => false },
             '../model/contest-team': {},
-            '../model/exam-control': { assertParticipantCanWrite: async () => {
+            '../model/exam-control': { getParticipantControl: async () => ({ controlVersion: 8 }), assertParticipantCanWrite: async () => {
                 if (paused) throw new Error('paused');
                 return { control: { controlVersion: 4 } };
             } },
@@ -112,6 +114,12 @@ for (const legacy of [true, false]) {
                 request: { params: { tid: tid.toHexString() }, query: {}, headers: { 'x-vigil-page': `${pageTag}.1` } },
                 response: { addHeader(k: string, v: string) { assert.deepEqual([k, v], ['Cache-Control', 'private, no-store']); } },
             });
+            if (!legacy) {
+                captain = true;
+                const paper = await Reflect.apply(endpoint.issuedFor, null, [handler, tdoc, teamId]);
+                assert.equal(paper.controlVersion, 8);
+                captain = false;
+            }
             await handler.get();
             const { items, ...target } = handler.response.body;
             assert.deepEqual(items.map((row) => row.pid), [1, 2]);

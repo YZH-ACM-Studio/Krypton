@@ -372,7 +372,8 @@ describe('Req 2 exam-mode selector, select APIs, exclusive removal, and multi-co
             canShowScoreboardForUser: async () => false,
             canShowSelfRecordForUser: async () => false,
             isNotStarted: (tdoc: any) => tdoc.beginAt instanceof Date && Date.now() < tdoc.beginAt.getTime(),
-            isOngoing: (tdoc: any) => tdoc.beginAt instanceof Date && tdoc.endAt instanceof Date && Date.now() >= tdoc.beginAt.getTime() && Date.now() < tdoc.endAt.getTime(),
+            isOngoing: (tdoc: any, status?: { startAt?: Date }) => (tdoc.rule !== 'homework' || tdoc.duration <= 0 || !status || !!status.startAt)
+                && tdoc.beginAt instanceof Date && tdoc.endAt instanceof Date && Date.now() >= tdoc.beginAt.getTime() && Date.now() < tdoc.endAt.getTime(),
             isDone: (tdoc: any) => tdoc.endAt instanceof Date && Date.now() >= tdoc.endAt.getTime(),
             isVigilEnabled: (tdoc: any) => tdoc?.vigilEnabled === true,
             isClientRequired: (tdoc: any) => tdoc?.entryMode === 'client_required',
@@ -633,8 +634,12 @@ describe('Req 2 exam-mode selector, select APIs, exclusive removal, and multi-co
                     },
                 };
             }
+            if (request === '../lib/legacy-paper-start') {
+                return { startLegacyClock: async () => ({ startAt: new Date(), wroteStart: true }) };
+            }
             if (request === './vigil-integration') {
                 return {
+                    syncOpenedVigilRound: async () => {},
                     resolveVigilStudentControlProjection: async () => ({
                         controlVersion: 0,
                         paused: false,
@@ -940,6 +945,24 @@ describe('Req 2 exam-mode selector, select APIs, exclusive removal, and multi-co
             expect(byId.get(tidExtended.toHexString()).inWindow).to.equal(true);
             expect(byId.get(tidExtended.toHexString()).entryReady).to.equal(true);
             expect(byId.get(tidExtended.toHexString()).personalEndAt).to.be.a('string');
+        });
+    });
+
+    it('admits a bound and enrolled timed homework student before their personal clock starts', async () => {
+        const tid = new ObjectId();
+        const doc = makeContest({ docId: tid, rule: 'homework', duration: 1 });
+        state.contests.set(String(tid), doc);
+        state.statuses.set(`${tid}:${STUDENT_UID}`, { attend: 1 });
+        await runWithStudentDir(async () => {
+            state.clientSession = {
+                sid: 'sid-h', vigilSessionId: 'vs-h', domainId: DOMAIN, uid: STUDENT_UID, contestId: tid, machineId: 'm_11111111111111111111',
+            };
+            const start = instantiateRoute('exam_mode_start');
+            start.session = { sessionId: 'sid-h' };
+            start.request = { params: { tid: tid.toHexString() }, query: {}, body: {}, method: 'post' };
+            await start.post(DOMAIN, tid);
+            expect(start.response.body.started).to.equal(true);
+            expect(start.response.body.startAt).to.be.instanceOf(Date);
         });
     });
 

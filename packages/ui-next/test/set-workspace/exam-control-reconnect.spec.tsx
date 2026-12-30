@@ -601,6 +601,50 @@ describe('anchored clock & poller reconnect / pause / auto-save', () => {
     expect(screen.getByText('已结束')).toBeInTheDocument();
   });
 
+  function waitingControl() {
+    return makeControl({
+      entryStage: 'entered_not_started', roundId: null, roundNo: null, roundState: null, paperVersion: null,
+      startedAt: null, baseDeadlineAt: null, effectiveDeadlineAt: null, canStart: false, canWrite: false,
+    });
+  }
+
+  it.each(['contest', 'homework'] as const)('opens the start action when a pre-enrolled legacy %s begins', async (kind) => {
+    const control = waitingControl();
+    const ws = makeWorkspace({
+      phase: 'upcoming', locked: { reason: kind === 'contest' ? 'not_started' : 'not_open' },
+      canSubmit: false, canFinalize: false, groups: [], control,
+    });
+    ws.kind = kind;
+    ws.flavor = kind === 'contest' ? 'acm' : 'homework';
+    delete ws.officialRound;
+    ws.window = { ...ws.window, beginAt: '2026-10-18T09:59:04.000Z', durationMinutes: null, startAt: null, personalEndAt: null };
+    ws.urls.start = `/exam-mode/${TID}/start`;
+    restoreLocation();
+    setLocation(`/exam-mode/${TID}`, '?section=overview');
+    transport.getJson.mockImplementation(async () => ({
+      ...control, canStart: Date.now() >= Date.parse(ws.window.beginAt), serverNow: new Date(Date.now()).toISOString(),
+    }));
+    render(<BootstrapProvider bootstrap={makeBootstrap(ws, {})}><SetWorkspacePage /></BootstrapProvider>);
+    await advance(100);
+    expect(screen.queryByRole('button', { name: '开始作答' })).toBeNull();
+    await advance(5_000);
+    expect(screen.getByRole('button', { name: '开始作答' })).toBeEnabled();
+    expect(window.location.reload).not.toHaveBeenCalled();
+  });
+
+  it('reloads an empty waiting paper when the captain opens it with no paper revision', async () => {
+    const ws = makeWorkspace({
+      phase: 'ready', locked: { reason: 'need_start' }, officialRound: null,
+      canSubmit: false, canFinalize: false, groups: [], control: waitingControl(),
+    });
+    ws.team = { teamName: '队伍', role: 'member' };
+    const current = makeControl({ paperVersion: null, canWrite: false });
+    transport.getJson.mockImplementation(async () => ({ ...current, serverNow: new Date(Date.now()).toISOString() }));
+    render(<BootstrapProvider bootstrap={makeBootstrap(ws, {})}><SetWorkspacePage /></BootstrapProvider>);
+    await advance(5_000);
+    expect(window.location.reload).toHaveBeenCalledTimes(1);
+  });
+
   it('enforces q28: waiting-room pre-start pause hides statements and disables Start; resume enables Start with expectedControlVersion', async () => {
     const ws = makeWorkspace({
       phase: 'ready',

@@ -27,6 +27,7 @@ import {
     roundPersonalEnd,
     storedSetConfigOrNull,
 } from '@hydrooj/common';
+import { Logger } from '@hydrooj/utils';
 import { createHash, randomBytes } from 'node:crypto';
 import { escape, escapeRegExp } from 'lodash';
 import { type Collection, ObjectId } from 'mongodb';
@@ -94,6 +95,7 @@ import {
 } from '../service/vigil-bridge';
 import { studentDirectory } from '../service/student-directory';
 import { withVigilIdentity } from '../lib/set-participant-boundary';
+import { memberRounds, participantsFor, publishOpenedRound } from '../lib/vigil-round-projection';
 import { ensureVigilContestParticipation } from '../lib/vigil-integration-attendance';
 import { logExamLaunch } from '../lib/exam-load';
 import {
@@ -165,6 +167,8 @@ export interface VigilStudentControlProjection {
     networkWindow: VigilStudentNetworkWindowProjection | null;
 }
 
+const logger = new Logger('vigil-integration');
+
 function invalidateVigilLockoutForUser(domainId: string, uid: number): void {
     const guard = (global as {
         Hydro?: { model?: { vigilguard?: { invalidateLockoutCache?: (d?: string, u?: number) => void } } };
@@ -191,6 +195,8 @@ type RoundProjectionRow = LockoutRoundRecord & {
     state?: 'open' | 'closed';
     closeReason?: string | null;
     closedAt?: Date | null;
+    supplementPids?: number[];
+    legacy?: { scoreLocked?: boolean };
 };
 
 const ROUND_PROJECTION_FIELDS = {
@@ -203,12 +209,15 @@ const ROUND_PROJECTION_FIELDS = {
     effectiveDeadlineAt: 1,
     closeReason: 1,
     closedAt: 1,
+    supplementPids: 1,
+    'legacy.scoreLocked': 1,
 } as const;
 
 async function loadOptionalRoundsForUser(
     domainId: string,
     tid: ObjectId,
     uid: number,
+    teamMode: boolean,
 ): Promise<RoundProjectionRow[]> {
     const coll = (db as { collection?: (name: string) => unknown } | undefined)?.collection?.('contest.rounds') as {
         find?: (query: Record<string, unknown>) => {
@@ -217,7 +226,9 @@ async function loadOptionalRoundsForUser(
         };
     } | undefined;
     if (!coll || typeof coll.find !== 'function') return [];
-    const cursor = coll.find({ domainId, tid, participantKey: `u:${uid}` });
+    const team = teamMode ? await contestTeam.getTeamByMember(domainId, tid, uid) : null;
+    if (teamMode && !team) return [];
+    const cursor = coll.find({ domainId, tid, participantKey: team ? `t:${team.teamId}` : `u:${uid}` });
     if (!cursor) return [];
     const projected = typeof cursor.project === 'function' ? cursor.project(ROUND_PROJECTION_FIELDS) : cursor;
     if (!projected || typeof projected.toArray !== 'function') return [];
@@ -228,6 +239,7 @@ async function loadOptionalRoundsForUsersBatch(
     domainId: string,
     tid: ObjectId,
     uids: readonly number[],
+    teamMode: boolean,
 ): Promise<Map<number, RoundProjectionRow[]>> {
     const map = new Map<number, RoundProjectionRow[]>();
     if (!uids.length) return map;
@@ -238,21 +250,13 @@ async function loadOptionalRoundsForUsersBatch(
         };
     } | undefined;
     if (!coll || typeof coll.find !== 'function') return map;
-    const participantKeys = uids.map((uid) => `u:${uid}`);
+    const keys = participantsFor(uids, teamMode ? await contestTeam.listTeams(domainId, tid, { memberUids: { $in: [...uids] } }) : null);
+    const participantKeys = [...keys.keys()];
     const cursor = coll.find({ domainId, tid, participantKey: { $in: participantKeys } });
     if (!cursor) return map;
     const projected = typeof cursor.project === 'function' ? cursor.project(ROUND_PROJECTION_FIELDS) : cursor;
     if (!projected || typeof projected.toArray !== 'function') return map;
-    const rows = (await projected.toArray()) as RoundProjectionRow[];
-    for (const row of rows) {
-        const match = /^u:(\d+)$/.exec(String(row?.participantKey || ''));
-        if (!match) continue;
-        const uid = Number(match[1]);
-        const bucket = map.get(uid);
-        if (bucket) bucket.push(row);
-        else map.set(uid, [row]);
-    }
-    return map;
+    return memberRounds(keys, (await projected.toArray()) as RoundProjectionRow[]);
 }
 
 async function loadContestStatusesBatch(
@@ -672,7 +676,9 @@ function computeStudentDeadlineSummary(
                 ? new Date(latest.baseDeadlineAt.getTime())
                 : roundPersonalEnd(config.settings, formalEnd, latest.startedAt);
             effectiveDeadline = effectiveRoundDeadline(baseDeadline, latest.effectiveDeadlineAt);
-            if (latest.state === 'closed') {
+            const supplement = latest.closeReason === 'student_hand_in' && latest.supplementPids?.length
+                && !latest.legacy?.scoreLocked && now < effectiveDeadline;
+            if (latest.state === 'closed' && !supplement) {
                 roundState = 'closed';
                 closeReason = resolveRoundCloseReason(latest.closeReason as any);
             } else if (now.getTime() >= effectiveDeadline.getTime()) {
@@ -707,6 +713,15 @@ function computeStudentDeadlineSummary(
         }
     }
 
+    if (!config && tdoc.rule !== 'exam' && formalEnd && statusDoc?.startAt instanceof Date) {
+        const duration = typeof tdoc.duration === 'number' && tdoc.duration > 0 ? tdoc.duration * 3600000 : null;
+        baseDeadline = duration ? new Date(Math.min(formalEnd.getTime(), statusDoc.startAt.getTime() + duration)) : formalEnd;
+        effectiveDeadline = effectiveRoundDeadline(baseDeadline,
+            statusDoc.effectiveDeadlineAt instanceof Date ? statusDoc.effectiveDeadlineAt : null);
+        roundNo = 1;
+        roundState = now < effectiveDeadline ? 'open' : 'closed';
+        closeReason = roundState === 'closed' ? 'timeout' : null;
+    }
     const canEnterAfterContestEnd = Boolean(
         !clientFinished
         && effectiveDeadline !== null
@@ -834,6 +849,20 @@ function resolveContestDeadlineBounds(tdoc: any) {
     return { contestEndAtDate, config, formalEnd };
 }
 
+export async function resolveRuntimeStudentWindow(tdoc: Tdoc, uid: number, now: Date) {
+    const { contestEndAtDate, config, formalEnd } = resolveContestDeadlineBounds(tdoc);
+    const { domainId, docId } = tdoc;
+    const [status, rounds] = await Promise.all([
+        contestModel.getStatus(domainId, docId, uid),
+        config && formalEnd ? loadOptionalRoundsForUser(domainId, docId, uid, tdoc.participationMode === 'team') : [],
+    ]);
+    const summary = computeStudentDeadlineSummary(tdoc, config, formalEnd, contestEndAtDate, now, rounds, status);
+    return {
+        roundState: summary.roundState, canEnterAfterContestEnd: summary.canEnterAfterContestEnd,
+        effectiveDeadlineAt: summary.effectiveDeadline?.toISOString() ?? null,
+    };
+}
+
 export async function resolveVigilStudentControlProjection(
     domainId: string,
     tdoc: any,
@@ -860,7 +889,7 @@ export async function resolveVigilStudentControlProjection(
                 : Promise.resolve(null)),
         options.preloadedRounds !== undefined
             ? Promise.resolve([...options.preloadedRounds])
-            : (config && formalEnd ? loadOptionalRoundsForUser(resolvedDomainId, tid, uid) : Promise.resolve([])),
+            : (config && formalEnd ? loadOptionalRoundsForUser(resolvedDomainId, tid, uid, tdoc.participationMode === 'team') : Promise.resolve([])),
         loadOptionalParticipantControl(resolvedDomainId, tid, uid),
         resolveSeatInfoForStudent(resolvedDomainId, tid, uid, {
             machineId: options.machineId,
@@ -883,6 +912,27 @@ export async function resolveVigilStudentControlProjection(
         control,
         seat,
     });
+}
+
+/** The round is already durable. Keep the remote sync outside participant and team locks. */
+export async function syncOpenedVigilRound(handler: Handler, tid: ObjectId, roundNo: number) {
+    const sessionId = handler.session?.examSessionId;
+    if (!sessionId) return;
+    const domainId = handler.domain._id;
+    const uid = handler.user._id;
+    const contestId = tid.toHexString();
+    const identity = { contestId, domainId, ojUserId: uid, expectedSessionId: sessionId };
+    const tdoc = await contestModel.get(domainId, tid);
+    if (!tdoc || tdoc.domainId !== domainId || handler.session.examContestId !== contestId) throw new ValidationError('target_changed');
+    const current = await resolveVigilStudentControlProjection(domainId, tdoc, uid, { seatRoster: null });
+    try {
+        await publishOpenedRound(identity, roundNo, current, syncStudentPersonalDeadlineOnVigil);
+        logger.info('opened round synchronized domain=%s tid=%s uid=%d round=%d version=%d', domainId, tid, uid, roundNo, current.controlVersion);
+    } catch (error) {
+        logger.warn('opened round sync failed domain=%s tid=%s uid=%d round=%d version=%d error=%s',
+            domainId, tid, uid, roundNo, current.controlVersion, error instanceof Error ? error.name : 'unknown');
+        throw new ValidationError('vigil_round', null, localizedErrorText`试卷已开启，计时已开始。暂时无法确认监考状态，请刷新并通知监考教师。`);
+    }
 }
 
 export async function resolveVigilStudentControlProjectionsBatch(
@@ -910,7 +960,7 @@ export async function resolveVigilStudentControlProjectionsBatch(
         listParticipantControls(resolvedDomainId, tid, uniqueUids),
         loadContestStatusesBatch(resolvedDomainId, tid, uniqueUids),
         config && formalEnd
-            ? loadOptionalRoundsForUsersBatch(resolvedDomainId, tid, uniqueUids)
+            ? loadOptionalRoundsForUsersBatch(resolvedDomainId, tid, uniqueUids, tdoc.participationMode === 'team')
             : Promise.resolve(new Map<number, RoundProjectionRow[]>()),
     ]);
 
@@ -2521,7 +2571,8 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
             machineId: result.machineId,
         });
         const hasNonDefaultControl = Boolean(
-            studentControl.controlVersion > 0
+            studentControl.roundNo !== null
+            || studentControl.controlVersion > 0
             || studentControl.paused
             || studentControl.seatLabel !== null
             || (

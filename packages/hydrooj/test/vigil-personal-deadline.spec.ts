@@ -545,6 +545,9 @@ describe('vigil-integration personal deadline, post-T relogin, seatLabel & canMa
                                 }
                                 if (name === 'vigil.client_sessions') {
                                     return {
+                                        findOne: async ({ vigilSessionId }: { vigilSessionId: string }) => (
+                                            vigilSessionId === 'ses_fin' ? { domainId: 'course', uid: 42 } : null
+                                        ),
                                         deleteOne: async () => ({ deletedCount: 1 }),
                                         deleteMany: async () => ({ deletedCount: 1 }),
                                     };
@@ -1053,6 +1056,7 @@ describe('exam-control post-commit hook invalidates lockout cache and pushes per
             [contestPath, {
                 get: async () => tdoc,
                 isClientRequired: () => true,
+                getStatus: async () => ({ clientFinishedAt: new Date('2026-12-28T10:00:00Z'), clientFinishedSessionId: 'ses_deleted_old' }),
                 clearClientFinished: async () => {},
                 persistSetParticipantStatus: async () => {},
             }],
@@ -1307,6 +1311,10 @@ describe('exam-control post-commit hook invalidates lockout cache and pushes per
         });
         expect(reopened.ok).to.equal(true);
         expect(reopened.controlVersion).to.equal(1);
+        expect(controls[0].finishRevocation).to.include({
+            operationId: 'op_reopen_ok_1', controlVersion: 1, roundNo: 1, sessionId: 'ses_deleted_old',
+            closeReason: 'timeout', closedAt: '2026-12-28T10:00:00.000Z',
+        });
     });
 
     it('persists vigilSync outcome monotonically, returns it on applyExamControlAction/snapshot, and exposes it via HTTP handler', async () => {

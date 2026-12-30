@@ -70,6 +70,7 @@ import {
 import { participantKey, withSetParticipantBoundary, withVigilIdentity } from '../lib/set-participant-boundary';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { isActiveSupplementRound, readParticipantRound } from '../model/set-round';
+import { requireReady } from '../model/exam-readiness';
 import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 import {
     allowsPostContestView,
@@ -117,6 +118,7 @@ import {
     isExamPaperWindowClosed,
     isSameExamAttempt,
     legacyExamAttemptTag,
+    legacyExamRoundId,
     matchesExamAttemptIdentity,
     normalizeExamPaperPids,
     parseFrozenExamPaperPids,
@@ -268,6 +270,7 @@ async function loadExamPaperPoolKinds(domainId: string, tid: ObjectId, poolPids:
 async function writeExamPaperStart(domainId: string, tid: ObjectId, uid: number, tdoc: any): Promise<any> {
     if (!isExamPaperDrawEnabled(tdoc)) {
         const issued = await captureLegacyPaper(domainId, tdoc, tdoc.pids);
+        await requireReady(domainId, tid.toHexString(), uid);
         const startAt = assertExamPaperCanStart(tdoc, null);
         const examJournalAfter = new ObjectId();
         const updated = await document.setStatusIfCondition(
@@ -300,6 +303,7 @@ async function writeExamPaperStart(domainId: string, tid: ObjectId, uid: number,
         throw error;
     }
     const issued = await captureLegacyPaper(domainId, tdoc, examPaperPids);
+    await requireReady(domainId, tid.toHexString(), uid);
     const startAt = assertExamPaperCanStart(tdoc, null);
     const examJournalAfter = new ObjectId();
     const updated = await document.setStatusIfCondition(
@@ -415,6 +419,7 @@ async function writeExamPaperRetakeStart(domainId: string, tid: ObjectId, uid: n
     const used = examAttemptsUsed(latest);
     const pass = readExamPassScore(live);
     const issued = await captureLegacyPaper(domainId, live, examPaperPids ?? live.pids);
+    await requireReady(domainId, tid.toHexString(), uid);
     const startAt = assertExamPaperCanStart(formalLive, null);
     const examJournalAfter = new ObjectId();
     const $set: Record<string, unknown> = { startAt, examJournalAfter, examAttemptsUsed: used, ...issued };
@@ -1976,7 +1981,9 @@ async function loadExamSwitchContests(handler: Handler, domainId: string, curren
         .map((item) => ({ id: item.docId.toHexString(), title: item.title }));
 }
 
-async function ensureExamModeAccess(handler: Handler | ConnectionHandler, domainId: string, tid: ObjectId, tdoc: any) {
+async function ensureExamModeAccess(
+    handler: Handler | ConnectionHandler, domainId: string, tid: ObjectId, tdoc: any, requireBoundClient = false,
+) {
     const vg = (global as any).Hydro?.model?.vigilguard;
     const sessionKey = vg?.clientSessionKeyFromSession
         ? vg.clientSessionKeyFromSession((handler as any).session)
@@ -1998,7 +2005,7 @@ async function ensureExamModeAccess(handler: Handler | ConnectionHandler, domain
     }
     const clientSessionState = resolveActiveClientSessionStateSafe(rawClientSession, domainId, handler.user._id, tid);
     const unmatchedClientSession = !isAdminBypass && clientSessionState !== 'none' && clientSessionState !== 'bound';
-    if (unmatchedClientSession) {
+    if (unmatchedClientSession || (requireBoundClient && clientSessionState !== 'bound')) {
         throw new PermissionError(PERM.PERM_ATTEND_CONTEST);
     }
     let tsdoc = await contest.getStatus(domainId, tid, handler.user._id);
@@ -2039,7 +2046,7 @@ async function ensureExamModeAccess(handler: Handler | ConnectionHandler, domain
             await contest.attend(domainId, tid, handler.user._id, { subscribe: 1 });
             tsdoc = await contest.getStatus(domainId, tid, handler.user._id);
         }
-        if (tsdoc?.attend && !tsdoc.startAt) {
+        if (tsdoc?.attend && !tsdoc.startAt && clientSessionState === 'none' && !contest.isClientRequired(tdoc)) {
             const control = await readExamControlSafe(domainId, tid, handler.user._id);
             if (!control?.paused && !control?.networkWait?.waiting) {
                 const { startAt } = await startLegacyClock(domainId, tdoc, handler.user._id, contest.setStatus);
@@ -2262,7 +2269,6 @@ class PaperLayoutHandler extends PaperBaseHandler {
                 now,
                 tsdoc: this.tsdoc ?? null,
                 invitationRequired: !!this.tdoc._code && !this.tsdoc?.attend,
-                canRetakeLegacy,
                 statusUrl: controlStatusUrl(this, 'paper', this.tid),
             })
             : null;
@@ -2804,6 +2810,9 @@ class PaperStartHandler extends PaperBaseHandler {
                 expectedControlVersion: this.optionalControlVersion(),
                 resumingExistingOpenRound: startIntent === 'resume',
             });
+            const remember = await requireReady(domainId, this.tid.toHexString(), this.user._id, {
+                roundId: startIntent === 'resume' ? legacyExamRoundId(latest) : null, roundNo: examAttemptsUsed(latest) + 1,
+            });
             if (isExamDraftsClearing(latest)) {
                 if (isExamPaperDrawEnabled(current)) assertFrozenExamPaperPids(current, latest);
                 latest = await clearPreviousExamDrafts(domainId, this.tid, this.user._id, latest);
@@ -2813,11 +2822,16 @@ class PaperStartHandler extends PaperBaseHandler {
                 assertExamPaperCanStart(formalDoc, latest);
                 latest = await writeExamPaperStart(domainId, this.tid, this.user._id, formalDoc);
             }
+            if (remember) await remember({ roundId: legacyExamRoundId(latest), roundNo: examAttemptsUsed(latest) + 1 });
             return { tsdoc: latest, formal: formalDoc, intent: startIntent };
         });
         this.tdoc = formal;
         this.tsdoc = tsdoc;
         await OplogModel.log(this, 'paper.start', { tid: this.tid, startAt: tsdoc.startAt, intent });
+        if (this.session?.examSessionId) {
+            const { syncOpenedVigilRound } = require('./vigil-integration') as typeof import('./vigil-integration');
+            await syncOpenedVigilRound(this, this.tid, examAttemptsUsed(tsdoc) + 1);
+        }
         this.response.body = {
             started: true,
             startAt: tsdoc.startAt,
@@ -3370,11 +3384,12 @@ async function renderBoundHomeworkExamMode(handler: Handler, domainId: string, t
             now,
             tsdoc: tsdoc ?? null,
             invitationRequired: !!tdoc._code && !tsdoc?.attend,
+            explicitClientStart: true,
             statusUrl: controlStatusUrl(handler, 'paper', tid),
         })
         : null;
     const obscuredByControl = examControl?.obscurePaper === true;
-    const open = !obscuredByControl && homeworkStatementsOpen(tdoc, tsdoc, manager, studentHasActiveRound);
+    const open = !obscuredByControl && (manager || isAdminBypass || !!tsdoc?.startAt) && homeworkStatementsOpen(tdoc, tsdoc, manager, studentHasActiveRound);
     const pids = (Array.isArray(tdoc.pids) ? tdoc.pids : []).filter((pid: unknown): pid is number => (
         typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0
     ));
@@ -3478,6 +3493,35 @@ interface ExamLoadGate {
     isValidClientSessionForContest(key: string, domainId: string, contestId: ObjectId, uid: number): Promise<boolean>;
 }
 
+/** Legacy contests have no RoundDoc. Entering the waiting room must not issue the paper or start a timer. */
+class ExamModeStartHandler extends Handler {
+    @param('tid', Types.ObjectId)
+    async post(_domainId: string, tid: ObjectId) {
+        tid = resolveAuthoritativeRouteTid(this, tid);
+        const domainId = this.domain._id;
+        const uid = this.user._id;
+        const expectedControlVersion = parseOptionalExpectedControlVersion(this.request.body, this.request.query);
+        const startAt = await withLegacyExamParticipant(domainId, tid, uid, async () => {
+            const tdoc = await contest.get(domainId, tid);
+            if (!tdoc || tdoc.domainId !== domainId || tdoc.rule === 'exam' || tdoc.setConfig) throw new ValidationError('contest');
+            contest.requirePublishedForStudent(tdoc, false);
+            const { tsdoc, isAdminBypass, previewMode } = await ensureExamModeAccess(this, domainId, tid, tdoc, true);
+            const live = tsdoc?.startAt ? contest.isOngoing(tdoc, tsdoc) : contest.isOngoing(tdoc);
+            if (isAdminBypass || previewMode || !tsdoc?.attend || !live) throw new ValidationError('startAt');
+            const control = require('../model/exam-control') as typeof import('../model/exam-control');
+            await control.assertParticipantCanOpenRound(domainId, tid, uid, { expectedControlVersion });
+            const remember = await requireReady(domainId, tid.toHexString(), uid, { roundId: legacyExamRoundId(tsdoc), roundNo: 1 });
+            const start = tsdoc.startAt ?? (await startLegacyClock(domainId, tdoc, uid, contest.setStatus)).startAt;
+            if (remember) await remember({ roundId: legacyExamRoundId({ startAt: start }), roundNo: 1 });
+            return start;
+        });
+        await OplogModel.log(this, 'exam_mode.start', { tid, startAt });
+        const { syncOpenedVigilRound } = require('./vigil-integration') as typeof import('./vigil-integration');
+        await syncOpenedVigilRound(this, tid, 1);
+        this.response.body = { started: true, startAt };
+    }
+}
+
 class ExamModeEntryHandler extends Handler {
     examLoad?: ReturnType<typeof logExamWorkspace>;
 
@@ -3558,11 +3602,12 @@ class ExamModeEntryHandler extends Handler {
                 tsdoc: tsdoc ?? null,
                 invitationRequired: !!tdoc._code && !tsdoc?.attend,
                 isTeamMember: teamContext?.teamRole === 'member',
+                explicitClientStart: true,
                 statusUrl: controlStatusUrl(this, 'paper', tid),
             })
             : null;
         const obscuredByControl = examControl?.obscurePaper === true;
-        const hideProblemsBeforeStart = (contest.isNotStarted(tdoc) && !isAdminBypass) || obscuredByControl;
+        const hideProblemsBeforeStart = ((!tsdoc?.startAt || contest.isNotStarted(tdoc)) && !isAdminBypass) || obscuredByControl;
         const workspaceTdoc = hideProblemsBeforeStart ? { ...tdoc, pids: [], allowPrint: false } : tdoc;
 
         // Resolve problem dict so the workspace can render the problem list inline.
@@ -4794,7 +4839,8 @@ async function completeLocalContestBinding(input: {
                     machineId: machineId || undefined,
                 });
                 const hasNonDefaultControl = Boolean(
-                    studentControl.controlVersion > 0
+                    studentControl.roundNo !== null
+                    || studentControl.controlVersion > 0
                     || studentControl.paused
                     || studentControl.seatLabel !== null
                     || (
@@ -5282,6 +5328,7 @@ export async function apply(ctx: Context) {
     ctx.Route('exam_mode_home', '/exam-mode', ExamModeHomeHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('exam_mode_select', '/api/exam-mode/select', ExamModeSelectHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('exam_mode_select_status', '/api/exam-mode/select-status', ExamModeSelectStatusHandler, PRIV.PRIV_USER_PROFILE);
+    ctx.Route('exam_mode_start', '/exam-mode/:tid/start', ExamModeStartHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('exam_mode_entry', '/exam-mode/:tid', ExamModeEntryHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('exam_mode_file_download', '/exam-mode/:tid/file/:type/:filename', ContestFileDownloadHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('exam_mode_problems', '/exam-mode/:tid/problems', ExamModeProblemListHandler, PRIV.PRIV_USER_PROFILE);

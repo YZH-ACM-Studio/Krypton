@@ -410,6 +410,31 @@ describe('configured sets runtime integrations', () => {
         expect(result.rows[2][1]).to.include({ raw: 9, formalSubmitted: false });
     });
 
+    [0, 1799_999, 1800_000].forEach((remaining) => {
+        it(`rechecks opening after statement capture with ${remaining} ms left`, async () => {
+            const { openOrResumeRound } = require(roundPath) as typeof import('../src/model/set-round');
+            const settings = storedContest.setConfig.settings;
+            settings.codePolicy = 'highest';
+            settings.personalLimit = { hours: 0.5, requireFullWindow: true };
+            const issuedAt = new Date(+storedContest.endAt - remaining);
+            const input = {
+                domainId: 'test', tid: storedContest.docId, uid: 7, settings,
+                clock: () => data.get('contest.issuedStatements')?.length ? issuedAt : new Date(),
+                beginAt: storedContest.beginAt, endAt: storedContest.endAt, poolPids: storedContest.pids,
+                poolKinds: new Map([[1, 'programming' as const]]), randomInt: () => 0,
+            };
+            if (remaining < 1800_000) {
+                await rejects(openOrResumeRound(input), (e: unknown) => e instanceof ValidationError);
+                expect(data.get('contest.rounds') ?? []).to.have.length(0);
+            } else {
+                const issued = await openOrResumeRound(input);
+                expect(+issued.startedAt).to.equal(+issuedAt);
+                expect(+issued.baseDeadlineAt).to.equal(+storedContest.endAt);
+            }
+            expect(data.get('contest.issuedStatements')).to.have.length(1);
+        });
+    });
+
     it('issues a new draw after hand-in, resumes it unchanged, and hides the pool from participants', async () => {
         const { openOrResumeRound } = require(roundPath) as typeof import('../src/model/set-round');
         const settings = storedContest.setConfig.settings;
@@ -421,7 +446,7 @@ describe('configured sets runtime integrations', () => {
         for (const pid of [2, 3]) problems.set(pid, { ...problems.get(1), docId: pid });
         addRound(1, true).paperPids = [1, 2];
         const input = {
-            domainId: 'test', tid: storedContest.docId, uid: 7, settings, now: new Date(),
+            domainId: 'test', tid: storedContest.docId, uid: 7, settings,
             beginAt: storedContest.beginAt, endAt: storedContest.endAt, poolPids: storedContest.pids,
             poolKinds: new Map(storedContest.pids.map((pid) => [pid, 'programming' as const])), randomInt: () => 0,
         };
@@ -449,7 +474,7 @@ describe('configured sets runtime integrations', () => {
         settings.retake.extra = 1;
         addRound(1, true);
         await rejects(openOrResumeRound({
-            domainId: 'test', tid: storedContest.docId, uid: 7, settings, now: new Date(),
+            domainId: 'test', tid: storedContest.docId, uid: 7, settings,
             beginAt: storedContest.beginAt, endAt: storedContest.endAt, poolPids: storedContest.pids,
             poolKinds: new Map([[1, 'programming']]), randomInt: () => 0,
         }), (e: unknown) => e instanceof ValidationError && /还缺 1 道题/.test(e.params[2]));

@@ -27,6 +27,11 @@ it('only the latest visible, matching workspace can report and raw credentials s
         assert.equal(resolveVigilPage(page, identity, { ...row, ...wrong }), null);
     }
     assert.equal(resolveVigilPage({ ...page, stage: 'roundOpened' }, identity, row), null);
+    const obscured = pendingVigilPage(identity, {
+        ...workspace, locked: null, window: { startAt: new Date().toISOString() },
+        examControl: { obscurePaper: true, readiness: { blocking: ['recording'] } },
+    }, row);
+    assert.equal(obscured?.stage, 'waitingVisible');
     const newer = pendingVigilPage(identity, { ...workspace, locked: null, window: { startAt: new Date().toISOString() } }, row);
     assert.equal(newer?.stage, 'roundOpened');
     assert.equal(resolveVigilPage(page, identity, row), null);

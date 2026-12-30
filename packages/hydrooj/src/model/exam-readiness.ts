@@ -218,14 +218,21 @@ export interface ReadinessContext {
     remember: (decision: Admission) => Promise<void>;
 }
 
-const active = new AsyncLocalStorage<ReadinessContext | null>();
+interface ReadinessRequest {
+    scope: ReadinessContext | null;
+    recheckUnmanaged?: (domain: string, tid: string, uid: number) => Promise<void>;
+}
 
-export function withReadiness<T>(scope: ReadinessContext | null, run: () => Promise<T>) {
-    return active.run(scope, run);
+const active = new AsyncLocalStorage<ReadinessRequest>();
+
+export function withReadiness<T>(
+    scope: ReadinessContext | null, run: () => Promise<T>, recheckUnmanaged?: ReadinessRequest['recheckUnmanaged'],
+) {
+    return active.run({ scope, recheckUnmanaged }, run);
 }
 
 function matching(domainId: string, tid: string, uid: number) {
-    const scope = active.getStore();
+    const scope = active.getStore()?.scope;
     if (!scope) return null;
     const { target } = scope.current;
     if (target.domainId !== domainId || target.tid !== tid || target.uid !== uid) {
@@ -243,8 +250,11 @@ export function readinessForStudent(domainId: string, tid: string, uid: number, 
 /** Called under the write boundary. Only local version and identity reads are allowed here. */
 export async function requireReady(domainId: string, tid: string, uid: number, intent?: GateIntent, controlVersion?: number) {
     const scope = matching(domainId, tid, uid);
-    if (!scope) return null;
-    if (!await scope.revalidate()) throw new ValidationError('target_changed', null, localizedErrorText`考试设备或设置已更新，请确认后重试。`);
+    if (!scope) {
+        await active.getStore()?.recheckUnmanaged?.(domainId, tid, uid);
+        return null;
+    }
+    if ((intent && !sameRound(scope.current.intent, intent)) || !await scope.revalidate()) throw new ValidationError('target_changed', null, localizedErrorText`考试设备或设置已更新，请确认后重试。`);
     const current = { ...scope.current, now: Date.now(), intent: intent ?? scope.current.intent };
     if (controlVersion !== undefined && current.controlVersion !== controlVersion) denied();
     if (!decideReadiness(current).mayResume) denied();

@@ -21,7 +21,7 @@ export async function postWorkspaceStart(
     await postJson(url, body, fallback);
   } else {
     const body = new URLSearchParams();
-    if (ws.kind === 'homework') body.set('operation', 'start');
+    if (ws.kind === 'homework' && ws.mode !== 'client') body.set('operation', 'start');
     if (ws.kind === 'paper') body.set('startIntent', ws.locked?.reason === 'retry_retake' ? 'resume' : action);
     if (options.expectedControlVersion !== undefined) {
       body.set('expectedControlVersion', String(options.expectedControlVersion));

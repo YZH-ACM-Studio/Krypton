@@ -4,9 +4,12 @@ import { type Collection, type Document, MongoServerError, ObjectId } from 'mong
 import { Logger } from '@hydrooj/utils';
 import {
     isRecord, parseVigilSitting, resolveVigilLayers, validateVigilLayer, VIGIL_CHECKS, vigilScopeMatches,
-    type VigilCheck, type VigilLayer, type VigilOperation, type VigilRuntimeView, type VigilScope,
+    type VigilCheck, type VigilLayer, type VigilOperation, type VigilRuntimeView, type VigilScope, type VigilSitting,
 } from '@hydrooj/common';
 import { localizedErrorText, PermissionError, ValidationError } from '../error';
+import type { VigilClientSessionDoc } from '../interface';
+import type { EndpointSeatBindingDoc } from './endpoint-seat-binding';
+import type { ExamEventDoc } from './exam-event';
 import { parseChecks } from './exam-readiness';
 import { projectChecks, projectMachines, projectVigilOperation, type RuntimeSeat } from './vigil-runtime-projection';
 
@@ -98,6 +101,70 @@ function id(value: unknown): string {
 
 function positive(value: unknown): number {
     return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : invalid();
+}
+
+export function parseBaselineRequest(body: unknown) {
+    if (!isRecord(body)) invalid();
+    const { resetTransfer, ...raw } = body;
+    if ('resetTransfer' in body && resetTransfer !== true) invalid();
+    return { sitting: parseVigilSitting(raw), resetTransfer: resetTransfer === true };
+}
+
+export function runtimeDeadline(endsAt: number, window: {
+    roundState: string | null; canEnterAfterContestEnd: boolean; effectiveDeadlineAt: string | null;
+}, now: number) {
+    if (window.roundState !== 'open' || !window.canEnterAfterContestEnd || !window.effectiveDeadlineAt) return endsAt;
+    const personal = Date.parse(window.effectiveDeadlineAt);
+    if (!Number.isFinite(personal)) changed();
+    return personal > now ? Math.max(endsAt, personal) : endsAt;
+}
+
+async function lookupSitting(db: Database, candidate: Omit<VigilSitting, 'eventId'>) {
+    const { domainId, uid, tid, machineId, sessionId, bindingEpoch, bindingRev } = candidate;
+    if (!/^[a-f0-9]{24}$/.test(tid)) invalid();
+    const contestId = new ObjectId(tid);
+    const session = await db.collection<VigilClientSessionDoc>('vigil.client_sessions').findOne({
+        domainId, contestId, machineId, uid, vigilSessionId: sessionId, bindingEpoch, bindingRevision: bindingRev,
+        active: true, expiresAt: { $gt: new Date() },
+    }, { projection: { _id: 1 } });
+    if (!session) return { state: 'pending' as const };
+    const seat = await db.collection<EndpointSeatBindingDoc>('exam.endpointSeatBindings').findOne({
+        domainId, status: 'active', endpointId: machineId, revision: bindingRev,
+    }, { projection: { schoolId: 1, classroomId: 1, sourceSeatId: 1 } });
+    if (!seat) changed();
+    const events = await db.collection<ExamEventDoc>('exam.events').find({
+        domainId, type: 'krypton', contestId, lifecycle: 'scheduled', schoolId: seat.schoolId,
+    }, { projection: { ownerUid: 1, revision: 1 } }).limit(2).toArray();
+    if (!events.length) return { state: 'unmanaged' as const };
+    if (events.length !== 1) {
+        log.error('ambiguous runtime activity domain=%s tid=%s school=%s', domainId, tid, seat.schoolId);
+        changed();
+    }
+    const [event] = events;
+    return { state: 'active' as const, seat, event };
+}
+
+export async function discoverRuntimeTarget(db: Database, body: unknown) {
+    if (!isRecord(body) || 'eventId' in body) invalid();
+    const target = parseVigilSitting({ ...body, eventId: 'pending' });
+    const found = await lookupSitting(db, target);
+    if (found.state !== 'active') return found;
+    return {
+        state: found.state, ownerUid: positive(found.event.ownerUid),
+        target: { ...target, eventId: found.event._id.toHexString() },
+    };
+}
+
+export async function scopedRuntimeSeat(db: Database, event: ExamEventDoc, target: VigilSitting): Promise<RuntimeSeat | null> {
+    if (event.domainId !== target.domainId || event.contestId?.toHexString() !== target.tid
+        || event._id.toHexString() !== target.eventId) return null;
+    const found = await lookupSitting(db, target);
+    if (found.state !== 'active' || !event._id.equals(found.event._id) || event.revision !== found.event.revision
+        || !event.schoolId.equals(found.seat.schoolId) || event.ownerUid !== found.event.ownerUid) return null;
+    return {
+        machineId: target.machineId, bindingRev: target.bindingRev, sitting: target,
+        roomId: found.seat.classroomId.toHexString(), seatId: found.seat._id.toHexString(), label: found.seat.sourceSeatId,
+    };
 }
 
 function why(body: Record<string, unknown>): string {
@@ -202,7 +269,7 @@ function localPlan(s: Loaded, layer: VigilLayer, op: Operation): VigilOperation 
     };
 }
 
-type Load = (domain: string, event: string, actor: number) => Promise<RuntimeSnapshot | null>;
+type Load = (domain: string, event: string, actor: number, single?: VigilSitting) => Promise<RuntimeSnapshot | null>;
 type SavePolicy = (s: RuntimeSnapshot, actor: number, required: VigilCheck[]) => Promise<VigilRuntimeView['policy']>;
 
 export class RuntimeRepository {
@@ -216,11 +283,14 @@ export class RuntimeRepository {
     private get operations() { return this.db.collection<Operation>('vigil.runtimeOperations'); }
 
     async indexes() {
+        await this.db.collection('vigil.client_sessions').createIndex(
+            { domainId: 1, contestId: 1, machineId: 1, active: 1 }, { name: 'vigil_runtime_sitting' },
+        );
         await this.operations.createIndex({ domainId: 1, eventId: 1, tid: 1, type: 1, createdAt: -1 }, { name: 'vigil_operation_history' });
     }
 
-    private async load(domain: string, event: string, actor: number): Promise<Loaded> {
-        const s = await this.snapshot(domain, event, actor);
+    private async load(domain: string, event: string, actor: number, single?: VigilSitting): Promise<Loaded> {
+        const s = await this.snapshot(domain, event, actor, single);
         if (!s || s.domainId !== domain || s.eventId !== event || !Object.values(s.rights).some(Boolean)) throw new PermissionError();
         if (s.seats.length > 1000 || new Set(s.seats.map((v) => v.machineId)).size !== s.seats.length) changed();
         const profiles = await this.profiles.find({ _id: { $in: profileIds(s) } }).sort({ _id: 1 }).toArray();
@@ -484,7 +554,8 @@ export class RuntimeRepository {
         if (!stopping && op.expiresAt.getTime() <= Date.now()) return response;
         let s: Loaded;
         try {
-            s = await this.load(domainId, eventId, actor);
+            const single = op.type === 'baseline' ? op.seats[0]?.sitting ?? changed() : undefined;
+            s = await this.load(domainId, eventId, actor, single);
         } catch (error) {
             if (error instanceof PermissionError) return response;
             throw error;
@@ -497,7 +568,8 @@ export class RuntimeRepository {
         } else {
             if (raw.tid !== s.tid || !['apply', 'confirm', 'resume', 'pause', 'cancel'].includes(String(command))) return response;
             if (op.type === 'baseline') {
-                if (actor !== op.actorUid || op.phase !== 'active' || op.requestJson !== JSON.stringify(planRequest(op, s.layers))) return response;
+                if (actor !== op.actorUid || op.phase !== 'active' || op.expiresAt.getTime() > s.endsAt
+                    || op.requestJson !== JSON.stringify(planRequest(op, s.layers))) return response;
             } else {
                 const layer = validateVigilLayer(JSON.parse(op.edit?.definition ?? changed()));
                 if (!mayEdit(s, layer.scope)) return response;
@@ -529,12 +601,12 @@ export class RuntimeRepository {
     }
 
     /** Create a server-owned plan only after the OJ has bound this exact seat to the sitting. */
-    async baseline(target: unknown, owner: number) {
+    async baseline(target: unknown, owner: number, resetTransfer = false) {
         const sitting = parseVigilSitting(target);
-        const s = await this.load(sitting.domainId, sitting.eventId, owner);
+        const s = await this.load(sitting.domainId, sitting.eventId, owner, sitting);
         const seat = s.seats.find((v) => isDeepStrictEqual(v.sitting, sitting));
         if (!seat || s.tid !== sitting.tid) changed();
-        if (!s.layers.some((l) => vigilScopeMatches(l, seat))) return null;
+        if (!resetTransfer && !s.layers.some((l) => vigilScopeMatches(l, seat))) return null;
         const op = this.order(s, owner, '入场时加载已保存的客户端参数', 'baseline');
         op.seats = [seat];
         op.policyRev = Math.max(1, ...s.profiles.map((p) => p.revision));

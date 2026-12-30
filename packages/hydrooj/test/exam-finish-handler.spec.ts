@@ -12,16 +12,17 @@ interface Endpoint {
     post(): Promise<void>;
 }
 
-async function setup(t: import('node:test').TestContext, mode: 'configured' | 'legacy' | 'selector' | 'member' | 'plain' = 'configured') {
+async function setup(t: import('node:test').TestContext, mode: 'configured' | 'legacy' | 'selector' | 'member' | 'captain' | 'plain' = 'configured') {
     const tid = new ObjectId();
     const teamId = new ObjectId();
+    const team = mode === 'member' || mode === 'captain';
     const config = { ...createDraftConfig('exam'), publication: 'published' };
     config.settings.earlyHandIn = true;
     config.settings.retake.extra = 0;
     const tdoc = {
         domainId: 'school', docId: tid, rule: mode === 'plain' ? 'acm' : 'exam', pids: [1],
         beginAt: new Date(Date.now() - 3600_000), endAt: new Date(Date.now() + 3600_000),
-        ...mode === 'configured' || mode === 'member' ? { setConfig: config } : {},
+        ...mode === 'configured' || team ? { setConfig: config } : {},
     };
     const status: Record<string, unknown> = { attend: 1, startAt: new Date(Date.now() - 1000) };
     const round = {
@@ -31,7 +32,7 @@ async function setup(t: import('node:test').TestContext, mode: 'configured' | 'l
     const client = {
         uid: 202, domainId: 'school', contestId: mode === 'selector' ? null : tid, bindingEpoch: 3,
         expiresAt: tdoc.endAt, machineId: 'machine', vigilSessionId: 'active', active: true,
-        ...mode === 'member' ? { participationMode: 'team', teamRole: 'member', teamId, teamRevision: 2 } : {},
+        ...team ? { participationMode: 'team', teamRole: mode, teamId, teamRevision: 2, capabilities: { canSubmit: mode === 'captain' } } : {},
     };
     const changes = {
         beforeWrite: () => {}, brokenReply: false, answer: 1, control: 0, version: 7, started: true,
@@ -63,8 +64,8 @@ async function setup(t: import('node:test').TestContext, mode: 'configured' | 'l
                 Object.assign(status, { clientFinishedAt: new Date(), clientFinishedOperationId: mark.operationId });
             },
         },
-        '../model/contest-team': { getTeamByMember: async () => ({ teamId, captainUid: 204, revision: 2 }) },
-        '../model/contest-participation': { getParticipationMode: () => mode === 'member' ? 'team' : 'individual', isTeamBatchFinalizationPending: () => false },
+        '../model/contest-team': { getTeamByMember: async () => ({ teamId, captainUid: mode === 'captain' ? 202 : 204, revision: 2 }) },
+        '../model/contest-participation': { getParticipationMode: () => team ? 'team' : 'individual', isTeamBatchFinalizationPending: () => false },
         '../model/exam-control': { getParticipantControl: async () => ({ controlVersion: changes.control }) },
         '../model/set-round': {
             isActiveSupplementRound: () => round.supplementPids.length > 0,
@@ -175,6 +176,17 @@ for (const mode of ['selector', 'member', 'plain'] as const) {
         assert.equal('roundNo' in f.calls[0].intent, false);
     });
 }
+it('a captain can submit the supplement at the revision that revoked the original finish', async (t) => {
+    const f = await setup(t, 'captain');
+    f.round.state = 'closed';
+    f.round.supplementPids.push(1);
+    f.changes.control = 3;
+    const preview = await f.preview();
+    assert.equal((await f.confirm(preview)).state, 'accepted');
+    assert.equal(f.calls[0].intent.controlVersion, 3);
+    assert.deepEqual(f.writes, ['finalize', 'mark']);
+});
+
 it('returns an explicit refusal if early hand-in stops being legal before a retry', async (t) => {
     const f = await setup(t);
     const preview = await f.preview();

@@ -20,6 +20,7 @@ parser.add_argument("--case", type=Path, required=True)
 parser.add_argument("--port", type=int, required=True)
 parser.add_argument("--screens", type=int, required=True)
 parser.add_argument("--no-contest-recording", action="store_true")
+parser.add_argument("--progress", action="store_true")
 parser.add_argument("--delay-first-dvr", type=float, default=0)
 parser.add_argument("--fail-first-dvr", action="store_true")
 args = parser.parse_args()
@@ -45,6 +46,7 @@ from fastapi.responses import JSONResponse  # noqa: E402
 from app.api.recording_downloads import download_router, token_router  # noqa: E402
 from app.api.srs_callbacks import router  # noqa: E402
 from app.models import ExamSession, OjContest  # noqa: E402
+from app.services.recording_progress import install_targets  # noqa: E402
 from app.services.database import get_session, init_db  # noqa: E402
 
 init_db()
@@ -77,6 +79,17 @@ with get_session() as db:
                 updated_at=now,
             )
         )
+    db.flush()
+    if args.progress:
+        for index in range(args.screens):
+            session = db.get(ExamSession, f"local-{index}")
+            install_targets(db, session, {}, {
+                "nodeId": "legacy", "planId": "b" * 24,
+                "screen": {
+                    "url": f"rtmp://127.0.0.1:1935/live-record/{cid}_repro{index}_screen_g7",
+                    "streamGeneration": 7,
+                },
+            }, now)
     db.commit()
 
 app = FastAPI()

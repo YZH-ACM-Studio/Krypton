@@ -568,6 +568,10 @@ export default class RecordModel {
                             });
                         }
                     }
+                    if (data.contestTeamId && !binding?.roundId) {
+                        const { requireReady } = require('./exam-readiness') as typeof import('./exam-readiness');
+                        await requireReady(domainId, args.contest.toHexString(), uid);
+                    }
                     return RecordModel.coll.insertOne(data);
                 });
             } else if (

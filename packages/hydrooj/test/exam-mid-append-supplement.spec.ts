@@ -696,7 +696,7 @@ describe('ADD.2 mid-exam supplement answering, scoring, and downstream consisten
             settings: contestDoc.setConfig.settings,
             beginAt: T_BEGIN,
             endAt: T_END,
-            now,
+            clock: () => now,
             poolPids,
             poolKinds,
             issuedWithPaperPoints: true,

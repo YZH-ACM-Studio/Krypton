@@ -1,13 +1,27 @@
-# CLIENT_PROCTOR_MONITORING_DESIGN.md
+# Krypton 实时监考与客户端运行协议
 
-# Krypton 反作弊客户端 — 实时监考能力增强（直播 / 录屏 / 摄像头 / 事件 / 控制 / UI）
+## 统一升级后的工作方式
 
-> Companion to [`CLIENT_REQUIRED_CONTEST_DESIGN.md`](CLIENT_REQUIRED_CONTEST_DESIGN.md) 与 [`CLIENT_FLUENT_REDESIGN.md`](CLIENT_FLUENT_REDESIGN.md)。
-> 本文档记录在 client-required-contest 与 Fluent 重设计基础上，**为 OJ-Vigil-Client 三方系统补齐"老师能实时看见学生屏幕 / 摄像头 / 行为日志，并能远程下发监考命令"** 的设计与实施计划。
+本节以及第 9、10、14 节记录当前行为。原始设计与 2026 年 5 月实施清单用于追溯早期决策。具体请求字段见 [三端协议样本](packages/common/tests/fixtures/vigil-runtime-v1.json)，录像来源与停服操作见 [SRS 手册](ops/srs/README.md)。
+
+### 入场与开卷
+
+- Windows 自动启动常驻服务。学生启动 GUI 后依次核对服务连接、终端身份、座位、设备可用性和本次业务心跳。座位未绑定时保留原生绑定输入，网络异常时显示可重试的原因。GUI 与 Service 各自报告 `runtime_hello`，本次连接的能力和实际自检结果决定可执行动作。
+- GUI 用一次性票据 POST 到 OJ `/vigil-entry`。登录、选场、候考、交卷确认及反馈由页面维护。定向预登录只接受指定场次。唯一允许入场的候选直接进入，多场选场。服务端在切场确认后才推进 `bindingEpoch`。登录和到达候考页不代替点击开始。
+- `/api/vigil/runtime-target` 依据已认证会话和本校绑定座位确定活动。`/api/vigil/settings-baseline` 取单机有效配置。`settings-authorize` 和 `preflight-authorize` 在下发时再次核对目标。按平台、机房、单机和本场叠加，单机配置跟随机器。补传、截图等参数可即时调整，需要重启的视频先确认再少量试用，按路验证写入后继续，失败流仅尝试一次恢复最近有效参数。
+- `/teach/:type/:id/readiness` 和逐人详情复用同一审批。必过项按场选择，默认提醒。新机器独立检查。开卷、恢复和写入校验当前身份、轮次和控制版本。超时、暂停、网络等待优先。录像就绪由当前会话各必录流的写入证据确定。
+- 配置化题集使用轮次，旧式考试 POST `/paper/:tid/start`，旧式比赛和作业 POST `/exam-mode/:tid/start`。两类工作台的 `round/recovery-drafts` 只恢复同一学生同卷草稿。正式提交和计分独立。`/api/exam-mode/finish` 以同一操作号预览、确认和查证。Vigil 通过 `/api/vigil/finish-status` 对账。重试必须先确认原请求未送达、题卷及作答版本和控制状态未变化。还有补考机会时可留在概况页。退出、交卷、撤销、追加题补答分别记录。
+- `adjust_client_performance` 和 `approve_open_exception` 由所有者、完整权限管理员或本场明确授权的协作者使用。监考台通过 OJ `/api/admin/vigil/exams/:tid/proctor` 校验当前管理权限。单发绑定指定机器、会话和代次。普通提醒、点击确认和单选回复分别记录送达与实际操作。持续有效通知可补收。诊断仅回传有限字段，报告、日志和统计中禁止包含凭据和作答内容。
+
+### 视频墙
+
+OJ `/api/admin/vigil/exams/:tid/wall` 按监考人和页面做预览、替换、查询、续租和释放。选择携带机器、会话、绑定代次和画面类型。每场视频墙合计 50 个画面，双画面占两个名额。放大复用原播放器，隐藏页面、换人或撤权释放对应观看。原单人监看保留独立租约。停止观看不改变录像计划。
+
+视频墙使用 Vigil `/api/vigil/wall/{streamId}` 的 HTTP-FLV 地址与 `X-Vigil-Wall` 请求头。跨源时须允许实际监考站点和该请求头。旧的 `/vigil-flv` 和 `/vigil-hls` 路径仍供原单人监看或历史录像使用。实时播放和录像写入分别核对，推流 URL 携带流代次。命令只接受包内有实现的动作和有边界的参数。
 
 ---
 
-## 0. 摘要
+## 0. 原始设计摘要
 
 ### 0.1 目标
 
@@ -1019,7 +1033,7 @@ URL 状态：`/admin/vigil/exams/:cid?page=2&status=anomaly,offline&sort=status_
 
 ### 9.1 连接和审批
 
-UINext 从 OJ 的 `/api/admin/vigil/dashboard-token` 取得地址和令牌，在 `/api/ws/dashboard` 建立认证连接。连接时接收 `dashboard.snapshot`，未选择比赛时接收全局动态。选择比赛后仍能接收全局审批事件 `approval_request` 和 `approval_resolved`。客户端与 Vigil Server 仍通过 `/api/ws/clients/{clientId}` 通信。
+UINext 从 OJ 的 `/api/admin/vigil/dashboard-token` 取得地址和令牌。监考台以 `view=contest` 连接 `/api/ws/dashboard`，选场订阅前不接收全局快照。审批请求和结果均带 `contestId`，只投递给相应场次。每条连接从 1 开始递增 `sequence`，确认和心跳也计入。新连接或序号不连续时，重新订阅并读取 HTTP 名单与审批，保留期间收到的较新状态。
 
 ### 9.2 比赛订阅消息
 
@@ -1039,7 +1053,7 @@ HTTP 名单请求用 `page` 和 `page_size` 分页。连接建立、翻页或已
 {"subscribe":{"contestId":"abc123","page":1,"pageSize":30,"machineIds":["MX9F2","MX9F3"]}}
 ```
 
-服务端返回 `subscription_ack`。空数组表示当前页无机器，仍接收本场所有状态和命令回执。发送 `{"unsubscribe":true}` 恢复全局动态。单连接队列满时服务端以 1013 关闭连接。页面重连后恢复当前订阅，刷新名单和审批。
+服务端返回 `subscription_ack`。空数组表示当前页无机器，仍接收本场所有状态和命令回执。在按场订阅模式发送 `{"unsubscribe":true}` 后停止本场推送。单连接队列满时服务端以 1013 关闭连接。页面重连后恢复当前订阅，刷新名单和审批。
 
 ### 9.4 心跳
 
@@ -1271,32 +1285,9 @@ screenshotTimer_->setInterval(nextDelay);
 
 ## 14. 性能与压测
 
-### 14.1 300 学生场景资源估算
+分 80、300 和 500 台三档，学生机各发一路屏幕和一路摄像头。峰值须同时达到 1000 路实际发布且有录像写入、1–2 位老师合计 50 路画面，从达到目标后连续计时 10800 秒。验收记录分列合法切档、断线待核、非计划缺口和最终封装。核对每路学生、会话、机器、代次和来源。单看发布总数会漏掉一名学生缺一路和另一名学生重复发布的情况。
 
-| 资源                               | 估算                                            | 备注                  |
-| ---------------------------------- | ----------------------------------------------- | --------------------- |
-| 上行总带宽                         | 300 × (1.5 + 0.4) Mbps = 570 Mbps               | oj-vigil 千兆口约 60% |
-| 老师下行（同看 4 弹窗 = 8 路 HLS） | 8 × 1.9 = 15.2 Mbps                             | 浏览器可承受          |
-| SRS CPU                            | 600 路 RTMP 收 + HLS 转封装                     | 4 核 100% 上限可达    |
-| oj-vigil 内存                      | 4-6 GB                                          | 8 GB 起步             |
-| 录屏 1 场存储（开启时）            | 300 × 2h × 1.9 Mbps = 510 GB                    | 必须扩盘              |
-| WS 消息率                          | status 1/s + screenshot 5/s + event ~1/s = ~7/s | 可控                  |
-| 学生 CPU（软编 1080p）             | i5 8 代约 15-25% 单核                           | 不影响考试            |
-| 学生内存（推流 2 路 + webview）    | ~400 MB                                         | OK                    |
-
-### 14.2 压测脚本（Phase 4）
-
-`scripts/load_test.py` 模拟 N 个学生客户端：
-
-- 启动 N 个 `ffmpeg -re -i sample.mp4 -f flv rtmp://...`（用预录 mp4 假装屏幕推流）
-- 启动 N 个 ws connection，按真实频率发心跳 / 截屏 / event
-- 在另一台机器跑 K 个老师 dashboard ws connection + 拉 HLS
-
-阈值：
-
-- N=30：基线，必须完全顺畅
-- N=100：常规，CPU/带宽 ≤ 70%
-- N=300：峰值，CPU/带宽 ≤ 90%，无丢包，HLS 延迟 ≤ 5s
+每台两路合计码率为 R Mbps 时，500 台的媒体输入约为 500R Mbps，三小时原始媒体约为 675R GB（十进制）。播放另算 50 路各自的实测码率。节点还需要协议、音频、重试、封装和留存余量。按 [节点采集说明](ops/srs/README.md#录像写入进度) 核对连接、网络、持续写入和磁盘空间。压力发送端、服务端、录像节点与真实观看机分别采样。多轮开关监看后复查进程、播放器、句柄、队列和内存。模拟结果与实机数据分开记录。
 
 ---
 

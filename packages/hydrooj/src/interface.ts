@@ -558,6 +558,7 @@ export interface Tdoc extends Document {
      * that was never given a setConfig.
      */
     setConfig?: import('@hydrooj/common').SetConfig;
+    midExamAppendCount?: number;
     legacyDeadline?: { revision: number; late: import('@hydrooj/common').SetLatePolicy };
     setPoints?: import('@hydrooj/common').SetPaperPoints;
     setTargetScore?: number | null;

@@ -720,7 +720,7 @@ export async function previewMidExamAppend(input: {
 
 /**
  * Serialized, idempotent, crash-resumable mid-exam fixed-problem append (Q32-Q34, §3.2-§3.3, X18).
- * Strict lock order: withContestEditBoundary('write') -> withSetParticipantBoundary.
+ * Acquire the contest edit boundary first, then the team read boundary for teams, then the participant.
  */
 export async function applyMidExamAppend(input: {
     domainId: string;

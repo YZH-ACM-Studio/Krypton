@@ -425,6 +425,18 @@ describe('workspace overview', () => {
     }
   });
 
+  it.each(['contest', 'homework'] as const)('starts legacy client %s only when the student clicks', async (kind) => {
+    const start = `/exam-mode/${TID}/start`;
+    const user = await renderOverview(workspace({
+      kind, mode: 'client', phase: 'ready', locked: { reason: 'need_start' },
+      action: actionOf({ canStart: true, attended: true }), paper: null, window: windowOf({ durationMinutes: null }),
+      urls: urlsOf(`/exam-mode/${TID}`, { start }),
+    }));
+    expect(transport.postForm).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '开始作答' }));
+    await waitFor(() => expect(transport.postForm).toHaveBeenCalledWith(start, expect.any(URLSearchParams), expect.any(String)));
+  });
+
   it('starts another configured round without legacy paper facts', async () => {
     const start = `/paper/${TID}/round/start`;
     const user = await renderOverview(workspace({

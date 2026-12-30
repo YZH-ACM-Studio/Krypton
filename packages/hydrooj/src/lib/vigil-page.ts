@@ -46,7 +46,8 @@ export function pendingVigilPage(identity: Identity, workspace: unknown, row: un
         if (!isRecord(workspace) || workspace.mode !== 'client' || !target.tid || workspace.tid !== target.tid
             || !isRecord(workspace.window) || (isRecord(workspace.locked) && workspace.locked.reason === 'client_only')) return null;
         tid = target.tid;
-        stage = workspace.locked === null && typeof workspace.window.startAt === 'string'
+        const obscured = isRecord(workspace.examControl) && workspace.examControl.obscurePaper === true;
+        stage = workspace.locked === null && !obscured && typeof workspace.window.startAt === 'string'
             && Number.isFinite(Date.parse(workspace.window.startAt)) ? 'roundOpened' : 'waitingVisible';
     }
     const { trace, sessionTag, bindingEpoch } = target;

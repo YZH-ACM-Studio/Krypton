@@ -79,7 +79,7 @@ const contests: any[] = [];
 const attended = new Set<string>();
 const legacyGroups = new Map<number, string[]>();
 const activeTeamMembers = new Set<number>();
-const clientSessions = new Map<string, { uid: number; domainId: string; contestId: ObjectId }>();
+const clientSessions = new Map<string, { uid: number; domainId: string; contestId: ObjectId; vigilSessionId?: string }>();
 let contestScanCount = 0;
 let teamLookupCount = 0;
 let legacyGroupLookupCount = 0;
@@ -720,6 +720,66 @@ describe('P1.28 browser-lockout runtime facts', () => {
         expect(lockout.getLockoutCacheGeneration).to.equal(cache.getLockoutCacheGeneration);
         expect(pluginSource).to.include('getLockoutCacheGeneration');
         expect(pluginSource).to.include('Hydro.model.vigilguard = vigilGuardModel');
+    });
+});
+
+describe('Vigil exam readiness routing', () => {
+    it('uses only the authenticated contest and session for shell access, direct reads, writes and finish', async () => {
+        const tid = contestId.toHexString();
+        clientSessions.set('client-62', { uid: 62, domainId: 'system', contestId, vigilSessionId: 's-3' });
+        const calls: string[] = [];
+        const layer = lockout.bindStudentReadiness(async (owner, mode, next) => {
+            expect(owner).to.deep.equal({ domainId: 'system', tid: contestId, uid: 62, sid: 'client-62', sessionId: 's-3' });
+            calls.push(mode);
+            await next();
+        });
+        for (const [path, method, expected] of [
+            [`/d/system/exam-mode/${tid}`, 'GET', 'workspace'],
+            [`/paper/${tid}`, 'GET', 'workspace'],
+            [`/paper/${tid}/round/control-status`, 'GET', 'workspace'],
+            [`/paper/${tid}/round/start`, 'POST', 'open'],
+            [`/paper/${tid}/round/answers`, 'GET', 'resource'],
+            [`/paper/${tid}/draft/1`, 'PATCH', 'resource'],
+            [`/paper/${tid}/round/recovery-drafts`, 'POST', 'resource'],
+            [`/exam-mode/${tid}/problem/1`, 'GET', 'resource'],
+            ['/p/3/file/picture.png', 'GET', 'resource'],
+            ['/p/3/submit', 'POST', 'resource'],
+            ['/record', 'GET', 'resource'],
+            ['/api/exam-mode/finish', 'POST', 'finish'],
+            [`/exam-mode/${tid}`, 'POST', undefined],
+            ['/api/exam-mode/visible', 'POST', undefined],
+            ['/api/exam-mode/select', 'POST', undefined],
+            ['/exam-mode', 'GET', undefined],
+            ['/exam-mode/600000000000000000000001', 'GET', undefined],
+            ['/d/other/p/3/submit', 'POST', undefined],
+        ] as const) {
+            const request = clientRequestContext(path, { method, query: { tid }, json: true });
+            await layer(request.context, async () => { lockout.enforceBoundClientHandler(request.handler); });
+            expect(calls.splice(0)).to.deep.equal(expected ? [expected] : [], path);
+        }
+    });
+
+    it('reports a readiness failure through the selected handler once and never repeats downstream work', async () => {
+        clientSessions.set('client-62', { uid: 62, domainId: 'system', contestId, vigilSessionId: 's-3' });
+        const req = () => clientRequestContext(`/paper/${contestId}/start`, { method: 'POST' });
+        const failure = new Error('stale');
+        const request = req();
+        let invoked = 0;
+        await lockout.bindStudentReadiness(async () => { throw failure; })(request.context, async () => {
+            invoked++;
+            expect(() => lockout.enforceBoundClientHandler(request.handler)).to.throw(failure);
+        });
+        const next = req();
+        try {
+            await lockout.bindStudentReadiness((_owner, _mode, run) => run())(next.context, async () => {
+                invoked++;
+                throw failure;
+            });
+            expect.fail('downstream error lost');
+        } catch (error) {
+            expect(error).to.equal(failure);
+        }
+        expect(invoked).to.equal(2);
     });
 });
 

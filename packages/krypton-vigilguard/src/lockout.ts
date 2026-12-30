@@ -132,7 +132,11 @@ const logger = new Logger('vigilguard.lockout');
 const BOUND_CLIENT_AUTHORITY = Symbol('krypton.vigilguard.bound-client-authority');
 const BROWSER_LOCKOUT_REDIRECT = Symbol('krypton.vigilguard.browser-lockout-redirect');
 
+type StudentReadiness = typeof import('hydrooj/src/handler/exam-readiness').withStudentReadiness;
 interface BoundClientAuthority {
+    client: ClientSessionDoc;
+    sid: string;
+    readinessFailure?: { error: unknown };
     contestId: string | null;
     domainId: string;
     uid: number;
@@ -301,18 +305,18 @@ function safeClientFormReturnPath(path: string, domainId: string, contestId: str
     return boundExamEntry(domainId, contestId);
 }
 
-function clientAuthority(session: ClientSessionDoc): BoundClientAuthority {
+function clientAuthority(session: ClientSessionDoc, sid: string): BoundClientAuthority {
     if (!session.domainId || !Number.isSafeInteger(session.uid) || session.uid <= 0) {
         throw new TypeError('Active Vigil client session has an invalid authority binding.');
     }
     if (session.contestId === null || session.contestId === undefined) {
-        return { contestId: null, domainId: session.domainId, uid: session.uid };
+        return { client: session, sid, contestId: null, domainId: session.domainId, uid: session.uid };
     }
     const contestId = typeof session.contestId.toHexString === 'function' ? session.contestId.toHexString() : '';
     if (!contestId) {
         throw new TypeError('Active Vigil client session has an invalid contest binding.');
     }
-    return { contestId, domainId: session.domainId, uid: session.uid };
+    return { client: session, sid, contestId, domainId: session.domainId, uid: session.uid };
 }
 
 /**
@@ -329,7 +333,10 @@ export function enforceBoundClientHandler(handler: any): 'cleanup' | undefined {
     }) | undefined;
     const authority = context?.[BOUND_CLIENT_AUTHORITY];
     if (context && authority) {
-        if (isBoundClientRequestAllowed(context, authority.domainId, authority.contestId)) return undefined;
+        if (isBoundClientRequestAllowed(context, authority.domainId, authority.contestId)) {
+            if (authority.readinessFailure) throw authority.readinessFailure.error;
+            return undefined;
+        }
 
         const target = authority.contestId && isCrossContestExamModeGet(context, authority.domainId)
             ? examSelectorEntry(authority.domainId)
@@ -723,6 +730,46 @@ async function computeLockoutDecision(domainId: string, uid: number): Promise<Lo
 
 // ── Layer ─────────────────────────────────────────────────────────────────
 
+function readinessMode(ctx: KoaContext, authority: BoundClientAuthority) {
+    const { domainId, contestId } = authority;
+    if (!contestId || !isBoundClientRequestAllowed(ctx, domainId, contestId)) return null;
+    const path = requestPathInsideDomain(ctx.request.path, domainId).replace(/\/$/, '');
+    const method = ctx.request.method.toUpperCase();
+    if (path === '/api/exam-mode/finish') return 'finish';
+    if (isExamModeApiPath(path) || isExamModeSelectorPath(path) || isVigilSessionEntryPath(path, domainId)) return null;
+    if (path === `/exam-mode/${contestId}` && method === 'POST') return null;
+    if (method === 'POST' && /\/(?:round\/)?start$/.test(path) && isBoundClientWorkspacePath(path, contestId)) return 'open';
+    if (method === 'GET' && ['paper', 'exam-mode'].some((prefix) => {
+        const root = `/${prefix}/${contestId}`;
+        return path === root || path === `${root}/round/control-status`;
+    })) return 'workspace';
+    return 'resource';
+}
+
+/** Prepare remote evidence before any participant lock. Hydro handles failures after selecting the route. */
+export function bindStudentReadiness(prepare: StudentReadiness) {
+    return (ctx: KoaContext, next: () => Promise<void>) => vigilGuardLockoutLayer(ctx, async () => {
+        const authority = (ctx as KoaContext & { [BOUND_CLIENT_AUTHORITY]?: BoundClientAuthority })[BOUND_CLIENT_AUTHORITY];
+        if (!authority?.client.contestId) return next();
+        const mode = readinessMode(ctx, authority);
+        if (!mode) return next();
+        let entered = false;
+        try {
+            await prepare({
+                domainId: authority.domainId, uid: authority.uid, sid: authority.sid,
+                tid: authority.client.contestId, sessionId: authority.client.vigilSessionId,
+            }, mode, async () => {
+                entered = true;
+                await next();
+            });
+        } catch (error) {
+            if (entered) throw error;
+            authority.readinessFailure = { error };
+            await next();
+        }
+    });
+}
+
 export const vigilGuardLockoutLayer = async (ctx: KoaContext, next: () => Promise<void>) => {
     // Only check on plain HTTP routes — WebSocket has a different lifecycle
     // and admins close those independently. (We also skip if HydroContext
@@ -744,7 +791,7 @@ export const vigilGuardLockoutLayer = async (ctx: KoaContext, next: () => Promis
     const sid = clientSessionKeyFromSession((ctx as any).session);
     const clientSession = sid ? await currentClientSession(sid) : null;
     if (clientSession && clientSession.uid === user._id) {
-        const authority = clientAuthority(clientSession);
+        const authority = clientAuthority(clientSession, sid);
         (ctx as KoaContext & { [BOUND_CLIENT_AUTHORITY]?: BoundClientAuthority })[BOUND_CLIENT_AUTHORITY] = authority;
 
         await next();

@@ -4,6 +4,7 @@ import { ObjectId, type Document } from 'mongodb';
 import { createDraftConfig, STATUS } from '@hydrooj/common';
 import { clientProblemConfig, templateSourceHash } from '../src/lib/problem-config';
 import { withSetParticipantBoundary } from '../src/lib/set-participant-boundary';
+import { withContestTeamBoundary } from '../src/model/contest-team-gate';
 import type { RoundDoc } from '../src/model/set-round';
 
 function clone<T>(value: T): T {
@@ -877,7 +878,7 @@ it('rechecks required device and recording facts before issuing a configured ind
         machineId: 'pc', sessionId: 's1', bindingRev: 7, bindingEpoch: 1,
     };
     const input = {
-        domainId, tid, uid: 1, settings: config.settings, now: baseTime, beginAt: contestDoc.beginAt,
+        domainId, tid, uid: 1, settings: config.settings, clock: () => baseTime, beginAt: contestDoc.beginAt,
         endAt: contestDoc.endAt, poolPids: [1], poolKinds: new Map([[1, 'single' as const]]), randomInt: () => 0,
     };
     const current = {
@@ -921,4 +922,28 @@ it('persists the confirming operation with the closure and replaces it only on a
     assert.equal(raw.finishOperationId, 'op-supplement');
     assert.equal(raw.closedAt, stamp);
     assert.equal(raw.supplementPids, undefined);
+});
+
+it('leaves the participant available to a team recalculation while an append waits for the team', async () => {
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const key = `t:${new ObjectId()}`;
+    const recalc = withContestTeamBoundary(domainId, tid, async () => {
+        entered.resolve();
+        await resume.promise;
+        await withSetParticipantBoundary(domainId, tid, key, async () => {});
+    });
+    await entered.promise;
+    const append = model.settleAndSyncMidExamBatchForParticipant(
+        domainId, tid, key, { ...contestDoc, vigilEnabled: true } as Parameters<typeof model.settleAndSyncMidExamBatchForParticipant>[3],
+        baseTime, [],
+    );
+    try {
+        await new Promise<void>((resolve) => { setImmediate(resolve); });
+        assert.equal(coll('contest.rounds').reads.length, 0);
+    } finally {
+        resume.resolve();
+        await Promise.all([recalc, append]);
+    }
+    assert.ok(coll('contest.rounds').reads.length > 0);
 });

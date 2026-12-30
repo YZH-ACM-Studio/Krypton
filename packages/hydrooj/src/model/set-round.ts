@@ -3,13 +3,16 @@ import { ObjectId } from 'mongodb';
 import {
     examPaperCloseReason, examPaperPersonalEnd, findLatestOpenedRound, formalSetEnd, isExamPaperFinalized, pointsForIssuedRound,
     resolveRoundCloseReason,
-    type FeedbackOpenedFacts, type RoundCloseReason, type SetPaperPoints, planHandIn, planOfficialSave, planRoundStart, readStoredSetConfig, scoreboardRoundMaximum, STATUS,
+    type FeedbackOpenedFacts, type RoundCloseReason, type SetPaperPoints, planHandIn, planOfficialSave, planRoundEntry, planRoundStart, readStoredSetConfig, scoreboardRoundMaximum, STATUS,
     roundEffectiveEnd, roundPersonalEnd, roundTotal, selectRound, SetDrawShortageError, setRoundMessage, stableAnswerBody, storedSetConfigOrNull,
     type CodeAttempt, type OfficialAnswer, type ProblemKind, type SaveApply,
     type SavePlanItem, type SetSettings,
 } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { Context } from '../context';
+import { isActiveSupplementRound } from '../lib/set-round-supplement';
+import { withContestTeamReadBoundary } from './contest-team-gate';
+import { releaseSupplement } from './vigil-supplement';
 import { requireReady } from './exam-readiness';
 import { localizedErrorText, ProblemNotFoundError, ValidationError } from '../error';
 import type { ProblemDict, RecordDoc, Tdoc } from '../interface';
@@ -195,19 +198,7 @@ export interface MidExamBatchSyncStats {
     skippedLocked: number;
 }
 
-/** Active supplement-only answering gate (Q34 / A65 / A67): strictly voluntary student hand-in before deadline with pending supplementPids. */
-export function isActiveSupplementRound(
-    round: Pick<RoundDoc, 'state' | 'closeReason' | 'supplementPids' | 'startedAt' | 'effectiveDeadlineAt' | 'legacy'>,
-    settings: SetSettings,
-    finalEnd: Date,
-    now: Date,
-): boolean {
-    if (round.state !== 'closed' || round.legacy?.scoreLocked) return false;
-    if (resolveRoundCloseReason(round.closeReason) !== 'student_hand_in') return false;
-    if (!Array.isArray(round.supplementPids) || round.supplementPids.length === 0) return false;
-    const deadline = roundEffectiveEnd(settings, finalEnd, round);
-    return now.getTime() < deadline.getTime();
-}
+export { isActiveSupplementRound };
 
 /**
  * Idempotently synchronize all committed mid-exam fixed-problem batches onto this
@@ -617,10 +608,24 @@ export async function settleAndSyncMidExamBatchForParticipant(
     preloadedBatches?: readonly MidExamAppendBatchDoc[],
 ): Promise<MidExamBatchSyncStats> {
     const config = readStoredSetConfig(tdoc);
-    return withSetParticipantBoundary(domainId, tid, key, async () => {
+    const sync = () => withSetParticipantBoundary(domainId, tid, key, async () => {
         const { existing } = await settleInside(domainId, tid, key, config.settings, tdoc.endAt, now);
-        return syncMidExamBatchesForParticipantInside(domainId, tid, key, tdoc, existing, now, preloadedBatches);
+        const stats = await syncMidExamBatchesForParticipantInside(domainId, tid, key, tdoc, existing, now, preloadedBatches);
+        const latest = findLatestOpenedRound(existing);
+        if (tdoc.vigilEnabled && latest && isActiveSupplementRound(latest, config.settings, tdoc.endAt, now) && latest.finishOperationId) {
+            const addition = latest.appendHistory?.findLast((item) => item.asSupplement);
+            const batches = preloadedBatches ?? await listMidExamAppendBatches(domainId, tid, tdoc);
+            const batch = batches.find((item) => item.batchId === addition?.batchId);
+            if (!batch) throw new Error('supplement_batch_missing');
+            const uid = key.startsWith('t:')
+                ? (await (require('./contest-team') as typeof import('./contest-team')).getTeam(domainId, tid, new ObjectId(key.slice(2))))?.captainUid
+                : Number(key.slice(2));
+            if (!uid || !Number.isSafeInteger(uid) || uid < 1) throw new Error('supplement_participant_missing');
+            await releaseSupplement(db, latest, batch, uid);
+        }
+        return stats;
     });
+    return key.startsWith('t:') ? withContestTeamReadBoundary(domainId, tid, sync) : sync();
 }
 
 /** Clear only after the selected projection has reached its persistent participant status. */
@@ -670,14 +675,15 @@ export async function getOfficialAnswers(domainId: string, round: RoundDoc): Pro
 
 export async function openOrResumeRound(input: {
     domainId: string; tid: ObjectId; uid: number; contestTeamId?: ObjectId | null;
-    settings: SetSettings; beginAt: Date; endAt: Date; now: Date; issuedWithPaperPoints?: true;
+    settings: SetSettings; beginAt: Date; endAt: Date; clock?: () => Date; issuedWithPaperPoints?: true;
     expectedControlVersion?: number;
     poolPids: number[]; poolKinds: ReadonlyMap<number, ProblemKind>; randomInt: (maxExclusive: number) => number;
 }): Promise<RoundDoc> {
     const key = participantKey(input.uid, input.contestTeamId);
     return withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
+        const clock = input.clock ?? (() => new Date());
         const { rounds: existing, tdoc } = await settleParticipant(input.domainId, input.tid, input.uid, {
-            contestTeamId: input.contestTeamId, now: input.now,
+            contestTeamId: input.contestTeamId, now: clock(),
         });
         if (!input.contestTeamId) {
             const examControl = require('./exam-control') as typeof import('./exam-control');
@@ -702,7 +708,7 @@ export async function openOrResumeRound(input: {
             : input.poolPids;
         let decision: ReturnType<typeof planRoundStart>;
         try {
-            decision = planRoundStart(input.settings, { beginAt: input.beginAt, endAt: input.endAt, now: input.now }, existing,
+            decision = planRoundStart(input.settings, { beginAt: input.beginAt, endAt: input.endAt, now: clock() }, existing,
                 drawPoolPids, input.poolKinds, input.randomInt);
         } catch (error) {
             if (!(error instanceof SetDrawShortageError)) throw error;
@@ -712,10 +718,18 @@ export async function openOrResumeRound(input: {
             throw new ValidationError('draw', null, localizedErrorText`本轮抽题还缺 ${missing} 道题，请联系老师补充题池。`);
         }
         if (decision.action === 'deny') deny(decision.code);
+        const confirmEntry = () => {
+            const now = clock();
+            const entry = planRoundEntry(input.settings, { beginAt: input.beginAt, endAt: input.endAt, now }, existing);
+            if (entry.action === 'deny') deny(entry.code);
+            if (entry.action !== decision.action || entry.roundNo !== decision.roundNo) deny('set_round_conflict');
+            return now;
+        };
         if (decision.action === 'resume') {
             const open = existing.find((round) => round.roundNo === decision.roundNo);
             if (!open) deny('set_round_closed');
             const remember = await verify();
+            confirmEntry();
             if (remember) await remember({ roundId: open._id.toHexString(), roundNo: open.roundNo });
             return open;
         }
@@ -723,19 +737,20 @@ export async function openOrResumeRound(input: {
             ? [...decision.paperPids, ...appendedPids.filter((pid) => !decision.paperPids.includes(pid))]
             : decision.paperPids;
         const latestBatch = activeBatches.at(-1);
+        const issuedStatements = !input.contestTeamId && input.settings.codePolicy !== 'acm'
+            ? await captureIssuedStatements(tdoc, finalPaperPids) : undefined;
+        const remember = await verify();
+        const startedAt = confirmEntry();
         const doc: RoundDoc = {
             _id: new ObjectId(), domainId: input.domainId, tid: input.tid, participantKey: key,
-            roundNo: decision.roundNo, state: 'open', startedAt: input.now, closedAt: null,
-            baseDeadlineAt: roundPersonalEnd(input.settings, input.endAt, input.now),
+            roundNo: decision.roundNo, state: 'open', startedAt, closedAt: null,
+            baseDeadlineAt: roundPersonalEnd(input.settings, input.endAt, startedAt),
+            ...(issuedStatements && { issuedStatements }),
             ...(input.issuedWithPaperPoints ? { issuedWithPaperPoints: true } : {}),
             ...(activeBatches.length ? { appliedBatchIds: activeBatches.map((b) => b.batchId) } : {}),
             ...(latestBatch ? { paperVersion: latestBatch.paperVersion } : {}),
             paperPids: finalPaperPids, total: 0, passed: false, detail: {}, accept: 0, penaltySeconds: 0, openSlot: key, scoreDirty: true,
         };
-        if (!input.contestTeamId && input.settings.codePolicy !== 'acm') {
-            doc.issuedStatements = await captureIssuedStatements(tdoc, doc.paperPids);
-        }
-        const remember = await verify();
         await rounds.insertOne(doc);
         if (remember) await remember({ roundId: doc._id.toHexString(), roundNo: doc.roundNo });
         if (existing.some((prior) => Array.isArray(prior.supplementPids) && prior.supplementPids.length > 0)) {

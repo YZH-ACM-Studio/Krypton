@@ -86,7 +86,7 @@ async function evidence(scope: Scope, uid: number) {
     const config = storedSetConfigOrNull(tdoc);
     const [status, control, rounds] = await Promise.all([
         contest.getStatus(domainId, tid, uid),
-        team ? { controlVersion: 0 } : getParticipantControl(domainId, tid, uid),
+        getParticipantControl(domainId, tid, uid),
         config ? listRounds(domainId, tid, participantKey(uid, team?.teamId)) : [],
     ]);
     return { status, controlVersion: control.controlVersion, rounds, last: rounds.at(-1), config };

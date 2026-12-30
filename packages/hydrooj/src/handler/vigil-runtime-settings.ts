@@ -1,5 +1,5 @@
 import { Logger } from '@hydrooj/utils';
-import { isRecord, parseVigilSitting, PRIV } from '@hydrooj/common';
+import { isRecord, parseVigilSitting, PRIV, type VigilSitting } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import { Context, Handler, OplogModel, PermissionError, requireServiceToken, UserModel, ValidationError } from 'hydrooj';
 import { localizedErrorText } from '../error';
@@ -14,10 +14,13 @@ import { assertCanManageExamEvent, isExamInfrastructureAdmin } from '../model/ex
 import { withExamEventBoundary } from '../model/exam-event-boundary';
 import { examEventNetworkConfigColl, loadExamTargetRevisionByFrozenRef } from '../model/exam-network-config';
 import { examSeatAssignmentService, isExamSeatAssignmentV2 } from '../model/exam-seat-assignment';
-import { RuntimeRepository, type RuntimeSnapshot } from '../model/vigil-runtime-settings';
+import {
+    discoverRuntimeTarget, parseBaselineRequest, runtimeDeadline, RuntimeRepository, scopedRuntimeSeat, type RuntimeSnapshot,
+} from '../model/vigil-runtime-settings';
 import db from '../service/db';
 import { runtimeOnVigil, VigilHttpError } from '../service/vigil-bridge';
 import { readiness } from './exam-readiness';
+import { resolveRuntimeStudentWindow } from './vigil-integration';
 
 const logger = new Logger('vigil-runtime-console');
 
@@ -85,7 +88,9 @@ export async function runtimeSeats(event: ExamEventDoc) {
     });
 }
 
-export async function runtimeSnapshot(domainId: string, eventId: string, uid: number): Promise<RuntimeSnapshot | null> {
+export async function runtimeSnapshot(
+    domainId: string, eventId: string, uid: number, single?: VigilSitting,
+): Promise<RuntimeSnapshot | null> {
     const [event, actor] = await Promise.all([examEventService.get(domainId, oid(eventId)), UserModel.getById(domainId, uid)]);
     if (!event || event.type !== 'krypton' || !event.contestId || event.lifecycle === 'archived'
         || !actor || actor.isVirtual || !actor.hasPriv(PRIV.PRIV_USER_PROFILE)) return null;
@@ -102,13 +107,20 @@ export async function runtimeSnapshot(domainId: string, eventId: string, uid: nu
     const system = actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
     const infrastructure = isExamInfrastructureAdmin(actor);
     if (!prepare && !adjust && !infrastructure) return null;
-    const [seats, policy] = await Promise.all([runtimeSeats(event), readiness.readPolicy({
-        domainId, tid: event.contestId, schoolId: event.schoolId, eventId: event._id,
-    })]);
+    if (single && (!prepare || uid !== event.ownerUid || event.lifecycle !== 'scheduled')) return null;
+    const now = new Date();
+    const [seats, policy, window] = await Promise.all([
+        single ? scopedRuntimeSeat(db, event, single).then((seat) => (seat ? [seat] : [])) : runtimeSeats(event),
+        readiness.readPolicy({
+            domainId, tid: event.contestId, schoolId: event.schoolId, eventId: event._id,
+        }),
+        single ? resolveRuntimeStudentWindow(tdoc, single.uid, now) : null,
+    ]);
+    const endsAt = window ? runtimeDeadline(event.endAt.getTime(), window, now.getTime()) : event.endAt.getTime();
     return {
         domainId, eventId, eventRev: event.revision, tid: event.contestId.toHexString(), schoolId: event.schoolId.toHexString(),
-        seats, policy, rights: { prepare, adjust, infrastructure, system }, endsAt: event.endAt.getTime(),
-        live: !!(tdoc.vigilEnabled && tdoc.liveEnabled), record: !!(tdoc.vigilEnabled && tdoc.recordEnabled), legacyMs: tdoc.screenshotIntervalMs ?? 60000,
+        seats, policy, rights: { prepare, adjust, infrastructure, system }, endsAt,
+        live: !!(tdoc.vigilEnabled && tdoc.liveEnabled !== false), record: !!(tdoc.vigilEnabled && tdoc.recordEnabled), legacyMs: tdoc.screenshotIntervalMs ?? 60000,
     };
 }
 
@@ -183,12 +195,18 @@ class AuthorizeSettings extends RuntimeCallback {
     async post() { this.response.body = await runtime.authorize('settings', this.request.body); }
 }
 
+class RuntimeTarget extends RuntimeCallback {
+    async post() {
+        this.response.body = await discoverRuntimeTarget(db, this.request.body);
+    }
+}
+
 class BaselineSettings extends RuntimeCallback {
     async post() {
-        const sitting = parseVigilSitting(this.request.body);
+        const { sitting, resetTransfer } = parseBaselineRequest(this.request.body);
         const event = await examEventService.get(sitting.domainId, oid(sitting.eventId));
         if (!event || event.lifecycle !== 'scheduled' || event.contestId?.toHexString() !== sitting.tid) throw new ValidationError('eventId');
-        this.response.body = { plan: await runtime.baseline(sitting, event.ownerUid) };
+        this.response.body = { plan: await runtime.baseline(sitting, event.ownerUid, resetTransfer) };
     }
 }
 
@@ -198,5 +216,6 @@ export async function apply(ctx: Context) {
     ctx.Route('exam_runtime_settings', '/api/admin/exam-events/:eventId/runtime', VigilRuntimeHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('vigil_preflight_authorize', '/api/vigil/preflight-authorize', AuthorizePreflight);
     ctx.Route('vigil_settings_authorize', '/api/vigil/settings-authorize', AuthorizeSettings);
+    ctx.Route('vigil_runtime_target', '/api/vigil/runtime-target', RuntimeTarget);
     ctx.Route('vigil_settings_baseline', '/api/vigil/settings-baseline', BaselineSettings);
 }

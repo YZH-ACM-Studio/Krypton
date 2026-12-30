@@ -74,6 +74,27 @@ python3 ops/srs/tests/verify_shutdown.py --binary /absolute/build/objs/srs --scr
 
 399 路短片验证停止时的并发封装与索引完整性，不等同于数小时录制、高码率磁盘压力或生产 CPU 容量认证。
 
+## 录像写入进度
+
+[recording_progress.py](recording_progress.py) 由录像节点本地运行，依赖 Linux /proc 和 Python 3.11 以上。运行身份须能读取同一 PID 命名空间的 SRS 文件描述符与录像文件元数据。首次核对先用只读模式。
+
+```sh
+python3 -B ops/srs/recording_progress.py --recordings /data/vigil/recordings --samples 5 --dry-run
+```
+
+默认每 3 秒向本机 1985 的 `/api/v1/streams/` 分页查询。只取 `live-record` 和 `live-manual` 中带代次的流，并查同一 SRS 进程打开的 `.mp4.tmp`。两次采样的节点、进程、发布者、流名、设备号、inode 和文件名一致且字节数增长才报告。空文件、进度不变、文件重建、同流多文件、发布者变化、采样失败或间隔达到 10 秒都要重新取得有效证据。程序不扫描录像历史，不读取录像内容，不操作文件。封装成功仍以 `on_dvr` 和录像登记为准。
+
+正式采集时去掉 `--dry-run` 和采样次数限制。用 `--vigil` 指向已登记的 Vigil 服务，缺省为本机 8765。多节点按服务端登记的本机 RTMP 地址传入 `--tc-url`，来源地址和端口须与发布回调一致。采集器每批最多 64 路发往 `/api/internal/srs/on_dvr_progress`，逐批核对接受数。每条采样带上 `/api/v1/streams` 返回的 `service` 和 `publish.cid`。Vigil 按节点来源、`serviceId` 和 `clientId` 共同核对当前发布者，再核对会话、绑定代次、文件增量及时间。SRS 重启后即使复用连接 ID，也需要新实例的发布回调。15 秒未更新会失效。监考台需分别核对发布、写入与封装状态。排查时先对照采集日志中的 publishing、open、growing、confirmed，再核对节点登记、进程身份、系统时钟和服务端回执。
+
+可选 `--capacity` 指向节点监控进程原子更新的 JSON 文件。每条含 UTC 时间 `observedAt`（以 Z 结尾）及至少一项测量值。连接上限 `connectionLimit` 和占用 `occupied` 用整数，剩余带宽 `availableMbps` 和持续写入余量 `availableWriteMbps` 用兆比特每秒。报告缺失或过期时保持未知。随库配置的 `max_connections 1000` 仅等于 500 台双录的发布数，另需预留观看、回调、重连和其它连接。逐节点验证后再确定配额和分配。
+
+隔离验收可用独立 Server 检出及其已安装测试依赖的 Python。未设置路径时仅运行合成文件描述符用例。联合测试自行创建临时 SQLite 和本机端口，核对旧发布者、增长和停流后的记录。
+
+```sh
+export KRYPTON_VIGIL_SERVER="$PWD/ecosystems/KryptonVigilSystem/Server"
+"$KRYPTON_VIGIL_SERVER/.venv/bin/python" -B -m unittest discover -s ops/srs/tests -p test_recording_progress.py -v
+```
+
 ## 部署方案（需要单独明确授权）
 
 1. **核对与备份**：只读核对 SRS 6.0.184、编译功能、实际可执行文件/启动命令、unit/drop-in、环境、Vigil 健康及运行版本。特别检查 `force_grace_quit`/`SRS_FORCE_GRACE_QUIT` 未开启，且 RestartKillSignal 未覆盖 SIGTERM。备份旧二进制、unit/drop-in、krypton.conf 及各自 SHA；保存进程、活动推流、新旧未完成录像清单。备份为可回滚的独立目录，不覆盖既有备份。

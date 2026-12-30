@@ -6,6 +6,7 @@ import { Logger } from '@hydrooj/utils';
 import type { ObjectId } from 'mongodb';
 import { ContestNotLiveError, localizedErrorText, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
+import { requireReady } from '../model/exam-readiness';
 import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 
 const logger = new Logger('legacy-paper-start');
@@ -110,6 +111,7 @@ export async function startLegacyClock(
     visitAt?: Date,
 ) {
     if (!hasIndividualPaper(tdoc)) {
+        await requireReady(domainId, tdoc.docId.toHexString(), uid);
         const startAt = new Date();
         await setStatus(domainId, tdoc.docId, uid, { startAt });
         return { startAt, wroteStart: true };
@@ -155,6 +157,7 @@ async function issueLegacyClock(domainId: string, tdoc: Tdoc, uid: number, visit
     const previousAnswer = await hasLegacyAnswer(live, uid);
     if (!previousAnswer) {
         const issued = await captureLegacyPaper(domainId, live, live.pids);
+        await requireReady(domainId, tdoc.docId.toHexString(), uid);
         const startAt = checkedStart();
         const result = await document.collStatus.updateOne(unanswered, { $set: { startAt, ...issued } });
         if (result.matchedCount === 1) {
@@ -167,6 +170,7 @@ async function issueLegacyClock(domainId: string, tdoc: Tdoc, uid: number, visit
     }
     // A pre-existing answer has no provable statement edition. Retain only its visit time.
     if (visitAt) return readClock();
+    await requireReady(domainId, tdoc.docId.toHexString(), uid);
     const startAt = checkedStart();
     const resumed = await document.collStatus.updateOne(
         { ...unissued, ...(previousAnswer ? {} : { $or: legacyStatusAnswerEvidence }) }, { $set: { startAt } },

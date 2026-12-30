@@ -1,17 +1,19 @@
 import { createHash } from 'node:crypto';
 import { type Collection, type Document, MongoServerError, ObjectId } from 'mongodb';
 import { Logger } from '@hydrooj/utils';
-import { NO_NETWORK_WAIT, parseVigilSitting, type VigilCheck, type VigilSitting } from '@hydrooj/common';
+import { NO_NETWORK_WAIT, parseVigilSitting, type SetSettings, type VigilCheck, type VigilSitting } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
 import type { VigilClientSessionDoc } from '../interface';
 import { participantKey, withSetParticipantBoundary } from '../lib/set-participant-boundary';
 import { withContestEditReadBoundary } from '../lib/contest-edit-boundary';
 import { computeEffectiveNetworkWait } from '../lib/exam-network-wait';
+import { isActiveSupplementRound } from '../lib/set-round-supplement';
+import type { RoundDoc } from './set-round';
 import type { ParticipantControlView } from './exam-control';
 import type { ExamEventDoc } from './exam-event';
 import type { EndpointSeatBindingDoc } from './endpoint-seat-binding';
 import {
-    admissionFor, approveChecks, decideReadiness, parseChecks, readReadinessFrame,
+    admissionFor, approveChecks, decideReadiness, parseChecks, readReadinessFrame, requireReady, withReadiness,
     type Admission, type GateApproval, type GateIntent, type GatePolicy, type ReadinessContext, type ReadinessFrame,
 } from './exam-readiness';
 
@@ -20,6 +22,8 @@ const logger = new Logger('vigil-readiness');
 interface Database {
     collection<T extends Document = Document>(name: string): Collection<T>;
 }
+
+export type ReadinessMode = 'workspace' | 'open' | 'resource' | 'finish';
 
 interface Owner {
     domainId: string;
@@ -53,17 +57,9 @@ interface AdmissionRow extends Admission {
     updatedAt: Date;
 }
 
-interface RoundRow {
-    _id: ObjectId;
-    domainId: string;
-    tid: ObjectId;
-    participantKey: string;
-    roundNo: number;
-    state: 'open' | 'closed';
-    closeReason?: string;
-    supplementPids?: number[];
-    effectiveDeadlineAt?: Date;
-}
+type RoundRow = Pick<RoundDoc, '_id' | 'domainId' | 'tid' | 'participantKey' | 'roundNo' | 'state' | 'closeReason'
+    | 'supplementPids' | 'effectiveDeadlineAt' | 'startedAt' | 'legacy'>;
+type Schedule = (domainId: string, tid: ObjectId) => Promise<{ settings: SetSettings; endAt: Date }>;
 
 export type ApprovalCommand = Omit<GateApproval, 'approvedAt'>;
 export interface Prepared extends ReadinessContext {
@@ -80,8 +76,12 @@ function changed(): never {
     throw new ValidationError('target_changed', null, localizedErrorText`考生、座位或规则已经变化，请刷新后重试。`);
 }
 
-function intentOf(row: RoundRow): GateIntent {
-    const continuing = row.state === 'open' || (row.closeReason === 'student_hand_in' && row.supplementPids?.length);
+async function intentOf(row: RoundRow, schedule: Schedule, now: Date): Promise<GateIntent> {
+    let continuing = row.state === 'open';
+    if (row.state === 'closed' && row.supplementPids?.length) {
+        const { settings, endAt } = await schedule(row.domainId, row.tid);
+        continuing = isActiveSupplementRound(row, settings, endAt, now);
+    }
     return continuing ? { roundId: row._id.toHexString(), roundNo: row.roundNo } : { roundId: null, roundNo: row.roundNo + 1 };
 }
 
@@ -94,14 +94,14 @@ function stalePolicy(): never {
 }
 
 type FrameSource = (target: VigilSitting, revision: number) => Promise<unknown>;
-type LegacySource = (domainId: string, tid: ObjectId, uid: number) => Promise<GateIntent | null>;
+type LegacySource = (domainId: string, tid: ObjectId, uid: number) => Promise<(GateIntent & { issued?: boolean }) | null>;
 
 /** Run alongside contest edits and policy writes inside the same contest boundary. */
 export async function assertVigilMediaChange(
     db: Database, domainId: string, tid: ObjectId,
     media: { vigilEnabled?: boolean; liveEnabled?: boolean; recordEnabled?: boolean },
 ) {
-    if (media.vigilEnabled && media.recordEnabled && media.liveEnabled) return;
+    if (media.vigilEnabled && media.recordEnabled && media.liveEnabled !== false) return;
     const policies = await db.collection<PolicyRow>('exam.readiness.policies').find({
         domainId, tid, required: 'recording',
     }, { projection: { eventId: 1, schoolId: 1 } }).toArray();
@@ -117,7 +117,7 @@ export async function assertVigilMediaChange(
 }
 
 export class ReadinessRepository {
-    constructor(private db: Database, private facts: FrameSource, private legacy: LegacySource) {}
+    constructor(private db: Database, private facts: FrameSource, private legacy: LegacySource, private schedule: Schedule) {}
 
     private get policies() { return this.db.collection<PolicyRow>('exam.readiness.policies'); }
     private get approvals() { return this.db.collection<ApprovalRow>('exam.readiness.approvals'); }
@@ -183,13 +183,14 @@ export class ReadinessRepository {
         return values;
     }
 
-    private async local(owner: Owner) {
+    private async local(owner: Owner, inspect?: (row: VigilClientSessionDoc) => void) {
         const { domainId, tid, uid, sessionId } = owner;
         const row = await this.sessions.findOne({
             domainId, uid, contestId: tid, vigilSessionId: sessionId, active: true, expiresAt: { $gt: new Date() },
             ...(owner.sid && { sid: owner.sid }),
         });
         if (!row) changed();
+        inspect?.(row);
         const candidates = await this.policies.find({ domainId, tid }).limit(201).toArray();
         if (!candidates.length) return null;
         if (candidates.length > 200) throw new Error('exam_gate_policy_limit');
@@ -216,13 +217,17 @@ export class ReadinessRepository {
                 projection: { controlVersion: 1, paused: 1, networkWait: 1, networkWindow: 1 },
             }),
             this.db.collection<RoundRow>('contest.rounds').findOne({ domainId, tid, participantKey: participant }, {
-                sort: { roundNo: -1 }, projection: { roundNo: 1, state: 1, closeReason: 1, supplementPids: 1, effectiveDeadlineAt: 1 },
+                sort: { roundNo: -1 },
+                projection: { domainId: 1, tid: 1, roundNo: 1, state: 1, closeReason: 1, supplementPids: 1,
+                    effectiveDeadlineAt: 1, startedAt: 1, 'legacy.scoreLocked': 1 },
             }),
         ]);
         const controlVersion = control?.controlVersion ?? 0;
         if (!Number.isSafeInteger(controlVersion) || controlVersion < 0) changed();
-        const intent = round ? intentOf(round) : await this.legacy(domainId, tid, uid) ?? { roundId: null, roundNo: 1 };
         const now = new Date();
+        const { roundId, roundNo } = round ? await intentOf(round, this.schedule, now)
+            : await this.legacy(domainId, tid, uid) ?? { roundId: null, roundNo: 1 };
+        const intent = { roundId, roundNo };
         const network = computeEffectiveNetworkWait({
             networkWait: control?.networkWait ?? NO_NETWORK_WAIT, networkWindow: control?.networkWindow ?? null, pendingReleaseEndpoints: [],
         }, round?.effectiveDeadlineAt ?? control?.networkWindow?.desiredHardEndAt ?? null, now);
@@ -246,8 +251,8 @@ export class ReadinessRepository {
     }
 
     /** Fetch remote facts before entering contest/team/participant boundaries. */
-    async prepare(owner: Owner): Promise<Prepared | null> {
-        const local = await this.local(owner);
+    async prepare(owner: Owner, inspect?: (row: VigilClientSessionDoc) => void): Promise<Prepared | null> {
+        const local = await this.local(owner, inspect);
         if (!local) return null;
         const { version, key, target, participant, policy, controlVersion, intent } = local;
         const [frame, admission, approvals] = await Promise.all([
@@ -293,6 +298,41 @@ export class ReadinessRepository {
                     target.eventId, target.bindingEpoch, policy.revision, accepted.intent.roundNo, accepted.approvals.length);
             },
         };
+    }
+
+    async withStudent<T>(owner: Owner & { sid: string }, mode: ReadinessMode, next: () => Promise<T>) {
+        const { domainId, tid, uid } = owner;
+        if (!owner.sid || !owner.sessionId) changed();
+        let identity: string;
+        let participant: string;
+        const inspect = (row: VigilClientSessionDoc) => {
+            if (row.participationMode === 'team' && !row.teamId) changed();
+            const key = participantKey(uid, row.participationMode === 'team' ? row.teamId : null);
+            const current = fingerprint([row._id, row.machineId, row.bindingRevision, row.bindingEpoch, key, row.teamRevision]);
+            if (identity && current !== identity) changed();
+            identity = current;
+            participant = key;
+        };
+        const scope = await this.prepare(owner, inspect);
+        if (mode === 'workspace' && scope) await this.admitResume(scope);
+        const recheck = async (domain: string, id: string, user: number) => {
+            if (domain !== domainId || id !== tid.toHexString() || user !== uid || await this.local(owner, inspect)) changed();
+        };
+        return withReadiness(scope, async () => {
+            if (mode === 'resource' && !scope?.current.intent.roundId) {
+                const issued = await this.db.collection<RoundRow>('contest.rounds').findOne({
+                    domainId, tid, participantKey: participant,
+                }, { projection: { _id: 1 } });
+                if (!issued) {
+                    const legacy = await this.legacy(domainId, tid, uid);
+                    if (!legacy?.roundId && !legacy?.issued) {
+                        throw new ValidationError('startAt', null, localizedErrorText`请先在候考页开始作答。`);
+                    }
+                }
+            }
+            if (mode === 'open' || mode === 'resource') await requireReady(domainId, tid.toHexString(), uid);
+            return next();
+        }, recheck);
     }
 
     async admitResume(scope: Prepared) {

@@ -377,6 +377,7 @@ export class ExamControlPoller {
   private readonly requestTimeoutMs: number;
   private readonly disconnectThresholdMs: number;
   private readonly hasInitialProblems: boolean;
+  private readonly initiallyUnopened: boolean;
   private readonly fetcher: (url: string, signal: AbortSignal) => Promise<unknown>;
   private readonly onChange: (snapshot: ExamControlSnapshot) => void;
 
@@ -402,6 +403,7 @@ export class ExamControlPoller {
     this.requestTimeoutMs = options.requestTimeoutMs ?? CONTROL_REQUEST_TIMEOUT_MS;
     this.disconnectThresholdMs = options.disconnectThresholdMs ?? DISCONNECT_THRESHOLD_MS;
     this.hasInitialProblems = options.hasInitialProblems ?? true;
+    this.initiallyUnopened = options.initialStatus.roundState === null;
     this.fetcher = options.fetcher ?? ((url, signal) => getJson(url, '获取作答控制状态失败。', { signal }));
     this.onChange = options.onChange;
 
@@ -560,7 +562,7 @@ export class ExamControlPoller {
     this.clock.sync(incoming.serverNow);
 
     const reloadRequired = prevReload || (
-      this.snapshot.initialBootObscured
+      (this.snapshot.initialBootObscured || (this.initiallyUnopened && incoming.roundId !== null))
       && !this.hasInitialProblems
       && !incoming.obscurePaper
       && !incoming.paused

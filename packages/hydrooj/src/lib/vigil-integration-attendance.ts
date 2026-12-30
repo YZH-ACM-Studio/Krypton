@@ -3,7 +3,6 @@ import { localizedErrorText, NotFoundError, ValidationError } from '../error';
 import * as OplogModel from '../model/oplog';
 import type { Handler } from '../service/server';
 import { assertCourseExamWatchGate } from './course-exam-gate';
-import { startLegacyClock } from './legacy-paper-start';
 import * as contestModel from '../model/contest';
 import user from '../model/user';
 
@@ -49,8 +48,5 @@ export async function ensureVigilContestParticipation(handler: Handler, domainId
     }
     if (tsdoc?.attend) {
         await confirmVigilContestAttendance(handler, domainId, contestId, uid, autoAttended);
-    }
-    if (!tdoc.setConfig && tsdoc?.attend && !tsdoc.startAt && tdoc.rule !== 'exam' && contestModel.isOngoing(tdoc, tsdoc)) {
-        await startLegacyClock(domainId, tdoc, uid, contestModel.setStatus);
     }
 }

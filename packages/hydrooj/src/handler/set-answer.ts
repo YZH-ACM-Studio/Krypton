@@ -155,7 +155,7 @@ class SetRoundHandler extends Handler {
 class SetRoundStartHandler extends SetRoundHandler {
     async post() {
         const expectedControlVersion = parseOptionalExpectedControlVersion(this.request.body, this.request.query);
-        return withContestEditReadBoundary(this.domain._id, this.routeId(), () => this.run(true, async (loaded) => {
+        const opened = await withContestEditReadBoundary(this.domain._id, this.routeId(), () => this.run(true, async (loaded) => {
             const { beginAt, endAt } = loaded.tdoc;
             if (!(beginAt instanceof Date) || !(endAt instanceof Date)) throw new ValidationError('time');
             const poolPids = activePaperPids(loaded.tdoc.pids, loaded.tdoc.setPoints);
@@ -175,7 +175,7 @@ class SetRoundStartHandler extends SetRoundHandler {
             }
             const round = await openOrResumeRound({
                 domainId: loaded.domainId, tid: loaded.tid, uid: loaded.uid, contestTeamId: loaded.contestTeamId,
-                settings: loaded.config.settings, beginAt, endAt, now: new Date(), poolPids, poolKinds,
+                settings: loaded.config.settings, beginAt, endAt, poolPids, poolKinds,
                 ...(loaded.tdoc.setPoints ? { issuedWithPaperPoints: true } : {}),
                 ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
                 randomInt: (maxExclusive) => randomInt(maxExclusive),
@@ -197,7 +197,12 @@ class SetRoundStartHandler extends SetRoundHandler {
             logger.info('problem set round start domain=%s tid=%s uid=%d round=%d', loaded.domainId, loaded.tid.toHexString(), loaded.uid, round.roundNo);
             this.response.body = { roundId: round._id.toHexString(), roundNo: round.roundNo,
                 paperPids: round.paperPids, startedAt: round.startedAt.toISOString() };
+            return { tid: loaded.tid, roundNo: round.roundNo, client: loaded.hasClient };
         }, true));
+        if (opened.client && this.session?.examSessionId) {
+            const { syncOpenedVigilRound } = require('./vigil-integration') as typeof import('./vigil-integration');
+            await syncOpenedVigilRound(this, opened.tid, opened.roundNo);
+        }
     }
 }
 
@@ -434,6 +439,7 @@ class SetRoundControlStatusHandler extends Handler {
             tsdoc: tsdoc ?? null,
             invitationRequired: !staffOrCollaborator && !!tdoc._code && !tsdoc?.attend,
             isTeamMember,
+            explicitClientStart: hasClient,
             statusUrl: this.url(statusRoute, { tid }),
         });
     }

@@ -607,7 +607,7 @@ function workspaceLock(
     if (phase === 'upcoming') return { reason: kind === 'homework' ? 'not_open' : 'not_started' };
     if (phase === 'ready') {
         const timedHomework = kind === 'homework' && clock.duration.minutes !== null;
-        if (kind === 'paper' || timedHomework || clock.config) return { reason: 'need_start' };
+        if (mode === 'client' || kind === 'paper' || timedHomework || clock.config) return { reason: 'need_start' };
         return { reason: 'need_attend' };
     }
     if (phase === 'ended' && postContestViewClosed) return { reason: 'view_closed' };
@@ -668,7 +668,7 @@ function hasActiveExtendedRound(input: PhaseInput, clock: ClockFacts): boolean {
     return false;
 }
 
-function phaseOf(input: PhaseInput, clock: ClockFacts): WsPhase {
+function phaseOf(input: PhaseInput, clock: ClockFacts, explicitClientStart = false): WsPhase {
     if (clock.nowAt < clock.beginAt) return 'upcoming';
     if (clock.nowAt >= clock.endAt && !hasActiveExtendedRound(input, clock)) return 'ended';
     const timedOut = clock.personalEndAt && clock.nowAt >= clock.personalEndAt;
@@ -683,6 +683,7 @@ function phaseOf(input: PhaseInput, clock: ClockFacts): WsPhase {
         if (isExamPaperFinalized(input.tsdoc) || closed) return 'submitted';
         return started ? 'answering' : 'ready';
     }
+    if (explicitClientStart && !clock.startAt) return 'ready';
     if (input.kind === 'homework') {
         if (clock.duration.minutes === null) return attended(input.tsdoc) ? 'answering' : 'ready';
         if (!clock.startAt) return 'ready';
@@ -755,7 +756,7 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
     if (!(input.tdoc.docId instanceof ObjectId)) throw new TypeError('docId must be an ObjectId');
     if (typeof input.tdoc.title !== 'string') throw new TypeError('title must be a string');
     if (typeof input.tdoc.content !== 'string') throw new TypeError('content must be a string');
-    const phase = phaseOf(input, clock);
+    const phase = phaseOf(input, clock, mode === 'client' && !!input.urls.start);
     const activeExtended = hasActiveExtendedRound(input, clock);
     const accessEnded = input.permissions?.afterEnd === false && input.now >= input.tdoc.endAt && !activeExtended;
     const locked = workspaceLock(input, phase, clock, input.postContestViewClosed || accessEnded);
@@ -893,7 +894,8 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         student: input.student,
         action: {
             canStart: input.permissions?.problems !== 'hidden' && (phase === 'ready' || locked?.reason === 'retry_retake')
-                && !!input.urls.start && mode !== 'preview' && input.invitationRequired !== true && input.team?.role !== 'member'
+                && !!input.urls.start && mode !== 'preview' && input.invitationRequired !== true
+                && (input.team?.role !== 'member' || (mode === 'client' && !config))
                 && (!config?.settings.personalLimit.requireFullWindow || input.now.getTime() + (config.settings.personalLimit.hours ?? 0) * EXAM_PAPER_HOUR_MS <= input.tdoc.endAt.getTime()),
             canFinalize: (!input.permissions || input.permissions.problems === 'answer')
                 && (config

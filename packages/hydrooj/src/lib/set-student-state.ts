@@ -29,7 +29,7 @@ import RecordModel from '../model/record';
 import { readinessForStudent } from '../model/exam-readiness';
 import { getOfficialAnswers, participantKey, settleParticipantRounds, type RoundDoc } from '../model/set-round';
 import { resolveContestAfterDeadline } from './contest-correction';
-import { legacyExamRoundId } from './exam-paper';
+import { canRetakeExamPaper, legacyExamRoundId } from './exam-paper';
 import { withSetParticipantBoundary } from './set-participant-boundary';
 import { loadPaperProblemFacts, loadSetProblemFacts } from './set-paper-facts';
 import { createSetPermissionReader } from './set-permissions';
@@ -106,7 +106,7 @@ export interface BuildStudentExamControlInput {
     permissions?: SetPermissions | null;
     invitationRequired?: boolean;
     isTeamMember?: boolean;
-    canRetakeLegacy?: boolean;
+    explicitClientStart?: boolean;
     statusUrl: string;
 }
 
@@ -370,7 +370,7 @@ function studentControl(input: BuildStudentExamControlInput): StudentExamControl
             && !networkWait.waiting
             && !invitationRequired
             && inWindow
-            && (!startedAt || Boolean(input.canRetakeLegacy) || tsdoc?.examDraftsClearing === true);
+            && (!startedAt || canRetakeExamPaper({ ...tdoc, endAt: formalEnd }, tsdoc, now) || tsdoc?.examDraftsClearing === true);
         const writeDecision = startedAt !== null && effectiveDeadline !== null
             ? canAcceptStudentWrite({
                 roundState: roundState === 'open' ? 'open' : 'closed',
@@ -430,7 +430,7 @@ function studentControl(input: BuildStudentExamControlInput): StudentExamControl
     const effectiveDeadline = effectiveRoundDeadline(baseDeadline, overrideDeadline);
     const beforeBegin = now.getTime() < tdoc.beginAt.getTime();
     const pastDeadline = now.getTime() >= effectiveDeadline.getTime();
-    const timedNotStarted = personalLimitMs !== null && !startedAt;
+    const timedNotStarted = (input.explicitClientStart || personalLimitMs !== null) && !startedAt;
     const pausedBeforeStart = !startedAt && paused && !pastDeadline;
     const roundState: 'open' | 'closed' | null = beforeBegin || (timedNotStarted && !pastDeadline) || pausedBeforeStart
         ? null
@@ -450,8 +450,8 @@ function studentControl(input: BuildStudentExamControlInput): StudentExamControl
     const canStart = !paused
         && !networkWait.waiting
         && !invitationRequired
-        && !isTeamMember
-        && personalLimitMs !== null
+        && (input.explicitClientStart || !isTeamMember)
+        && (input.explicitClientStart || personalLimitMs !== null)
         && !startedAt
         && !beforeBegin
         && now.getTime() < formalEnd.getTime();
@@ -517,7 +517,7 @@ export async function loadStudentExamControlProjection(input: {
     permissions?: SetPermissions | null;
     invitationRequired?: boolean;
     isTeamMember?: boolean;
-    canRetakeLegacy?: boolean;
+    explicitClientStart?: boolean;
     statusUrl: string;
 }): Promise<StudentExamControlProjection> {
     const now = input.now ?? new Date();
@@ -541,7 +541,7 @@ export async function loadStudentExamControlProjection(input: {
         permissions: input.permissions,
         invitationRequired: input.invitationRequired,
         isTeamMember: input.isTeamMember,
-        canRetakeLegacy: input.canRetakeLegacy,
+        explicitClientStart: input.explicitClientStart,
         statusUrl: input.statusUrl,
     });
 }

@@ -1,35 +1,39 @@
 import { ObjectId } from 'mongodb';
-import { PRIV, storedSetConfigOrNull } from '@hydrooj/common';
+import { PRIV, readStoredSetConfig, storedSetConfigOrNull } from '@hydrooj/common';
 import type { Context } from '../context';
 import { localizeError, localizedErrorText, PermissionError, ValidationError } from '../error';
 import { examAttemptsUsed, isExamPaperFinalized, legacyExamRoundId } from '../lib/exam-paper';
 import { assertTeachAccess } from '../lib/teach-access';
 import { teachDomainId, teachRouteId, teachRouteType } from '../lib/teach-route';
 import * as contest from '../model/contest';
-import { decideReadiness, parseApproval, withReadiness } from '../model/exam-readiness';
-import { ReadinessRepository } from '../model/exam-readiness-store';
+import { decideReadiness, parseApproval } from '../model/exam-readiness';
+import { type ReadinessMode, ReadinessRepository } from '../model/exam-readiness-store';
 import db from '../service/db';
 import { Handler } from '../service/server';
 import { readinessOnVigil } from '../service/vigil-bridge';
 
 export const readiness = new ReadinessRepository(db, readinessOnVigil, async (domainId, tid, uid) => {
     const doc = await contest.get(domainId, tid);
-    if (!doc || doc.rule !== 'exam' || storedSetConfigOrNull(doc)) return null;
+    if (!doc || storedSetConfigOrNull(doc)) return null;
     const status = await contest.getStatus(domainId, tid, uid);
+    if (doc.rule !== 'exam') return { roundId: legacyExamRoundId(status), roundNo: 1 };
     return {
+        issued: !!status?.startAt,
         roundId: isExamPaperFinalized(status) ? null : legacyExamRoundId(status),
         roundNo: examAttemptsUsed(status) + 1,
     };
+}, async (domainId, tid) => {
+    const doc = await contest.get(domainId, tid);
+    if (!doc) throw new ValidationError('target_changed', null, localizedErrorText`考试已变更，请刷新后重试。`);
+    return { settings: readStoredSetConfig(doc).settings, endAt: doc.endAt };
 });
 
 /** The bound HTTP session is authenticated before entering this scope. */
 export async function withStudentReadiness(
     owner: { domainId: string; tid: ObjectId; uid: number; sid: string; sessionId: string },
-    resume: boolean, next: () => Promise<void>,
+    mode: ReadinessMode, next: () => Promise<void>,
 ) {
-    const scope = await readiness.prepare(owner);
-    if (resume && scope) await readiness.admitResume(scope);
-    return withReadiness(scope, next);
+    return readiness.withStudent(owner, mode, next);
 }
 
 function accessFor(handler: Handler) {

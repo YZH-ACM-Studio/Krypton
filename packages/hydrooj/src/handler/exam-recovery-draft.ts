@@ -21,7 +21,8 @@ import * as contest from '../model/contest';
 import { getParticipationMode, isTeamBatchFinalizationPending } from '../model/contest-participation';
 import * as contestTeam from '../model/contest-team';
 import { withContestTeamReadBoundary } from '../model/contest-team-gate';
-import { assertParticipantCanWrite } from '../model/exam-control';
+import { requireReady } from '../model/exam-readiness';
+import { assertParticipantCanWrite, getParticipantControl } from '../model/exam-control';
 import { readRecovery, writeRecovery } from '../model/exam-recovery-draft';
 import { coll as officialDrafts } from '../model/paper-draft';
 import ProblemModel from '../model/problem';
@@ -127,7 +128,7 @@ export async function issuedFor(handler: Handler, tdoc: Tdoc, teamId: ObjectId |
     const key = participantKey(uid, teamId);
     const round = await db.collection<import('../model/set-round').RoundDoc>('contest.rounds')
         .findOne({ domainId, tid, participantKey: key }, { sort: { roundNo: -1 }, projection: {
-            _id: 1, state: 1, closeReason: 1, paperPids: 1, paperVersion: 1, supplementPids: 1,
+            _id: 1, roundNo: 1, state: 1, closeReason: 1, paperPids: 1, paperVersion: 1, supplementPids: 1,
             startedAt: 1, effectiveDeadlineAt: 1, legacy: 1,
         } });
     if (!round || round.legacy?.scoreLocked) refuse('round');
@@ -136,9 +137,14 @@ export async function issuedFor(handler: Handler, tdoc: Tdoc, teamId: ObjectId |
     if (!supplement && round.state !== 'open') refuse('round');
     const added = supplement ? round.supplementPids : undefined;
     const pids = round.paperPids.filter((pid) => (!added || added.includes(pid)) && !tdoc.setPoints?.[pid]?.excluded);
-    const controlVersion = teamId ? 0 : (await assertParticipantCanWrite(domainId, tid, uid, {
+    // A supplement can revoke the captain's finish marker without changing team membership.
+    const control = teamId ? await getParticipantControl(domainId, tid, uid) : (await assertParticipantCanWrite(domainId, tid, uid, {
         roundState: round.state, closeReason: round.closeReason, now, effectiveDeadline: deadline, supplementPids: added,
-    })).control.controlVersion;
+    })).control;
+    const { controlVersion } = control;
+    if (teamId) {
+        await requireReady(domainId, tid.toHexString(), uid, { roundId: round._id.toHexString(), roundNo: round.roundNo }, controlVersion);
+    }
     const ids = selected ? selected.filter((id) => pids.includes(id)) : pids;
     const [official, attempts] = await Promise.all([
         db.collection<{ domainId: string; roundId: ObjectId; pid: number; version: number }>('contest.answers').find(
@@ -205,6 +211,7 @@ export async function withRecoveryScope<T>(
                 roundId: issued.id, mode: issued.mode, paperRev: revisionOf([issued.id, issued.version, issued.pids]),
                 deadline: issued.deadline, controlVersion: issued.controlVersion,
                 async recheck() {
+                    await requireReady(domainId, tid.toHexString(), uid, undefined, issued.controlVersion);
                     const latest = await recoveryBinding(handler, tid, teamId);
                     if (latest.machine !== binding.machine || latest.sessionId !== binding.sessionId
                         || latest.bindingEpoch !== binding.bindingEpoch) refuse('target_changed');

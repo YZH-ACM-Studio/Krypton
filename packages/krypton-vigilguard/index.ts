@@ -16,6 +16,7 @@
  * See /Users/motricseven/Krypton/CLIENT_REQUIRED_CONTEST_DESIGN.md.
  */
 import type { Context, ObjectId, Tdoc } from 'hydrooj';
+import { withStudentReadiness } from 'hydrooj/src/handler/exam-readiness';
 import { isUnscheduledDraft } from 'hydrooj/src/lib/set-publication';
 import * as contestModel from 'hydrooj/src/model/contest';
 import * as documentModel from 'hydrooj/src/model/document';
@@ -39,7 +40,7 @@ import {
     resolveSessionScopeOverrideContestIds,
     sessionHasScopeOverrideForContest,
 } from './src/helpers';
-import { enforceBoundClientHandler, getBrowserLockoutDecision, vigilGuardLockoutLayer } from './src/lockout';
+import { bindStudentReadiness, enforceBoundClientHandler, getBrowserLockoutDecision } from './src/lockout';
 import { getLockoutCacheGeneration, invalidateLockoutCache } from './src/lockout-cache';
 import { migrationScripts } from './src/migration';
 
@@ -102,7 +103,7 @@ export function apply(ctx: Context) {
     // order; `user` is registered in `service/server.ts` during hydrooj
     // startup, so plugin `apply()` always runs after it.
     ctx.inject(['server'], ({ server }) => {
-        server.addHandlerLayer('vigilguard:lockout', vigilGuardLockoutLayer);
+        server.addHandlerLayer('vigilguard:lockout', bindStudentReadiness(withStudentReadiness));
     });
     ctx.on('handler/before-prepare', enforceBoundClientHandler);
 

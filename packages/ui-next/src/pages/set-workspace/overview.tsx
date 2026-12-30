@@ -646,6 +646,15 @@ function buildAction(ws: SetWorkspace, now: number, handlers: ActionHandlers): A
   };
 }
   if (ws.officialRound !== undefined || ws.kind === 'paper') return paperAction(ws, now, handlers);
+  if (ws.mode === 'client' && ws.phase === 'ready' && ws.locked?.reason === 'need_start') {
+    const timed = personallyTimed(ws);
+    return {
+      tone: 'success', status: '等待开卷', headline: '还没开始',
+      sentence: timed ? `点击开始后计时 ${requireMinutes(ws)} 分钟，${formatMoment(deadlineIso(ws), now)} 统一截止。`
+        : `${formatMoment(deadlineIso(ws), now)} 统一截止。`,
+      buttons: [{ label: '开始作答', variant: 'primary', onClick: timed ? handlers.onStart : handlers.onStartNow, disabled: !ws.action.canStart }],
+    };
+  }
   if (ws.kind === 'homework') return homeworkAction(ws, now, handlers);
   return contestAction(ws, now);
 }

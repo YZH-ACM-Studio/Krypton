@@ -6,6 +6,7 @@ import { ObjectId } from 'mongodb';
 import { ContestNotAttendedError, ContestNotLiveError, ValidationError } from '../src/error';
 import type { Tdoc } from '../src/interface';
 import { openLegacyPaperOnEntry, readLegacyWorkspaceEdition, startLegacyClock } from '../src/lib/legacy-paper-start';
+import { withReadiness } from '../src/model/exam-readiness';
 import { withContestTeamReadBoundary } from '../src/model/contest-team-gate';
 
 const domainId = 'school';
@@ -447,6 +448,19 @@ describe('legacy fixed paper edits', () => {
         onCapture = () => { captures++; };
         await assert.rejects(startLegacyClock(domainId, stale, 7, contest.setStatus), ContestNotLiveError);
         assert.equal(captures, 0);
+        assert.deepEqual(statuses, []);
+    });
+
+    it('rechecks the client session after capturing statements and before starting the clock', async () => {
+        let changed = false;
+        onCapture = () => { changed = true; };
+        await assert.rejects(withReadiness(null,
+            () => startLegacyClock(domainId, stored, 7, contest.setStatus),
+            async (domain, id, user) => {
+                assert.deepEqual([domain, id, user], [domainId, tid.toHexString(), 7]);
+                if (changed) throw new ValidationError('target_changed');
+            }), ValidationError);
+        assert.equal(changed, true);
         assert.deepEqual(statuses, []);
     });
 

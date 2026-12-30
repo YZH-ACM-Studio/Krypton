@@ -357,7 +357,7 @@ async function openStudentRound(uid: number, now: Date) {
         settings: contestDoc.setConfig.settings,
         beginAt: T_BEGIN,
         endAt: T_END,
-        now,
+        clock: () => now,
         poolPids: [1, 2],
         poolKinds: new Map([[1, 'single'], [2, 'programming']]),
         randomInt: () => 0,
@@ -1460,7 +1460,7 @@ describe('TIME.2 exam-control service: extensions, reductions, reopen, undo, clo
         // --- CORE-02: deadline-changing actions MUST call invalidateVigilLockoutCacheForUsers ---
         const r80 = await setRoundModel.openOrResumeRound({
             domainId, tid, uid: 80, settings: contestDoc.setConfig.settings,
-            beginAt: T_BEGIN, endAt: T_END, now: new Date(T_BEGIN.getTime() + 60_000),
+            beginAt: T_BEGIN, endAt: T_END, clock: () => new Date(T_BEGIN.getTime() + 60_000),
             poolPids: [1, 2], poolKinds: new Map([[1, 'single'], [2, 'programming']]), randomInt: () => 0,
         });
         const at10 = new Date(T_BEGIN.getTime() + 600_000);

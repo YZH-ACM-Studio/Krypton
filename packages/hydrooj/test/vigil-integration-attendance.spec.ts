@@ -164,7 +164,7 @@ describe('P1.28 Vigil Client attendance transition', () => {
         expect(existsSync(resolve(__dirname, '../src/lib/vigil-integration-attendance.ts'))).to.equal(true);
     });
 
-    it('persists attendance, invalidates the exact user cache, audits, then starts the contest status', async () => {
+    it('persists and audits attendance without starting the client clock', async () => {
         await attendance.ensureVigilContestParticipation({} as any, 'system', contestId.toHexString(), 64);
 
         expect(calls).to.deep.equal([
@@ -176,7 +176,6 @@ describe('P1.28 Vigil Client attendance transition', () => {
             { action: 'status-attended', domainId: 'system', uid: 64 },
             { action: 'invalidate', domainId: 'system', uid: 64 },
             { action: 'vigilguard.auto_attend', uid: 64 },
-            { action: 'set-status', domainId: 'system', uid: 64 },
         ]);
     });
 
@@ -206,7 +205,6 @@ describe('P1.28 Vigil Client attendance transition', () => {
             { action: 'watch-gate', uid: 65 },
             { action: 'status-attended', domainId: 'system', uid: 65 },
             { action: 'invalidate', domainId: 'system', uid: 65 },
-            { action: 'set-status', domainId: 'system', uid: 65 },
         ]);
     });
 

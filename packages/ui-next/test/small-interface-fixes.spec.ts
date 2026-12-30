@@ -240,7 +240,8 @@ describe('small interface fixes', () => {
     expect(print).to.include('const access = await ensureExamModeAccess');
     expect(print).to.include('const { tsdoc } = access;');
     expect(print).to.include('!this.user.hasPerm(PERM.PERM_EDIT_CONTEST) && !tsdoc?.attend');
-    expect(print).not.to.include('isAdminBypass');
+    expect(print).to.include('if (!this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST) && !tsdoc?.attend)');
+    expect(print).to.match(/if \(!access\.isAdminBypass && !access\.previewMode && this\.tdoc\)[\s\S]+if \(examControl\?\.obscurePaper\) \{\s*bounceExamOverview\(this, tid\);\s*return;[\s\S]+await super\.prepare/);
     const problems = paper.slice(paper.indexOf('class ExamModeProblemListHandler'), paper.indexOf('class ExamModeAnnouncementsHandler'));
     expect(problems).to.include('!canManageContest && (contest.isNotStarted(this.tdoc) || (!tsdoc?.attend && !contest.isDone(this.tdoc)))');
     const announcements = paper.slice(paper.indexOf('class ExamModeAnnouncementsHandler'), paper.indexOf('class ExamModeProblemDetailHandler'));

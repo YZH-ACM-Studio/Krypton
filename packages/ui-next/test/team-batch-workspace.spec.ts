@@ -18,7 +18,7 @@ describe('p1.17 pre-contest team batch workspace contracts', () => {
     // student-sets-entry D12/D13: students get the redesigned page; management moved to /teams/:batchId/manage.
     expect(resolver).to.include("'team_batch_detail.html': TeamBatchStudentPage");
     expect(resolver).to.include("'team_batch_manage.html': ContestTeamsPage");
-    expect(sidebar).to.match(/label:\s*'组队批次',\s*href:\s*'\/teams'/);
+    expect(sidebar).to.match(/label:\s*'组队批次',\s*href:\s*domainPath\('\/teams'\)/);
   });
 
   it('keeps ordinary responses scoped to the current user and manager listing server-paginated', () => {

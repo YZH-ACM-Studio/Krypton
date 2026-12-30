@@ -58,6 +58,6 @@ describe('p3.9 dedicated basic objective editors', () => {
     expect(panel).not.to.include('window.confirm');
     const workspace = readFileSync(resolve(root, '../hydrooj/src/lib/workspace-files.ts'), 'utf8');
     expect(workspace).to.include('const projected = projectStudentPdict(pdict, edition?.views)');
-    expect(paper).to.include('workspace.locked === null ? await projectAndAbsolutizeStudentPdict(this, pdict, this.tid, false, edition) : {}');
+    expect(paper).to.include('workspace.locked === null && !obscured ? await projectAndAbsolutizeStudentPdict(this, pdict, this.tid, false, edition) : {}');
   });
 });

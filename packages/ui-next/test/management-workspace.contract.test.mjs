@@ -66,13 +66,13 @@ it('userbind admin pages use one workspace and no longer register an admin-nav s
 
 it('main sidebar exposes exactly one complete userbind entry inside the system-admin branch', () => {
     assert.equal((sidebar.match(/label: '用户绑定'/g) || []).length, 1);
-    const systemGateStart = sidebar.indexOf("if (canSeeAdminAffordance(userCtx, 'systemAdmin'))");
+    const systemGateStart = sidebar.lastIndexOf("if (canSeeAdminAffordance(userCtx, 'systemAdmin'))", sidebar.indexOf("label: '用户绑定'"));
     const systemGateEnd = sidebar.indexOf('\n      return {', systemGateStart);
     assert.notEqual(systemGateStart, -1);
     assert.notEqual(systemGateEnd, -1);
     const systemAdminBlock = sidebar.slice(systemGateStart, systemGateEnd);
     assert.match(systemAdminBlock, /label: '用户绑定'/);
-    assert.match(systemAdminBlock, /href: '\/admin\/userbind\/schools'/);
+    assert.match(systemAdminBlock, /href: domainPath\('\/admin\/userbind\/schools'\)/);
     for (const template of [
         'admin_userbind_overview.html',
         'admin_userbind_schools.html',
@@ -90,7 +90,7 @@ it('main sidebar exposes exactly one complete userbind entry inside the system-a
 
 it('domain dashboard drops the forbidden shortcut while student self-service stays registered', () => {
     assert.doesNotMatch(domainAdmin, /学生 \/ 班级 \/ 学校（用户绑定）/);
-    assert.doesNotMatch(domainAdmin, /href: '\/admin\/userbind'/);
+    assert.doesNotMatch(domainAdmin, /href: (?:domainPath\()?'\/admin\/userbind'/);
     assert.match(domainAdmin, /label: '入域申请', href: domainPath\('\/domain\/join_applications'\)/);
 
     for (const component of ['UserBindPage', 'UserBindApplicationsPage', 'UserBindLandingPage', 'UserBindClaimPage']) {
@@ -145,10 +145,10 @@ it('rankboard sections keep people, import history, and settings as separate tas
 
 it('main sidebar uses server rankboard capability and preserves the public rankboard entry', () => {
     assert.equal((sidebar.match(/label: '荣誉榜'/g) || []).length, 1);
-    assert.match(sidebar, /label: '荣誉榜'[\s\S]*?href: '\/rankboard'[\s\S]*?'rankboard_main\.html', 'rankboard_detail\.html'/);
+    assert.match(sidebar, /label: '荣誉榜'[\s\S]*?href: domainPath\('\/rankboard'\)[\s\S]*?'rankboard_main\.html', 'rankboard_detail\.html'/);
     assert.equal((sidebar.match(/label: '荣誉管理'/g) || []).length, 1);
     assert.match(sidebar, /bs\.user\.canImportRankboard \|\| bs\.user\.canManageRankboard/);
-    assert.match(sidebar, /label: '荣誉管理'[\s\S]*?href: '\/admin\/rankboard\?section=people'/);
+    assert.match(sidebar, /label: '荣誉管理'[\s\S]*?href: domainPath\('\/admin\/rankboard\?section=people'\)/);
     for (const template of ['admin_rankboard.html', 'admin_rankboard_person.html', 'admin_rankboard_awards.html']) {
         assert.ok(sidebar.includes(template), `sidebar rankboard entry missing ${template}`);
     }

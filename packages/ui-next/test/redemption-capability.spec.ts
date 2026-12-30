@@ -39,8 +39,8 @@ describe('p3.7 redemption manage capability', () => {
     const training = readFileSync(resolve(root, 'src/pages/training.tsx'), 'utf8');
     expect(resolver).to.include("'redemption_code_manage.html': RedemptionCodeManagePage");
     expect(resolver).to.include("'redeem.html': RedeemPage");
-    expect(sidebar).to.include("href: '/manage/redemption-codes'");
-    expect(sidebar).not.to.match(/label: '兑换',\s*href: '\/redeem'/);
+    expect(sidebar).to.include("href: domainPath('/manage/redemption-codes')");
+    expect(sidebar).not.to.match(/label: '兑换',\s*href: (?:domainPath\()?'\/redeem'/);
     expect(dialog).to.include("fetchHydroResponse(domainPath('/redeem')");
     expect(router).to.include('RedeemDialogButton');
     expect(settings).to.include('RedeemDialogButton');

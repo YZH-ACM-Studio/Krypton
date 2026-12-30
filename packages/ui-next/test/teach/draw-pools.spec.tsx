@@ -282,7 +282,11 @@ describe('named random pools in the paper editor', () => {
     await user.click(await screen.findByRole('button', { name: '全选筛选结果（3）' }));
     expect(await screen.findByText('已选 2 道')).toBeVisible();
     await waitFor(() => expect(screen.getByText(/跳过 1 道重复题/)).toBeVisible());
-    expect(api.getJson.mock.calls[2]![0]).toMatch(/course=c&node=arrays.*page=2/);
+    const secondPage = new URL(String(api.getJson.mock.calls[2]![0]), 'http://localhost');
+    expect(secondPage.pathname).toBe('/teach-api/bank');
+    expect(Object.fromEntries(secondPage.searchParams)).toMatchObject({
+      type: 'exam', knowledgeSource: 'public', knowledgeMapId: 'c', knowledgeNodeId: 'arrays', page: '2',
+    });
     await user.click(screen.getByText('加入随机池'));
     await user.click(await screen.findByText('数组'));
     expect(onAdd).toHaveBeenCalledWith([expect.objectContaining({ docId: 9 }), expect.objectContaining({ docId: 10 })], 'array');

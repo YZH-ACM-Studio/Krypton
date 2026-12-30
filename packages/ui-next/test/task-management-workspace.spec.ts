@@ -106,7 +106,7 @@ describe('task management workspace contracts', () => {
     const myPage = taskCenter.slice(taskCenter.indexOf('export function TaskMyPage'));
     expect(myPage).to.include('bs.user.canManageTasks');
     expect(myPage).to.include('href="/admin/tasks"');
-    expect(sidebar).to.match(/label: '任务'[\s\S]*?href: '\/tasks'[\s\S]*?'tasks_center\.html', 'tasks_my\.html', 'tasks_detail\.html'/);
+    expect(sidebar).to.match(/label: '任务'[\s\S]*?href: domainPath\('\/tasks'\)[\s\S]*?'tasks_center\.html', 'tasks_my\.html', 'tasks_detail\.html'/);
     for (const template of [
       'admin_tasks.html',
       'admin_tasks_edit.html',

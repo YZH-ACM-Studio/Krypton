@@ -133,10 +133,10 @@ describe('collect page wiring contracts', () => {
   it('keeps one public 文件收集 entry and one capability-gated management entry', () => {
     expect(sidebar.match(/label: '文件收集'/g) || []).to.have.lengthOf(2);
     expect(sidebar).to.match(
-      /label: '任务'[\s\S]*?href: '\/tasks'[\s\S]*?label: '文件收集'[\s\S]*?href: '\/collect'[\s\S]*?'collect_main\.html', 'collect_detail\.html'[\s\S]*?label: '协作'/,
+      /label: '任务'[\s\S]*?href: domainPath\('\/tasks'\)[\s\S]*?label: '文件收集'[\s\S]*?href: domainPath\('\/collect'\)[\s\S]*?'collect_main\.html', 'collect_detail\.html'[\s\S]*?label: '协作'/,
     );
     expect(sidebar).to.include('bs.user.canManageCollect');
-    expect(sidebar).to.match(/canManageCollect[\s\S]*?label: '文件收集'[\s\S]*?href: '\/admin\/collect'/);
+    expect(sidebar).to.match(/canManageCollect[\s\S]*?label: '文件收集'[\s\S]*?href: domainPath\('\/admin\/collect'\)/);
     for (const template of ['admin_collect.html', 'admin_collect_edit.html', 'admin_collect_stats.html']) {
       expect(sidebar, `sidebar collect management entry missing ${template}`).to.include(template);
     }

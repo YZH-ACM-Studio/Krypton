@@ -58,8 +58,8 @@ describe('file-collect exam isolation', () => {
     expect(resolver).to.not.match(/'[^']*collect[^']*'\s*:\s*Exam\w+/);
 
     const sidebar = source('packages/ui-next/src/components/layout/sidebar.tsx');
-    expect(sidebar).to.include("href: '/collect'");
-    expect(sidebar).to.include("href: '/admin/collect'");
+    expect(sidebar).to.include("href: domainPath('/collect')");
+    expect(sidebar).to.include("href: domainPath('/admin/collect')");
     expect(sidebar).to.not.include('/exam-mode/collect');
     expect(sidebar).to.not.include('/paper/collect');
 

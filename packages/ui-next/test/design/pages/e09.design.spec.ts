@@ -190,7 +190,8 @@ describe('e09 vigil proctoring overview and exam detail', () => {
     expect(src).not.toMatch(/<CompactStat\b/);
     expect(importsLocalBinding(src, 'Stat', DISPLAY_STAT)).toBe(true);
     const overviewMissing = OVERVIEW_STAT_LABELS.filter((label) => (statLabelCounts(functionBody(src, 'VigilLiveOverviewPage')).get(label) ?? 0) < 1);
-    const detailMissing = DETAIL_STAT_LABELS.filter((label) => (statLabelCounts(functionBody(src, 'AdminVigilExamDetailPage')).get(label) ?? 0) < 1);
+    expect(functionBody(src, 'AdminVigilExamDetailPage')).toMatch(/<ContestMonitor\s+key=/);
+    const detailMissing = DETAIL_STAT_LABELS.filter((label) => (statLabelCounts(functionBody(src, 'ContestMonitor')).get(label) ?? 0) < 1);
     expect({ overviewMissing, detailMissing }).toEqual({ overviewMissing: [], detailMissing: [] });
   });
 

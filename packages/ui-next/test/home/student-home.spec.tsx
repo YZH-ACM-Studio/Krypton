@@ -453,14 +453,16 @@ describe('student home page', () => {
     const now = Date.parse(NOW_ISO);
     vi.setSystemTime(now + DAY_MS);
     const startsSoon = exam('soon', '限时比赛', new Date(now + 1000).toISOString(), new Date(now + 2000).toISOString());
-    const urls = renderHome({ sets: [startsSoon] });
-    expect(await screen.findByText('限时比赛')).toBeInTheDocument();
+    // Flush the schedule requests and mount the countdown effect before advancing its first tick.
+    let urls: string[] = [];
+    await act(async () => { urls = renderHome({ sets: [startsSoon] }); });
+    expect(screen.getByText('限时比赛')).toBeInTheDocument();
     expect(screen.getByText('即将开始')).toBeInTheDocument();
-    act(() => { vi.advanceTimersByTime(1000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(screen.queryByText('即将开始')).toBeNull();
     expect(screen.getByRole('heading', { name: '正在进行 1 项' })).toBeInTheDocument();
     expect(screen.getAllByText('限时比赛')).toHaveLength(1);
-    act(() => { vi.advanceTimersByTime(1000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(screen.queryByText('限时比赛')).toBeNull();
     expect(screen.getByText(NO_WEEK)).toBeInTheDocument();
     expectSetRequests(urls);

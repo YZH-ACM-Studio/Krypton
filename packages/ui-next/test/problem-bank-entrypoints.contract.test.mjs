@@ -72,7 +72,7 @@ it('sidebar consumes only canBrowseProblemBank for all enumeration entries', () 
     assert.match(bankGate, /problem_mine\.html/);
     assert.match(bankGate, /problem_create_hub\.html/);
     assert.match(sidebar, /label: '题目集'[\s\S]*?contest_detail\.html/);
-    assert.match(sidebar, /label: '荣誉榜'[\s\S]*?href: '\/rankboard'/);
+    assert.match(sidebar, /label: '荣誉榜'[\s\S]*?href: domainPath\('\/rankboard'\)/);
 });
 
 it('unified problem bank pushes filters into the canonical author scope', () => {

@@ -558,6 +558,48 @@ describe('legacy private file downloads', () => {
         await assert.rejects(download(0), ContestNotAttendedError);
     });
 
+    it('rejects openLegacyPaperOnEntry and startLegacyClock after early-closed legacyDeadline formalEnd while keeping active late window open (CR3-O2-03/04)', async () => {
+        const scheduledEnd = new Date(Date.now() + 2 * 60 * 60 * 1000);
+        const onTimeAt = new Date(Date.now() - 30 * 60 * 1000);
+        const closedAt = new Date(Date.now() - 10 * 60 * 1000);
+        stored = {
+            ...stored,
+            rule: 'homework',
+            entryMode: 'client_required',
+            endAt: scheduledEnd,
+            legacyDeadline: {
+                revision: 2,
+                late: {
+                    enabled: false,
+                    history: [{
+                        until: closedAt,
+                        endAt: scheduledEnd,
+                        revision: 1,
+                        terms: { enabled: true, onTimeAt, rules: { 1: 0.9 } },
+                    }],
+                },
+            },
+        };
+        const status = { attend: 1 };
+        assert.equal(await openLegacyPaperOnEntry(domainId, stored, status, 7, contest), false);
+        assert.deepEqual(status, { attend: 1 });
+        assert.deepEqual(statuses, []);
+        await assert.rejects(startLegacyClock(domainId, stored, 7, contest.setStatus), ContestNotLiveError);
+        assert.deepEqual(statuses, []);
+
+        // Active late window (enabled: true) keeps formalEnd === scheduledEnd so startLegacyClock stays open.
+        stored = {
+            ...stored,
+            legacyDeadline: {
+                revision: 3,
+                late: { enabled: true, onTimeAt, rules: { 1: 0.9 } },
+            },
+        };
+        const started = await startLegacyClock(domainId, stored, 7, contest.setStatus);
+        assert.equal(started.wroteStart, true);
+        assert.equal(statuses.length, 1);
+    });
+
     it('keeps an administrator preview read-only and opens a live student paper', async () => {
         await download(1, true);
         assert.deepEqual(statuses, []);

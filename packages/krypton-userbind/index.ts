@@ -7,6 +7,7 @@
  * Loaded as a built-in addon — see packages/hydrooj/src/loader.ts.
  */
 // Side-effect imports: register binding-path methods + export/import methods on userBindModel.
+import type { ObjectId } from 'mongodb';
 import { Context, registerStudentDirectory, SettingModel } from 'hydrooj';
 import { applyHandlers } from './src/handler';
 import { applyTeacherAdminHandlers } from './src/teacher-admin';
@@ -181,8 +182,70 @@ export function apply(ctx: Context) {
 
     ctx.on('domain/delete', async (domainId: string) => {
         if (typeof domainId !== 'string' || !domainId) return;
-        // Lazy require keeps ./src/db out of top-level addon bootstrap when tests stub hydrooj without db.
+        // Lazy require keeps ./src/db & mirror helpers out of top-level addon bootstrap when tests stub hydrooj.
         const dbMod = require('./src/db') as typeof import('./src/db');
+        const { UserModel } = require('hydrooj') as typeof import('hydrooj');
+        const { withUserMirrorWrites } = require('./src/user-mirror-writes') as typeof import('./src/user-mirror-writes');
+        const { invalidateUserCacheByUids } = require('./src/user-cache') as typeof import('./src/user-cache');
+
+        const [doomedSchools, doomedGroups, doomedStudents] = await Promise.all([
+            dbMod.schoolsColl.find({ domainId }, { projection: { _id: 1 } }).toArray(),
+            dbMod.userGroupsColl.find({ domainId }, { projection: { _id: 1 } }).toArray(),
+            dbMod.studentsColl
+                .find(
+                    { domainId, boundUserId: { $ne: null } },
+                    { projection: { _id: 1, boundUserId: 1, studentId: 1, schoolId: 1, groupIds: 1 } },
+                )
+                .toArray(),
+        ]);
+
+        const doomedSchoolMap = new Map<string, ObjectId>();
+        for (const school of doomedSchools) {
+            if (school?._id) doomedSchoolMap.set(String(school._id), school._id);
+        }
+        const doomedGroupMap = new Map<string, ObjectId>();
+        for (const group of doomedGroups) {
+            if (group?._id) doomedGroupMap.set(String(group._id), group._id);
+        }
+        const doomedRecordIds: ObjectId[] = [];
+        const doomedRecordHexes = new Set<string>();
+        const doomedByUid = new Map<number, Array<{ _id: ObjectId; studentId?: string }>>();
+        const studentSchoolMap = new Map<string, ObjectId>();
+        const studentGroupMap = new Map<string, ObjectId>();
+        for (const row of doomedStudents) {
+            if (row?._id) {
+                doomedRecordIds.push(row._id);
+                doomedRecordHexes.add(String(row._id));
+            }
+            if (row?.schoolId) studentSchoolMap.set(String(row.schoolId), row.schoolId);
+            for (const gid of row?.groupIds ?? []) {
+                if (gid) studentGroupMap.set(String(gid), gid);
+            }
+            const uid = row?.boundUserId;
+            if (typeof uid === 'number' && Number.isSafeInteger(uid) && uid > 0 && row?._id) {
+                const list = doomedByUid.get(uid) ?? [];
+                list.push({ _id: row._id, studentId: row.studentId });
+                doomedByUid.set(uid, list);
+            }
+        }
+
+        const allCandidateSchoolIds = Array.from(new Map([...doomedSchoolMap, ...studentSchoolMap]).values());
+        const allCandidateGroupIds = Array.from(new Map([...doomedGroupMap, ...studentGroupMap]).values());
+        const orClauses: Array<Record<string, unknown>> = [];
+        if (allCandidateSchoolIds.length > 0) orClauses.push({ parentSchoolId: { $in: allCandidateSchoolIds } });
+        if (allCandidateGroupIds.length > 0) orClauses.push({ parentUserGroupId: { $in: allCandidateGroupIds } });
+        if (doomedRecordIds.length > 0) orClauses.push({ boundStudentRecordId: { $in: doomedRecordIds } });
+        const referencedUsers =
+            orClauses.length > 0 && typeof UserModel?.coll?.find === 'function'
+                ? await UserModel.coll.find({ $or: orClauses } as any, { projection: { _id: 1 } }).toArray()
+                : [];
+        const affectedUids = Array.from(
+            new Set([
+                ...doomedByUid.keys(),
+                ...referencedUsers.map((u) => u?._id).filter((uid): uid is number => typeof uid === 'number' && Number.isSafeInteger(uid) && uid > 0),
+            ]),
+        );
+
         const collections = [
             dbMod.schoolsColl,
             dbMod.userGroupsColl,
@@ -199,11 +262,129 @@ export function apply(ctx: Context) {
             ...collections.map((coll) => Promise.resolve().then(() => coll.deleteMany({ domainId }))),
             Promise.resolve().then(() => clearAdminRecipientsCache?.()),
         ]);
-        const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
-        if (failures.length === 1) throw failures[0].reason;
+
+        const extraFailures: unknown[] = [];
+        const schoolsDeleted = results[0]?.status === 'fulfilled';
+        const groupsDeleted = results[1]?.status === 'fulfilled';
+        const studentsDeleted = results[2]?.status === 'fulfilled';
+        const pullSchoolMap = new Map<string, ObjectId>([
+            ...(schoolsDeleted ? doomedSchoolMap : []),
+            ...(studentsDeleted ? studentSchoolMap : []),
+        ]);
+        const pullGroupMap = new Map<string, ObjectId>([
+            ...(groupsDeleted ? doomedGroupMap : []),
+            ...(studentsDeleted ? studentGroupMap : []),
+        ]);
+        const pullSchoolIds = Array.from(pullSchoolMap.values());
+        const pullGroupIds = Array.from(pullGroupMap.values());
+
+        if (affectedUids.length > 0 && (studentsDeleted || pullSchoolIds.length > 0 || pullGroupIds.length > 0)) {
+            try {
+                await withUserMirrorWrites(affectedUids, async () => {
+                    const survivingRows = await dbMod.studentsColl
+                        .find(
+                            { boundUserId: { $in: affectedUids }, domainId: { $ne: domainId } },
+                            { projection: { _id: 1, boundUserId: 1, schoolId: 1, groupIds: 1, studentId: 1, realName: 1, boundAt: 1, createdAt: 1 } },
+                        )
+                        .toArray();
+                    const survivingByUid = new Map<number, typeof survivingRows>();
+                    for (const row of survivingRows) {
+                        const uid = row?.boundUserId;
+                        if (typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid <= 0) continue;
+                        const list = survivingByUid.get(uid) ?? [];
+                        list.push(row);
+                        survivingByUid.set(uid, list);
+                    }
+                    for (const list of survivingByUid.values()) {
+                        list.sort((a, b) => {
+                            const atA = a.boundAt instanceof Date ? a.boundAt.getTime() : a.createdAt instanceof Date ? a.createdAt.getTime() : 0;
+                            const atB = b.boundAt instanceof Date ? b.boundAt.getTime() : b.createdAt instanceof Date ? b.createdAt.getTime() : 0;
+                            return atB - atA;
+                        });
+                    }
+
+                    for (const uid of affectedUids) {
+                        const userDoc = await UserModel.coll.findOne(
+                            { _id: uid } as any,
+                            { projection: { _id: 1, boundStudentRecordId: 1, studentId: 1, parentSchoolId: 1, parentUserGroupId: 1 } },
+                        );
+                        if (!userDoc) continue;
+                        const uidSurviving = survivingByUid.get(uid) ?? [];
+                        const survivingSchoolHexes = new Set(
+                            uidSurviving.map((row) => String(row.schoolId)),
+                        );
+                        const survivingGroupHexes = new Set(
+                            uidSurviving.flatMap((row) => (row.groupIds ?? []).map((gid) => String(gid))),
+                        );
+                        const schoolsToPull = pullSchoolIds.filter((id) => !survivingSchoolHexes.has(String(id)));
+                        const groupsToPull = pullGroupIds.filter((id) => !survivingGroupHexes.has(String(id)));
+
+                        const $pull: Record<string, unknown> = {};
+                        if (schoolsToPull.length > 0) $pull.parentSchoolId = { $in: schoolsToPull };
+                        if (groupsToPull.length > 0) $pull.parentUserGroupId = { $in: groupsToPull };
+
+                        const boundStr = (userDoc as any).boundStudentRecordId == null ? null : String((userDoc as any).boundStudentRecordId);
+                        const uidDoomed = doomedByUid.get(uid) ?? [];
+                        const pointsToDoomed =
+                            studentsDeleted &&
+                            ((boundStr !== null && doomedRecordHexes.has(boundStr)) ||
+                                (boundStr === null &&
+                                    typeof (userDoc as any).studentId === 'string' &&
+                                    uidDoomed.some((d) => d.studentId === (userDoc as any).studentId)));
+
+                        const updateOps: Record<string, unknown> = {};
+                        if (Object.keys($pull).length > 0) updateOps.$pull = $pull;
+
+                        const nextBinding = uidSurviving[0];
+                        if (pointsToDoomed) {
+                            if (nextBinding) {
+                                updateOps.$set = {
+                                    boundStudentRecordId: nextBinding._id,
+                                    studentId: nextBinding.studentId,
+                                    realName: nextBinding.realName,
+                                };
+                            } else {
+                                updateOps.$unset = {
+                                    studentId: '',
+                                    realName: '',
+                                    boundStudentRecordId: '',
+                                };
+                            }
+                        }
+
+                        if (Object.keys(updateOps).length > 0) {
+                            await UserModel.coll.updateOne({ _id: uid } as any, updateOps as any);
+                        }
+                        if (pointsToDoomed && nextBinding) {
+                            await UserModel.coll.updateOne(
+                                { _id: uid } as any,
+                                {
+                                    $addToSet: {
+                                        parentSchoolId: nextBinding.schoolId,
+                                        ...((nextBinding.groupIds ?? []).length > 0
+                                            ? { parentUserGroupId: { $each: nextBinding.groupIds } }
+                                            : {}),
+                                    },
+                                } as any,
+                            );
+                        }
+                    }
+
+                    await invalidateUserCacheByUids(affectedUids);
+                });
+            } catch (error) {
+                extraFailures.push(error);
+            }
+        }
+
+        const failures = [
+            ...results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map((result) => result.reason),
+            ...extraFailures,
+        ];
+        if (failures.length === 1) throw failures[0];
         if (failures.length > 1) {
             throw new AggregateError(
-                failures.map((failure) => failure.reason),
+                failures,
                 `Multiple cleanup operations failed for domain ${domainId}`,
             );
         }

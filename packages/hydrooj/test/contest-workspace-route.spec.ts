@@ -95,6 +95,7 @@ interface ContestDoc {
     allowPostContestPractice?: boolean;
     allowPostContestSubmit?: boolean;
     setConfig?: SetConfig;
+    legacyDeadline?: { revision: number; late: unknown };
     _code?: string;
 }
 
@@ -133,6 +134,7 @@ interface WorkspaceView {
     urls?: Record<string, string | null>;
     groups?: Array<{ scoreEach?: number | null; items?: Array<{ pid?: number; title?: string; label?: string; score?: number; lastScore?: number | null }> }>;
     kind?: string;
+    window?: { endAt?: string | null };
     clarifications?: Array<{ subject?: string }>;
     officialRound?: { id: string; roundNo: number } | null;
     totals?: { score?: number | null; maxScore?: number | null };
@@ -3673,6 +3675,178 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
                     expect(handler.response.body.pdict).to.have.property(String(hiddenPid));
                     expect(handler.response.body.examMode).to.be.an('object');
                 }
+            }
+        }
+    });
+
+    it('closes bound legacy homework exam-mode, start, and genuine entry at legacyDeadline formalEnd while keeping active late window open (CR3-O2-03)', async () => {
+        const scheduledEnd = at(4 * HOUR);
+        const onTimeAt = at(-30 * 60 * 1000);
+        const closedAt = at(-10 * 60 * 1000);
+        const formalEnd = closedAt;
+        const closedLate = {
+            revision: 2,
+            late: {
+                enabled: false,
+                history: [{
+                    until: closedAt,
+                    endAt: scheduledEnd,
+                    revision: 1,
+                    terms: { enabled: true, onTimeAt, rules: { 1: 0.9 } },
+                }],
+            },
+        };
+
+        // 1. renderBoundHomeworkExamMode during [formalEnd, scheduledEnd) with allowPostContestView: false
+        const entryTid = new ObjectId();
+        const entryDoc = makeContest({
+            docId: entryTid,
+            rule: 'homework',
+            entryMode: 'client_required',
+            beginAt: at(-2 * HOUR),
+            endAt: scheduledEnd,
+            allowPostContestView: false,
+            pids: [PROBLEM_PID],
+            legacyDeadline: closedLate,
+        });
+        clientSession = { contestId: entryTid, domainId: DOMAIN, uid: CLIENT_UID };
+        const student = makeUser(CLIENT_UID);
+        // Even when clientFinishedAt is set, formalEnd already passed so must NOT throw ContestClientFinishedError.
+        const entry = bindExamMode(student, entryDoc, { attend: 1, startAt: at(-90 * 60 * 1000), clientFinishedAt: at(-5 * 60 * 1000) });
+        await entry.get(DOMAIN, entryTid);
+        const entryWorkspace = readWorkspace(entry.response.body);
+        expect(entryWorkspace?.locked).to.deep.equal({ reason: 'view_closed' });
+        expect(entryWorkspace?.phase).not.to.equal('answering');
+        expect(entry.response.body.workspaceProblems).to.deep.equal({});
+        expect(entry.response.body.pdict).to.deep.equal({});
+        expect(new Date(String(entryWorkspace?.window?.endAt)).getTime()).to.equal(formalEnd.getTime());
+        expect((entry.response.body.tdoc as ContestDoc).endAt.getTime()).to.equal(formalEnd.getTime());
+        expect(examEntryCalls).to.deep.equal([]);
+
+        // Also must not auto-attend an unattended bound client or open paper after formalEnd
+        const unattended = bindExamMode(student, entryDoc, null);
+        await unattended.get(DOMAIN, entryTid);
+        expect(attendCalls).to.equal(0);
+        expect(currentStatus).to.equal(null);
+        expect(examEntryCalls).to.deep.equal([]);
+
+        // 2. ExamModeStartHandler.post rejects during [formalEnd, scheduledEnd), while active late window allows start
+        const startTid = new ObjectId();
+        const closedStartDoc = makeContest({
+            docId: startTid,
+            rule: 'homework',
+            entryMode: 'client_required',
+            duration: 1,
+            beginAt: at(-2 * HOUR),
+            endAt: scheduledEnd,
+            pids: [PROBLEM_PID],
+            legacyDeadline: closedLate,
+        });
+        clientSession = { contestId: startTid, domainId: DOMAIN, uid: CLIENT_UID };
+        const closedStart = bindPaperRoute('exam_mode_start', student, closedStartDoc, { attend: 1 }, 'bound-session');
+        closedStart.request.method = 'post';
+        expect(errorName(await settle(closedStart.post(DOMAIN, startTid)))).to.equal('ValidationError');
+        expect(currentStatus).to.deep.equal({ attend: 1 });
+
+        const activeLateDoc = makeContest({
+            docId: startTid,
+            rule: 'homework',
+            entryMode: 'client_required',
+            duration: 1,
+            beginAt: at(-2 * HOUR),
+            endAt: scheduledEnd,
+            pids: [PROBLEM_PID],
+            legacyDeadline: { revision: 3, late: { enabled: true, onTimeAt, rules: { 1: 0.9 } } },
+        });
+        const activeStart = bindPaperRoute('exam_mode_start', student, activeLateDoc, { attend: 1 }, 'bound-session');
+        activeStart.request.method = 'post';
+        await activeStart.post(DOMAIN, startTid);
+        expect(activeStart.response.body).to.have.property('started', true);
+    });
+
+    it('rejects ContestDetailHandler.postAttend and hides canAttend after formalEnd while preserving active late windows (CR3-O2-04)', async () => {
+        const scheduledEnd = at(4 * HOUR);
+        const onTimeAt = at(-30 * 60 * 1000);
+        const closedAt = at(-10 * 60 * 1000);
+        const closedLatePolicy = {
+            enabled: false as const,
+            history: [{
+                until: closedAt,
+                endAt: scheduledEnd,
+                revision: 1,
+                terms: { enabled: true as const, onTimeAt, rules: { 1: 0.9 } },
+            }],
+        };
+
+        for (const purpose of ['homework', 'exam'] as const) {
+            attendCalls = 0;
+            const tid = new ObjectId();
+            const cfg = createDraftConfig(purpose);
+            cfg.publication = 'published';
+            cfg.settings.late = closedLatePolicy;
+            const doc = makeContest({
+                docId: tid,
+                rule: purpose,
+                entryMode: 'client_required',
+                beginAt: at(-2 * HOUR),
+                endAt: scheduledEnd,
+                pids: [PROBLEM_PID],
+                _code: 'invite-code',
+                setConfig: cfg,
+            });
+            const actor = makeUser(CLIENT_UID, [
+                PERM.PERM_VIEW_CONTEST, PERM.PERM_ATTEND_CONTEST,
+                PERM.PERM_VIEW_HOMEWORK, PERM.PERM_ATTEND_HOMEWORK,
+            ]);
+            const page = bindPaper(actor, doc, null);
+            await page._prepare(DOMAIN, tid);
+            await page.get({ domainId: DOMAIN });
+            expect(readWorkspace(page.response.body)?.urls?.attend, `${purpose} workspace urls.attend`).to.equal(null);
+
+            const legacyDetail = bindDetail(actor, makeContest({
+                docId: tid,
+                rule: 'ioi',
+                beginAt: at(-2 * HOUR),
+                endAt: scheduledEnd,
+                pids: [PROBLEM_PID],
+                legacyDeadline: { revision: 2, late: closedLatePolicy },
+            }), null);
+            await legacyDetail.__prepare(DOMAIN, tid);
+            await legacyDetail.get(DOMAIN, tid);
+            expect(readWorkspace(legacyDetail.response.body)?.action?.canAttend, `${purpose} legacy canAttend`).to.equal(false);
+            expect(readWorkspace(legacyDetail.response.body)?.urls?.attend, `${purpose} legacy urls.attend`).to.equal(null);
+
+            const entry = bindDetail(actor, doc, null) as DetailHandler & {
+                checkPerm: (permission: bigint) => void;
+                back: () => void;
+                prepare: (domainId: string, id: ObjectId) => Promise<void>;
+                postAttend: (domainId: string, id: ObjectId, code: string) => Promise<void>;
+            };
+            entry.request.method = 'post';
+            entry.checkPerm = () => undefined;
+            entry.back = () => undefined;
+            await entry.__prepare(DOMAIN, tid);
+            await entry.prepare(DOMAIN, tid);
+            expect(errorName(await settle(entry.postAttend(DOMAIN, tid, 'invite-code')))).to.equal('ContestNotLiveError');
+            expect(attendCalls).to.equal(0);
+
+            // Active late window enforces client_required until bound and keeps postAttend open.
+            const openCfg = createDraftConfig(purpose);
+            openCfg.publication = 'published';
+            openCfg.settings.late = { enabled: true, onTimeAt, rules: { 1: 0.9 } };
+            const openDoc = makeContest({ ...doc, setConfig: openCfg });
+            clientSession = { contestId: tid, domainId: DOMAIN, uid: CLIENT_UID };
+            try {
+                const openEntry = bindDetail(actor, openDoc, null) as typeof entry;
+                openEntry.request.method = 'post';
+                openEntry.checkPerm = () => undefined;
+                openEntry.back = () => undefined;
+                await openEntry.__prepare(DOMAIN, tid);
+                await openEntry.prepare(DOMAIN, tid);
+                await openEntry.postAttend(DOMAIN, tid, 'invite-code');
+                expect(attendCalls).to.equal(1);
+            } finally {
+                clientSession = null;
             }
         }
     });

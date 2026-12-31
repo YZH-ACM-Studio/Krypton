@@ -426,6 +426,7 @@ class ExamNetworkExecutionHandler extends ExamNetworkExecutionBaseHandler {
                     if (event.lifecycle !== 'scheduled' || examEventDisplayStatus(event) === 'ended') {
                         throw new ExamNetworkExecutionError('event_not_runnable');
                     }
+                    await assertNoContestNetworkLockdownConflict(domainId, event);
                     if (!event.schoolId.equals(precheck.schoolId)) {
                         throw new ExamNetworkExecutionError('config_revision_conflict');
                     }
@@ -559,6 +560,9 @@ class ExamNetworkExecutionHandler extends ExamNetworkExecutionBaseHandler {
                     const current = await examNetworkExecutionService.get(domainId, eventId);
                     if (!current) throw new ExamNetworkExecutionError('execution_not_found');
                     if (current.revision !== expectedRevision) throw new ExamNetworkExecutionError('revision_conflict');
+                    if (action === 'retry' && current.desiredState === 'active') {
+                        await assertNoContestNetworkLockdownConflict(domainId, event);
+                    }
                     return current;
                 });
             }

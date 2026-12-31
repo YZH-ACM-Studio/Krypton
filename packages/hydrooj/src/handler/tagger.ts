@@ -29,7 +29,7 @@ import { ObjectId } from 'mongodb';
 import { requireAuthToken } from '../lib/auth-token';
 import { resolveProblemKnowledgeNodeIds } from '../lib/problem-tag-canonical';
 import { Logger } from '../logger';
-import { ProblemTagConflictError } from '../error';
+import { ProblemStructureConflictError, ProblemTagConflictError } from '../error';
 import * as document from '../model/document';
 import { withProgrammingTagNormalizationBatch } from '../model/managed-problem-authoring';
 import { isProblemInSchoolBankDoc, isPublicMindmapNodeRequiredError } from '../lib/teach-fields';
@@ -878,7 +878,14 @@ class TaggerApplyHandler extends TaggerApiHandler {
                                   },
                               }
                             : { title };
-                        await problem.editAuthorized(domainId, docId, titlePatch, this.user as any);
+                        await problem.editAuthorized(
+                            domainId,
+                            docId,
+                            titlePatch,
+                            this.user as any,
+                            {},
+                            draftManaged ? { expectedStructureRevision: old.structureRevision } : {},
+                        );
                         if ((remainingCountByDocId.get(docId) ?? 0) > 0) staleDocIds.add(docId);
                         changes.push({
                             docId,
@@ -895,6 +902,10 @@ class TaggerApplyHandler extends TaggerApiHandler {
                     }
                     if (e instanceof ProblemTagConflictError) {
                         results.push({ docId, ok: false, error: canonicalEdit ? 'canonical_conflict' : 'tag_conflict' });
+                        continue;
+                    }
+                    if (e instanceof ProblemStructureConflictError) {
+                        results.push({ docId, ok: false, error: 'structure_conflict' });
                         continue;
                     }
                     results.push({ docId, ok: false, error: e?.message || 'edit_failed' });

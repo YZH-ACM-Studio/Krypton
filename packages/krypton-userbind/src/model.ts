@@ -24,6 +24,7 @@ import type { ListStudentsFilter } from './student-filter';
 import { buildStudentsMongoFilter, escapeRegexLiteral, listStudentsFromCollection } from './student-filter';
 import { withStudentWrites } from './student-writes';
 import { invalidateUserCacheByUids } from './user-cache';
+import { withUserMirrorWrites } from './user-mirror-writes';
 import { loadExamRosterUserbindSnapshotWithDependencies } from './exam-roster-source';
 import type {
     BindingRequest,
@@ -218,17 +219,19 @@ async function autoBindStudentRecords(
 }
 
 export async function writeBoundProfile(record: StudentRecord, uid: number) {
-    await UserModel.coll.updateOne(
-        { _id: uid },
-        {
-            $set: { studentId: record.studentId, realName: record.realName, boundStudentRecordId: record._id },
-            $addToSet: {
-                parentSchoolId: record.schoolId,
-                ...(record.groupIds.length ? { parentUserGroupId: { $each: record.groupIds } } : {}),
+    await withUserMirrorWrites([uid], async () => {
+        await UserModel.coll.updateOne(
+            { _id: uid },
+            {
+                $set: { studentId: record.studentId, realName: record.realName, boundStudentRecordId: record._id },
+                $addToSet: {
+                    parentSchoolId: record.schoolId,
+                    ...(record.groupIds.length ? { parentUserGroupId: { $each: record.groupIds } } : {}),
+                },
             },
-        },
-    );
-    await invalidateUserCacheByUids([uid], record.domainId);
+        );
+        await invalidateUserCacheByUids([uid], record.domainId);
+    });
 }
 
 // ─── Schools ──────────────────────────────────────────────────────────────
@@ -449,9 +452,12 @@ export async function reconcilePlannedGroupFromBoundUsers(
                 return result.matchedCount;
             },
             addUserMembership: async (userIds, groupId) => {
-                const result = await UserModel.coll.updateMany({ _id: { $in: userIds } } as any, { $addToSet: { parentUserGroupId: groupId as any } });
-                if (result.matchedCount > 0) await invalidateUserCacheByUids(userIds, domainId);
-                return result.matchedCount;
+                if (!userIds.length) return 0;
+                return withUserMirrorWrites(userIds, async () => {
+                    const result = await UserModel.coll.updateMany({ _id: { $in: userIds } } as any, { $addToSet: { parentUserGroupId: groupId as any } });
+                    if (result.matchedCount > 0) await invalidateUserCacheByUids(userIds, domainId);
+                    return result.matchedCount;
+                });
             },
             countStudentMembership: (targetDomainId, recordIds, groupId) =>
                 studentsColl.countDocuments({ domainId: targetDomainId, _id: { $in: recordIds }, groupIds: groupId }),
@@ -500,9 +506,12 @@ export async function createGroupFromBoundUsers(
             return result.matchedCount;
         },
         addUserMembership: async (userIds, groupId) => {
-            const result = await UserModel.coll.updateMany({ _id: { $in: userIds } } as any, { $addToSet: { parentUserGroupId: groupId as any } });
-            if (result.matchedCount > 0) await invalidateUserCacheByUids(userIds, domainId);
-            return result.matchedCount;
+            if (!userIds.length) return 0;
+            return withUserMirrorWrites(userIds, async () => {
+                const result = await UserModel.coll.updateMany({ _id: { $in: userIds } } as any, { $addToSet: { parentUserGroupId: groupId as any } });
+                if (result.matchedCount > 0) await invalidateUserCacheByUids(userIds, domainId);
+                return result.matchedCount;
+            });
         },
         countStudentMembership: (targetDomainId, recordIds, groupId) =>
             studentsColl.countDocuments({ domainId: targetDomainId, _id: { $in: recordIds }, groupIds: groupId }),
@@ -1001,13 +1010,15 @@ async function attachGroupMembers(group: UserGroup, selected: Pick<StudentRecord
             else if (!row.schoolId.equals(group.schoolId)) failed.push({ studentId, reason: '学生不属于该用户组所在学校' });
             else if (row.groupIds.some((id) => id.equals(group._id))) members.push(row);
         }
-        const uids = members.map((row) => row.boundUserId).filter((uid): uid is number => typeof uid === 'number');
-        if (uids.length) {
-            await UserModel.coll.updateMany({ _id: { $in: uids } }, { $addToSet: { parentUserGroupId: group._id } });
-            await invalidateUserCacheByUids(uids, group.domainId);
-        }
         if (members.length !== matchedCount) {
             throw new ValidationError('student', null, localizedErrorText`学生记录刚刚被修改，请刷新后重试`);
+        }
+        const uids = members.map((row) => row.boundUserId).filter((uid): uid is number => typeof uid === 'number');
+        if (uids.length) {
+            await withUserMirrorWrites(uids, async () => {
+                await UserModel.coll.updateMany({ _id: { $in: uids } }, { $addToSet: { parentUserGroupId: group._id } });
+                await invalidateUserCacheByUids(uids, group.domainId);
+            });
         }
         return { members, failed, attached: modifiedCount, alreadyMember: matchedCount - modifiedCount };
     });
@@ -1397,16 +1408,20 @@ export async function updateStudent(
             $set.realName !== doc.realName &&
             updateResult.matchedCount > 0
         ) {
-            const userUpdate = await UserModel.coll.updateOne(
-                {
-                    _id: doc.boundUserId,
-                    $or: [{ boundStudentRecordId: id }, { boundStudentRecordId: null }],
-                } as any,
-                { $set: { realName: $set.realName } },
-            );
-            if (userUpdate.matchedCount > 0) {
-                await invalidateUserCacheByUids([doc.boundUserId], domainId);
-            }
+            const boundUid = doc.boundUserId;
+            const nextRealName = $set.realName;
+            await withUserMirrorWrites([boundUid], async () => {
+                const userUpdate = await UserModel.coll.updateOne(
+                    {
+                        _id: boundUid,
+                        $or: [{ boundStudentRecordId: id }, { boundStudentRecordId: null }],
+                    } as any,
+                    { $set: { realName: nextRealName } },
+                );
+                if (userUpdate.matchedCount > 0) {
+                    await invalidateUserCacheByUids([boundUid], domainId);
+                }
+            });
         }
     });
 }
@@ -1484,8 +1499,10 @@ export async function assignStudentsToGroup(domainId: string, groupId: ObjectId,
 
 async function removeBoundGroupMembership(uids: number[], groupId: ObjectId, domainId?: string) {
     if (!uids.length) return;
-    await UserModel.coll.updateMany({ _id: { $in: uids } }, { $pull: { parentUserGroupId: groupId } as any });
-    await invalidateUserCacheByUids(uids, domainId);
+    await withUserMirrorWrites(uids, async () => {
+        await UserModel.coll.updateMany({ _id: { $in: uids } }, { $pull: { parentUserGroupId: groupId } as any });
+        await invalidateUserCacheByUids(uids, domainId);
+    });
 }
 
 export async function removeStudentsFromGroup(domainId: string, groupId: ObjectId, studentRecordIds: ObjectId[]): Promise<void> {

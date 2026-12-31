@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { beforeEach, describe, it } from 'node:test';
-import { ProblemTagConflictError } from '../src/error';
+import { ProblemStructureConflictError, ProblemTagConflictError, ValidationError } from '../src/error';
 import { resolveProblemKnowledgeNodeIds } from '../src/lib/problem-tag-canonical';
 
 const Module = require('module');
@@ -951,6 +951,8 @@ describe('P2.11 tagger mutation gates', () => {
             pid: 'P7',
             title: '待审核 · old',
             tag: [],
+            problemKind: 'programming',
+            structureRevision: 1,
             authoringMode: 'managed',
             managedAuthoring: { metadataStatus: 'draft', workingTitle: 'old' },
         });
@@ -969,10 +971,127 @@ describe('P2.11 tagger mutation gates', () => {
                     managedAuthoring: { metadataStatus: 'draft', workingTitle: 'new working' },
                 },
                 requestedUnset: {},
-                options: {},
+                options: { expectedStructureRevision: 1 },
             },
         ]);
         expect(calls.events).to.deep.equal(['maintain:7', 'editAuthorized:7']);
+    });
+
+    it('enforces structureRevision through real ProblemModel.editWithClaim for managed draft working titles and maps ProblemStructureConflictError (CR3-O1-01)', async () => {
+        const problemPath = require.resolve('../src/model/problem.ts');
+        const lifecyclePath = require.resolve('../src/model/problem-lifecycle.ts');
+        const prevCache = new Map<string, NodeModule>();
+        for (const p of [problemPath, lifecyclePath]) {
+            if (require.cache[p]) prevCache.set(p, require.cache[p]!);
+            delete require.cache[p];
+        }
+        let storedDoc: Record<string, any> = {
+            domainId: 'system',
+            docId: 7,
+            pid: 'P7',
+            owner: 99,
+            title: '待审核 · old',
+            content: 'statement',
+            html: false,
+            tag: [],
+            hidden: true,
+            problemKind: 'programming',
+            authoringMode: 'managed',
+            structureRevision: 1,
+            managedAuthoring: { metadataStatus: 'draft', workingTitle: 'old', selectedMindmapNodeIds: [NODE_A] },
+        };
+        const committedRevisions: unknown[] = [];
+        const noopProxy = new Proxy(
+            {},
+            {
+                get(_t, key) {
+                    if (key === '__esModule') return false;
+                    return () => undefined;
+                },
+            },
+        );
+        const origLoad = Module._load;
+        Module._load = function loadRealProblem(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === lifecyclePath && request === '../service/db') return { collection: () => ({}) };
+            if (parent?.filename === lifecyclePath && request === './document') {
+                return { TYPE_PROBLEM: 10, coll: { findOne: async () => null } };
+            }
+            if (parent?.filename === problemPath) {
+                if (request === '../service/bus') return { __esModule: true, default: { parallel: async () => {}, emit() {} }, parallelAllSettled: async () => [] };
+                if (request === './domain') return { get: async () => ({ namespaces: {} }) };
+                if (request === '../lib/programming-statement' || request === './problem-lifecycle' || request === './managed-problem-patch') {
+                    return origLoad.call(this, request, parent, isMain);
+                }
+                if (request === '../error') {
+                    return {
+                        ProblemStructureConflictError,
+                        ProblemTagConflictError,
+                        ValidationError,
+                        localizedErrorText: (strings: TemplateStringsArray, ...vals: unknown[]) =>
+                            String.raw({ raw: strings }, ...vals),
+                    };
+                }
+                if (request === './problem-access') {
+                    return {
+                        problemWriteCapabilityAllows: () => true,
+                        async commitProblemWriteClaimUpdate(_claim: unknown, patch: Record<string, unknown>, _unset: unknown, _cap: unknown, opts: { expectedStructureRevision?: number }) {
+                            committedRevisions.push(opts.expectedStructureRevision);
+                            if (opts.expectedStructureRevision !== storedDoc.structureRevision) return null;
+                            storedDoc = { ...storedDoc, ...patch, structureRevision: storedDoc.structureRevision + 1 };
+                            return storedDoc;
+                        },
+                    };
+                }
+                if (request === './document') {
+                    return {
+                        TYPE_PROBLEM: 10,
+                        coll: {
+                            findOne: async () => structuredClone(storedDoc),
+                        },
+                    };
+                }
+                if (request === './oplog') return { add: async () => undefined };
+                if (request.startsWith('.')) return noopProxy;
+            }
+            return origLoad.call(this, request, parent, isMain);
+        };
+        let RealProblemModel: { editWithClaim: (...args: any[]) => Promise<any> };
+        try {
+            RealProblemModel = require(problemPath).default;
+        } finally {
+            Module._load = origLoad;
+            for (const p of [problemPath, lifecyclePath]) {
+                if (prevCache.has(p)) require.cache[p] = prevCache.get(p)!;
+                else delete require.cache[p];
+            }
+        }
+
+        const origEditAuthorized = problemStub.editAuthorized;
+        problemStub.editAuthorized = async (domainId: string, docId: number, patch: unknown, actor: any, requestedUnset: unknown = {}, options: Record<string, unknown> = {}) => {
+            calls.edits.push({ domainId, docId, patch, requestedUnset, options });
+            return RealProblemModel.editWithClaim(
+                { domainId, pid: docId, actor: actor._id, operation: 'metadata-edit', capability: 'metadata', requestId: 'req-tagger' },
+                patch,
+                requestedUnset,
+                { ...options, requireExpectedStructureRevision: true, skipStructureGuard: false, user: actor },
+            );
+        };
+        try {
+            getDocs.set(7, structuredClone(storedDoc));
+            const handler = makeHandler('tagger_apply');
+            await handler.prepare();
+            await handler.post({}, [{ docId: 7, title: 'new working' }]);
+            expect(handler.response.body.results).to.deep.equal([{ docId: 7, ok: true }]);
+            expect(committedRevisions).to.deep.equal([1]);
+            expect(storedDoc.structureRevision).to.equal(2);
+
+            // Simulate concurrent revision bump after tagger loaded snapshot structureRevision: 1
+            getDocs.set(7, { ...structuredClone(storedDoc), structureRevision: 1 });
+            await handler.post({}, [{ docId: 7, title: 'racing working' }]);
+            expect(handler.response.body.results).to.deep.equal([{ docId: 7, ok: false, error: 'structure_conflict' }]);
+        } finally {
+            problemStub.editAuthorized = origEditAuthorized;
+        }
     });
 
     it('rejects a malformed expected-tag snapshot before any batch write', async () => {

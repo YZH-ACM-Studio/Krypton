@@ -135,6 +135,7 @@ describe('exam network execution handler runtime auth, validation, and service-t
         dispatchError?: Error | null;
         dispatchDeliveryUnknown?: boolean;
         beginStopResult?: Record<string, unknown>;
+        preflightHook?: () => Promise<unknown[]>;
     } = {}) {
         const Module = require('node:module');
         const originalLoad = Module._load;
@@ -262,6 +263,10 @@ describe('exam network execution handler runtime auth, validation, and service-t
                     ...mod,
                     examNetworkExecutionService: {
                         get: async () => (overrides.executionDoc === undefined ? null : overrides.executionDoc),
+                        beginApply: async () => {
+                            sequence.push('beginApply');
+                            return makeExecution({ revision: 1, desiredState: 'active' });
+                        },
                         beginStop: async () => {
                             calls.beginStop += 1;
                             sequence.push('beginStop');
@@ -305,8 +310,11 @@ describe('exam network execution handler runtime auth, validation, and service-t
                         return { projectionRevision: 1 };
                     },
                     getExamNetworkControlPlaneOnVigil: async () => ({}),
-                    getExamNetworkRequestOnVigil: async () => ({ projectionRevision: 1 }),
-                    preflightExamNetworkOnVigil: async () => [],
+                    getExamNetworkRequestOnVigil: async () => {
+                        sequence.push('refresh');
+                        return { projectionRevision: 1 };
+                    },
+                    preflightExamNetworkOnVigil: async () => (overrides.preflightHook ? overrides.preflightHook() : []),
                 };
             }
             return originalLoad.call(this, request, parent, isMain);
@@ -631,6 +639,111 @@ describe('exam network execution handler runtime auth, validation, and service-t
             expect(env.sequence).to.deep.equal(['beginStop', 'dispatch']);
         } finally {
             env.cleanup();
+        }
+    });
+
+    it('re-checks networkLockdownMode inside start commit boundary and active retry, while allowing refresh and stopped retry (#CR3-O3-01)', async () => {
+        const linkedContestId = new ObjectId('66b80000000000000000089a');
+
+        // 1) start: networkLockdownMode flips true during preflight -> commit boundary #2 must reject before beginApply/dispatch
+        const contestForStart = { owner: 10, maintainer: [], vigilEnabled: true, networkLockdownMode: false };
+        const startEnv = await loadExecutionHandler({
+            eventDoc: makeEvent({ type: 'krypton', contestId: linkedContestId }),
+            executionDoc: null,
+            contestDoc: contestForStart,
+            preflightHook: async () => {
+                contestForStart.networkLockdownMode = true;
+                return [];
+            },
+        });
+        try {
+            const hStart = new startEnv.ExecutionHandler();
+            hStart.user = makeActor({
+                uid: 10,
+                perms: [startEnv.PERM.PERM_CREATE_EXAM_EVENT, startEnv.PERM.PERM_EDIT_CONTEST],
+                schoolIds: [schoolA],
+            });
+            hStart.request.body = { action: 'start', expectedRevision: 0, expectedConfigRevision: 2 };
+            const err = await expectReject(() =>
+                hStart.post({ domainId: 'system', eventId: eventId.toHexString(), action: 'start' }),
+            );
+            expect(err).to.be.instanceOf(startEnv.hydroErrors.ValidationError);
+            expect(startEnv.sequence).to.deep.equal([]);
+        } finally {
+            startEnv.cleanup();
+        }
+
+        // 2) retry with desiredState === 'active' + networkLockdownMode -> reject before dispatch
+        const activeRetryEnv = await loadExecutionHandler({
+            eventDoc: makeEvent({ type: 'krypton', contestId: linkedContestId }),
+            executionDoc: makeExecution({ revision: 1, desiredState: 'active' }),
+            contestDoc: { owner: 10, maintainer: [], vigilEnabled: true, networkLockdownMode: true },
+        });
+        try {
+            const hRetryActive = new activeRetryEnv.ExecutionHandler();
+            hRetryActive.user = makeActor({
+                uid: 10,
+                perms: [activeRetryEnv.PERM.PERM_CREATE_EXAM_EVENT, activeRetryEnv.PERM.PERM_EDIT_CONTEST],
+                schoolIds: [schoolA],
+            });
+            hRetryActive.request.body = { action: 'retry', expectedRevision: 1 };
+            const err = await expectReject(() =>
+                hRetryActive.post({ domainId: 'system', eventId: eventId.toHexString(), action: 'retry' }),
+            );
+            expect(err).to.be.instanceOf(activeRetryEnv.hydroErrors.ValidationError);
+            expect(activeRetryEnv.sequence).to.deep.equal([]);
+        } finally {
+            activeRetryEnv.cleanup();
+        }
+
+        // 3) retry with desiredState === 'stopped' + networkLockdownMode -> allowed and dispatches
+        const stoppedRetryEnv = await loadExecutionHandler({
+            eventDoc: makeEvent({ type: 'krypton', contestId: linkedContestId }),
+            executionDoc: makeExecution({
+                revision: 2,
+                desiredState: 'stopped',
+                operation: {
+                    kind: 'remove',
+                    requestId: 'req-stop-1',
+                    idempotencyKey: 'idem-stop-1',
+                    status: 'failed',
+                    requestedAt: new Date(),
+                },
+            }),
+            contestDoc: { owner: 10, maintainer: [], vigilEnabled: true, networkLockdownMode: true },
+        });
+        try {
+            const hRetryStopped = new stoppedRetryEnv.ExecutionHandler();
+            hRetryStopped.user = makeActor({
+                uid: 10,
+                perms: [stoppedRetryEnv.PERM.PERM_CREATE_EXAM_EVENT, stoppedRetryEnv.PERM.PERM_EDIT_CONTEST],
+                schoolIds: [schoolA],
+            });
+            hRetryStopped.request.body = { action: 'retry', expectedRevision: 2 };
+            await hRetryStopped.post({ domainId: 'system', eventId: eventId.toHexString(), action: 'retry' });
+            expect(stoppedRetryEnv.sequence).to.deep.equal(['dispatch']);
+        } finally {
+            stoppedRetryEnv.cleanup();
+        }
+
+        // 4) refresh with desiredState === 'active' + networkLockdownMode -> allowed and calls Vigil status
+        const refreshEnv = await loadExecutionHandler({
+            eventDoc: makeEvent({ type: 'krypton', contestId: linkedContestId }),
+            executionDoc: makeExecution({ revision: 1, desiredState: 'active' }),
+            contestDoc: { owner: 10, maintainer: [], vigilEnabled: true, networkLockdownMode: true },
+        });
+        try {
+            const hRefresh = new refreshEnv.ExecutionHandler();
+            hRefresh.user = makeActor({
+                uid: 10,
+                perms: [refreshEnv.PERM.PERM_CREATE_EXAM_EVENT, refreshEnv.PERM.PERM_EDIT_CONTEST],
+                schoolIds: [schoolA],
+            });
+            hRefresh.request.body = { action: 'refresh', expectedRevision: 1 };
+            await hRefresh.post({ domainId: 'system', eventId: eventId.toHexString(), action: 'refresh' });
+            expect(refreshEnv.sequence).to.deep.equal(['refresh']);
+        } finally {
+            refreshEnv.cleanup();
         }
     });
 });

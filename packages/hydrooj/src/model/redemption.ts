@@ -308,16 +308,14 @@ export class RedemptionService {
     }
 
     private async markFirstRedeemed(batch: RedemptionCodeBatchDoc): Promise<void> {
-        await withBatchGate(String(batch._id), async () => {
-            const result = await this.batches.updateOne(
-                { ...this.freezeTargetFilter(batch), firstRedeemedAt: null },
-                { $set: { firstRedeemedAt: this.now() } },
-            );
-            if ((result.matchedCount ?? result.modifiedCount) === 1) return;
-            const confirmed = await this.batches.findOne({ _id: batch._id });
-            if (confirmed?.firstRedeemedAt && this.freezeTargetMatches(confirmed, batch)) return;
-            throw new ValidationError('batch', null, localizedErrorText`批次状态已变化`);
-        });
+        const result = await this.batches.updateOne(
+            { ...this.freezeTargetFilter(batch), firstRedeemedAt: null },
+            { $set: { firstRedeemedAt: this.now() } },
+        );
+        if ((result.matchedCount ?? result.modifiedCount) === 1) return;
+        const confirmed = await this.batches.findOne({ _id: batch._id });
+        if (confirmed?.firstRedeemedAt && this.freezeTargetMatches(confirmed, batch)) return;
+        throw new ValidationError('batch', null, localizedErrorText`批次状态已变化`);
     }
 
     private async settleExistingRedemption(
@@ -624,7 +622,7 @@ export class RedemptionService {
             logger.info('Redemption code miss domain=%s uid=%d stage=redeem result=not-found', input.domainId, input.uid);
             throw new NotFoundError(localizedErrorText`兑换码`);
         }
-        return withCodeGate(String(code._id), async () => {
+        return withBatchGate(String(code.batchId), () => withCodeGate(String(code._id), async () => {
             const current = await this.codes.findOne({ _id: code!._id });
             if (!current) throw new NotFoundError(localizedErrorText`兑换码`);
             let existing = await this.redemptions.findOne({ domainId: input.domainId, codeId: current._id, uid: input.uid });
@@ -754,7 +752,7 @@ export class RedemptionService {
                 batch.targetId,
             );
             return existing;
-        });
+        }));
     }
 
     async revokeUserSource(input: { domainId: string; user: RedemptionActor; uid: number; entitlementId: ObjectId }) {

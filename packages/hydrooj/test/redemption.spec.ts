@@ -388,6 +388,128 @@ describe('P3.6 redemption codes', () => {
         expect(current.codes[0].expiresAt?.toISOString()).to.equal('2027-12-31T00:00:00.000Z');
     });
 
+    it('serializes concurrent redeem and unfrozen editBatch without wasting usedCount or wedging retries (CR3-O5-01)', async () => {
+        const setIdB = new ObjectId();
+        const targets = new Map<string, any>([
+            [String(setId), { domainId, docId: setId, owner: uid, kind: 'problem_set', dag: [{ _id: 1, title: 'A', requireNids: [], pids: [11] }] }],
+            [String(setIdB), { domainId, docId: setIdB, owner: uid, kind: 'problem_set', dag: [{ _id: 1, title: 'B', requireNids: [], pids: [22] }] }],
+        ]);
+        const groupByUid = new Map<number, Set<string>>([
+            [uid, new Set(['g1'])],
+            [99, new Set(['g2'])],
+        ]);
+
+        // Case 1: redeem enters first while editBatch({ allowedGroupIds: ['g2'] }) & ({ targetId: setIdB }) race mid-flight
+        granted.length = 0;
+        const batches1 = memory([], true) as any;
+        const codes1 = memory([], true) as any;
+        const redemptions1 = memory([], true) as any;
+        let signalRedeemInFlight!: () => void;
+        const redeemInFlight = new Promise<void>((resolve) => {
+            signalRedeemInFlight = resolve;
+        });
+        let pauseRedeemOnce = true;
+        const service1 = new RedemptionService({
+            batches: batches1,
+            codes: codes1,
+            redemptions: redemptions1,
+            hmacKeys: async () => ({ current: 1, keys: { 1: 'ab'.repeat(32) } }),
+            loadTraining: async (_d, tid) => targets.get(String(tid)) || null,
+            findStudentGroupIds: async (_d, targetUid) => {
+                if (pauseRedeemOnce) {
+                    pauseRedeemOnce = false;
+                    signalRedeemInFlight();
+                    await new Promise((resolve) => setTimeout(resolve, 25));
+                }
+                return groupByUid.get(targetUid) || new Set();
+            },
+        });
+        const created1 = await service1.createBatch({
+            domainId,
+            user: actor(),
+            targetKind: 'problem_set',
+            targetId: setId,
+            allowedGroupIds: ['g1'],
+            kind: 'single',
+            manualCodes: ['RaceGroup1'],
+        });
+        const redeemPromise = service1.redeem({ domainId, uid, user: actor(), code: 'RaceGroup1' });
+        await redeemInFlight;
+        const editPromise = service1.editBatch({
+            domainId,
+            user: actor(),
+            batchId: created1.batch._id,
+            targetId: setIdB,
+            allowedGroupIds: ['g2'],
+        });
+        const [redeemResult, editResult] = await Promise.allSettled([redeemPromise, editPromise]);
+        expect(redeemResult.status).to.equal('fulfilled');
+        expect(editResult.status).to.equal('rejected');
+        const stateAfter1 = await service1.getBatch(domainId, actor(), created1.batch._id);
+        expect(stateAfter1.batch.firstRedeemedAt).to.be.instanceOf(Date);
+        expect(String(stateAfter1.batch.targetId)).to.equal(String(setId));
+        expect(stateAfter1.batch.allowedGroupIds).to.deep.equal(['g1']);
+        expect(stateAfter1.codes[0].usedCount).to.equal(1);
+        expect(granted).to.have.length(1);
+        expect(String(granted[0].targetId)).to.equal(String(setId));
+
+        // Case 2: unfrozen editBatch enters first, commits targetId: setIdB + allowedGroupIds: ['g2'], then concurrent redeem observes updated batch cleanly
+        granted.length = 0;
+        const batches2 = memory([], true) as any;
+        const codes2 = memory([], true) as any;
+        const redemptions2 = memory([], true) as any;
+        let signalEditInFlight!: () => void;
+        const editInFlight = new Promise<void>((resolve) => {
+            signalEditInFlight = resolve;
+        });
+        let pauseEditTargetOnce = false;
+        const service2 = new RedemptionService({
+            batches: batches2,
+            codes: codes2,
+            redemptions: redemptions2,
+            hmacKeys: async () => ({ current: 1, keys: { 1: 'ab'.repeat(32) } }),
+            loadTraining: async (_d, tid) => {
+                if (pauseEditTargetOnce && String(tid) === String(setIdB)) {
+                    pauseEditTargetOnce = false;
+                    signalEditInFlight();
+                    await new Promise((resolve) => setTimeout(resolve, 25));
+                }
+                return targets.get(String(tid)) || null;
+            },
+            findStudentGroupIds: async (_d, targetUid) => groupByUid.get(targetUid) || new Set(),
+        });
+        const created2 = await service2.createBatch({
+            domainId,
+            user: actor(),
+            targetKind: 'problem_set',
+            targetId: setId,
+            allowedGroupIds: ['g1'],
+            kind: 'single',
+            manualCodes: ['RaceTarget2'],
+        });
+        pauseEditTargetOnce = true;
+        const editFirstPromise = service2.editBatch({
+            domainId,
+            user: actor(),
+            batchId: created2.batch._id,
+            targetId: setIdB,
+            allowedGroupIds: ['g2'],
+        });
+        await editInFlight;
+        const g1RedeemPromise = service2.redeem({ domainId, uid, user: actor(), code: 'RaceTarget2' });
+        const [editFirstRes, g1RedeemRes] = await Promise.allSettled([editFirstPromise, g1RedeemPromise]);
+        expect(editFirstRes.status).to.equal('fulfilled');
+        expect(g1RedeemRes.status).to.equal('rejected');
+        const stateAfter2 = await service2.getBatch(domainId, actor(), created2.batch._id);
+        expect(stateAfter2.codes[0].usedCount).to.equal(0);
+        expect(granted).to.have.length(0);
+
+        const g2Doc = await service2.redeem({ domainId, uid: 99, user: actor({ _id: 99 }), code: 'RaceTarget2' });
+        expect(String(g2Doc.targetId)).to.equal(String(setIdB));
+        expect(granted).to.have.length(1);
+        expect(String(granted[0].targetId)).to.equal(String(setIdB));
+    });
+
     it('does not grant an edited target after quota is claimed', async () => {
         const { redemption, batches, codes, redemptions } = harness();
         const created = await redemption.createBatch({

@@ -431,6 +431,30 @@ export async function listConflicts(
     return { docs, total };
 }
 
+const conflictGatePending = new Map<string, Promise<void>>();
+
+export async function withConflictGate<T>(
+    domainId: string,
+    sourceInstanceId: string,
+    sourceStudentId: string,
+    fn: () => Promise<T>,
+): Promise<T> {
+    const key = `${domainId}\0${sourceInstanceId}\0${sourceStudentId}`;
+    const tail = conflictGatePending.get(key);
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+    conflictGatePending.set(key, current);
+    if (tail) await tail;
+    try {
+        return await fn();
+    } finally {
+        if (conflictGatePending.get(key) === current) conflictGatePending.delete(key);
+        release();
+    }
+}
+
 export async function upsertOpenConflict(input: {
     domainId: string;
     sourceInstanceId: string;
@@ -448,49 +472,51 @@ export async function upsertOpenConflict(input: {
     existingBoundUserId: number | null;
     candidateUserIds: number[];
 }): Promise<ClassSigninConflict> {
-    const now = new Date();
-    const existing = await classSigninConflictsColl.findOne({
-        domainId: input.domainId,
-        sourceInstanceId: input.sourceInstanceId,
-        sourceStudentId: input.sourceStudentId,
-        status: 'open',
-    });
-    if (existing) {
-        const updated = await classSigninConflictsColl.findOneAndUpdate(
-            { _id: existing._id },
-            {
-                $set: {
-                    sourceSchoolId: input.sourceSchoolId,
-                    localSchoolId: input.localSchoolId,
-                    sourceStudentNumber: input.sourceStudentNumber,
-                    sourceRealName: input.sourceRealName,
-                    sourceRevision: input.sourceRevision,
-                    kind: input.kind,
-                    reason: input.reason,
-                    existingStudentRecordId: input.existingStudentRecordId,
-                    existingStudentId: input.existingStudentId,
-                    existingRealName: input.existingRealName,
-                    existingBoundUserId: input.existingBoundUserId,
-                    candidateUserIds: input.candidateUserIds,
-                    updatedAt: now,
+    return withConflictGate(input.domainId, input.sourceInstanceId, input.sourceStudentId, async () => {
+        const now = new Date();
+        const existing = await classSigninConflictsColl.findOne({
+            domainId: input.domainId,
+            sourceInstanceId: input.sourceInstanceId,
+            sourceStudentId: input.sourceStudentId,
+            status: 'open',
+        });
+        if (existing) {
+            const updated = await classSigninConflictsColl.findOneAndUpdate(
+                { _id: existing._id },
+                {
+                    $set: {
+                        sourceSchoolId: input.sourceSchoolId,
+                        localSchoolId: input.localSchoolId,
+                        sourceStudentNumber: input.sourceStudentNumber,
+                        sourceRealName: input.sourceRealName,
+                        sourceRevision: input.sourceRevision,
+                        kind: input.kind,
+                        reason: input.reason,
+                        existingStudentRecordId: input.existingStudentRecordId,
+                        existingStudentId: input.existingStudentId,
+                        existingRealName: input.existingRealName,
+                        existingBoundUserId: input.existingBoundUserId,
+                        candidateUserIds: input.candidateUserIds,
+                        updatedAt: now,
+                    },
                 },
-            },
-            { returnDocument: 'after' },
-        );
-        return updated!;
-    }
-    const doc: ClassSigninConflict = {
-        _id: new ObjectId(),
-        ...input,
-        status: 'open',
-        resolvedAction: null,
-        resolvedBy: null,
-        resolvedAt: null,
-        createdAt: now,
-        updatedAt: now,
-    };
-    await classSigninConflictsColl.insertOne(doc);
-    return doc;
+                { returnDocument: 'after' },
+            );
+            return updated!;
+        }
+        const doc: ClassSigninConflict = {
+            _id: new ObjectId(),
+            ...input,
+            status: 'open',
+            resolvedAction: null,
+            resolvedBy: null,
+            resolvedAt: null,
+            createdAt: now,
+            updatedAt: now,
+        };
+        await classSigninConflictsColl.insertOne(doc);
+        return doc;
+    });
 }
 
 export async function closeOpenConflictsForStudent(
@@ -499,18 +525,20 @@ export async function closeOpenConflictsForStudent(
     sourceStudentId: string,
     resolvedAction = 'auto_resolved',
 ): Promise<void> {
-    await classSigninConflictsColl.updateMany(
-        { domainId, sourceInstanceId, sourceStudentId, status: 'open' },
-        {
-            $set: {
-                status: 'resolved',
-                resolvedAction,
-                resolvedBy: null,
-                resolvedAt: new Date(),
-                updatedAt: new Date(),
+    await withConflictGate(domainId, sourceInstanceId, sourceStudentId, async () => {
+        await classSigninConflictsColl.updateMany(
+            { domainId, sourceInstanceId, sourceStudentId, status: 'open' },
+            {
+                $set: {
+                    status: 'resolved',
+                    resolvedAction,
+                    resolvedBy: null,
+                    resolvedAt: new Date(),
+                    updatedAt: new Date(),
+                },
             },
-        },
-    );
+        );
+    });
 }
 
 export async function recordGroupDeletionTombstone(

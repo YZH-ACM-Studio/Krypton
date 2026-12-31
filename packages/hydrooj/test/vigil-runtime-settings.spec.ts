@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { strict as assert } from 'node:assert';
 import { it } from 'node:test';
 import { MongoClient, ObjectId } from 'mongodb';
@@ -955,5 +956,176 @@ it('maps 409 verification_pending to distinct rollout guidance from target_chang
     } finally {
         Module._load = originalLoad;
         delete require.cache[handlerPath];
+    }
+});
+
+it('prevents split-brain profile writes when local confirm or remote promote races with cancel under non-reentrant boundary (#CR3-O3-02)', async () => {
+    const mongo = await MongoMemoryServer.create();
+    const client = await MongoClient.connect(mongo.getUri());
+    try {
+        const db = client.db('race_guard');
+        const profilesColl = db.collection<{ _id: string; operationId: string }>('vigil.runtimeProfiles');
+        const opsColl = db.collection<{ _id: string; phase: string }>('vigil.runtimeOperations');
+        const domainId = 'lab';
+        const eventId = new ObjectId().toHexString();
+        const tid = new ObjectId().toHexString();
+        const seat = {
+            machineId: 'm1', seatId: 'seat1', bindingRev: 1, roomId: 'r1', label: '教室 1',
+            sitting: { domainId, eventId, tid, uid: 1, machineId: 'm1', bindingRev: 1, bindingEpoch: 1, sessionId: 's1' },
+        };
+        const snapshot: RuntimeSnapshot = {
+            domainId, eventId, tid, eventRev: 1, schoolId: 'school', endsAt: Date.now() + 600000, record: true, live: true,
+            legacyMs: 60000, seats: [seat], policy: { revision: 2, required: [] },
+            rights: { prepare: true, adjust: true, infrastructure: true, system: true },
+        };
+
+        const tails = new Map<string, Promise<void>>();
+        const active = new AsyncLocalStorage<Set<string>>();
+        let onBoundaryRelease: (() => Promise<void>) | null = null;
+        const nonReentrantBoundary = async <T>(d: string, e: string, work: () => Promise<T>): Promise<T> => {
+            const key = `${d}\0${e}`;
+            const owned = active.getStore();
+            if (owned?.has(key)) throw new Error(`reentrant_boundary:${key}`);
+            const prev = tails.get(key) ?? Promise.resolve();
+            let release!: () => void;
+            tails.set(key, new Promise<void>((r) => { release = r; }));
+            await prev;
+            const next = new Set(owned);
+            next.add(key);
+            let result!: T;
+            try {
+                result = await active.run(next, work);
+            } finally {
+                release();
+            }
+            const hook = onBoundaryRelease;
+            if (hook) {
+                onBoundaryRelease = null;
+                await hook();
+            }
+            return result;
+        };
+
+        const calls: { path: RuntimeCall; data: Record<string, unknown> }[] = [];
+        let onSnapshot: (() => Promise<void>) | null = null;
+        const repo = new RuntimeRepository(
+            db,
+            async () => {
+                const hook = onSnapshot;
+                if (hook) {
+                    onSnapshot = null;
+                    await hook();
+                }
+                return structuredClone(snapshot);
+            },
+            async (path, data) => {
+                calls.push({ path, data });
+                const preview = calls.find((entry) => entry.path === 'settings/preview' && entry.data.operationId === data.operationId)?.data;
+                return {
+                    operationId: data.operationId,
+                    policyRev: preview?.policyRev ?? 1,
+                    revision: path === 'settings/preview' ? 1 : 2,
+                    state: path === 'settings/preview' ? 'preview' : data.action === 'cancel' ? 'cancelled' : 'confirmed',
+                    previewUntil: new Date(Date.now() + 60000).toISOString(),
+                    expiresAt: preview?.expiresAt ?? new Date(Date.now() + 60000).toISOString(),
+                    batch: 0,
+                    machines: [{
+                        target: seat.sitting, requested: { jpegQuality: 55 }, source: { jpegQuality: 'eventMachine' }, actual: { jpegQuality: 60 },
+                        denied: [], restart: [], lastVerified: {}, state: 'pending', batch: 0,
+                    }],
+                };
+            },
+            undefined,
+            nonReentrantBoundary,
+        );
+        await repo.indexes();
+        const act = async (body: Record<string, unknown>) => repo.run(domainId, eventId, 4, {
+            reason: '并发取消竞争测试', version: (await repo.read(domainId, eventId, 4)).version, ...body,
+        });
+
+        // 1a) !op.remote confirm from 'preview': must NOT release boundary between 'confirming' and commit()
+        const localPreview = await act({ action: 'preview', layer: { scope: 'platform', values: { jpegQuality: 65 } } });
+        let cancelOutcome: PromiseSettledResult<unknown> | null = null;
+        onBoundaryRelease = async () => {
+            [cancelOutcome] = await Promise.allSettled([
+                act({ action: 'cancel', operationId: localPreview.operationId, revision: 1 }),
+            ]);
+        };
+        const confirmOutcome = await act({ action: 'confirm', operationId: localPreview.operationId, revision: 1, confirmRestart: false })
+            .then((value) => ({ status: 'fulfilled' as const, value }), (reason) => ({ status: 'rejected' as const, reason }));
+        assert.ok(cancelOutcome, 'expected cancel to run after first boundary release');
+        const op1a = await opsColl.findOne({ _id: localPreview.operationId });
+        const profilesAfter1a = await profilesColl.find({}).toArray();
+        // No split-brain: confirm committed atomically and cancel was rejected
+        assert.equal(confirmOutcome.status, 'fulfilled');
+        assert.equal(cancelOutcome.status, 'rejected');
+        assert.equal(op1a?.phase, 'active');
+        assert.equal(profilesAfter1a.length, 1);
+
+        // Reset profile so later checks isolate writes to zero
+        await profilesColl.deleteMany({});
+
+        // 1b) !op.remote op already in 'confirming' (e.g. crash-retry) raced by cancel before commit() writes profiles
+        const retryPreview = await act({ action: 'preview', layer: { scope: 'platform', values: { jpegQuality: 70 } } });
+        await opsColl.updateOne({ _id: retryPreview.operationId }, { $set: { phase: 'confirming' } });
+        const unguardedRepo = new RuntimeRepository(
+            db,
+            async () => {
+                const hook = onSnapshot;
+                if (hook) {
+                    onSnapshot = null;
+                    await hook();
+                }
+                return structuredClone(snapshot);
+            },
+            async () => ({}),
+        );
+        const retryVersion = (await unguardedRepo.read(domainId, eventId, 4)).version;
+        let snapshotCalls = 0;
+        onSnapshot = async () => {
+            snapshotCalls += 1;
+            if (snapshotCalls === 1) {
+                // Skip initial manage() read; arm for commit boundary reload
+                onSnapshot = async () => {
+                    await act({ action: 'cancel', operationId: retryPreview.operationId, revision: 1 });
+                };
+            }
+        };
+        await assert.rejects(
+            unguardedRepo.run(domainId, eventId, 4, {
+                action: 'confirm', operationId: retryPreview.operationId, revision: 1, confirmRestart: false, reason: '重试', version: retryVersion,
+            }),
+            (err: unknown) => err instanceof ValidationError,
+        );
+        assert.equal((await opsColl.findOne({ _id: retryPreview.operationId }))?.phase, 'cancelled');
+        assert.equal(await profilesColl.countDocuments(), 0);
+
+        // 2) op.remote promote vs cancel race + non-reentrant boundary compatibility (mirrors VerifiedSettings.post)
+        const remotePreview = await act({ action: 'preview', layer: { scope: 'eventMachine', key: 'm1', values: { jpegQuality: 55 } } });
+        const previewReq = calls.find((c) => c.path === 'settings/preview' && c.data.operationId === remotePreview.operationId)!.data;
+        await act({ action: 'confirm', operationId: remotePreview.operationId, revision: 1, confirmRestart: false });
+        const proof = {
+            policyRev: previewReq.policyRev, operationId: remotePreview.operationId, tid, eventId, domainId, actorUid: 4, targets: [seat.sitting],
+        };
+        onSnapshot = async () => {
+            await act({ action: 'cancel', operationId: remotePreview.operationId, revision: 1 });
+        };
+        const racedPromote = await repo.promote(proof);
+        assert.equal(racedPromote.saved, false);
+        assert.equal((await opsColl.findOne({ _id: remotePreview.operationId }))?.phase, 'cancelled');
+        assert.equal(await profilesColl.countDocuments(), 0);
+
+        // Also verify non-raced promote runs cleanly inside nonReentrantBoundary without self-deadlock (mirrors VerifiedSettings.post)
+        const happyPreview = await act({ action: 'preview', layer: { scope: 'eventMachine', key: 'm1', values: { jpegQuality: 58 } } });
+        const happyReq = calls.find((c) => c.path === 'settings/preview' && c.data.operationId === happyPreview.operationId)!.data;
+        await act({ action: 'confirm', operationId: happyPreview.operationId, revision: 1, confirmRestart: false });
+        const happyPromote = await nonReentrantBoundary(domainId, eventId, () => repo.promote({
+            policyRev: happyReq.policyRev, operationId: happyPreview.operationId, tid, eventId, domainId, actorUid: 4, targets: [seat.sitting],
+        }));
+        assert.equal(happyPromote.saved, true);
+        assert.equal(await profilesColl.countDocuments(), 1);
+    } finally {
+        await client.close();
+        await mongo.stop();
     }
 });

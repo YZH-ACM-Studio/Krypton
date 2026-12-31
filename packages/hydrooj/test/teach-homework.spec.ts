@@ -68,6 +68,7 @@ interface HomeworkDoc extends TimedDoc {
     participantScopeMode?: string;
     participantGroupIds?: ObjectId[];
     setConfig?: SetConfig;
+    legacyDeadline?: { revision: number; late: unknown };
     setAudienceConfirmed?: boolean;
     score?: Record<number, number>;
     statusRecalcToken?: string;
@@ -1411,5 +1412,46 @@ describe('legacy paper retry', { concurrency: false }, () => {
         expect(currentHomework.statusRecalcToken).to.equal(undefined);
         expect(editor.response.body.legacyPaperPending).not.to.equal(true);
         expect(recalcIds).to.have.length(1);
+    });
+
+    it('rejects HomeworkDetailHandler.postStart after formalEnd for both setConfig and legacyDeadline while keeping active late windows open (CR3-O2-04)', async () => {
+        const scheduledEnd = new Date(Date.now() + 4 * hour);
+        const onTimeAt = new Date(Date.now() - 30 * 60 * 1000);
+        const closedAt = new Date(Date.now() - 10 * 60 * 1000);
+        const closedLate = {
+            enabled: false as const,
+            history: [{
+                until: closedAt,
+                endAt: scheduledEnd,
+                revision: 1,
+                terms: { enabled: true as const, onTimeAt, rules: { 1: 0.9 } },
+            }],
+        };
+
+        // 1. Configured homework with closed late window (direct postStart guard)
+        const closedCfg = createDraftConfig('homework');
+        closedCfg.publication = 'published';
+        closedCfg.settings.late = closedLate;
+        const cfgHandler = makeDetail() as ReturnType<typeof makeDetail> & { tdoc?: HomeworkDoc };
+        cfgHandler.tdoc = { ...openHomework(), duration: 1, beginAt: new Date(Date.now() - 2 * hour), endAt: scheduledEnd, setConfig: closedCfg };
+        const cfgErr = await cfgHandler.postStart!().then(() => null, errorView);
+        expect(cfgErr?.name).to.equal('HomeworkNotLiveError');
+        expect(setCalls).to.have.length(0);
+
+        // 2. Legacy homework with early-closed legacyDeadline (through prepare + postStart)
+        currentHomework = { ...openHomework(), duration: 1, beginAt: new Date(Date.now() - 2 * hour), endAt: scheduledEnd, legacyDeadline: { revision: 2, late: closedLate } };
+        expect((await tryStart()).name).to.equal('HomeworkNotLiveError');
+        expect(setCalls).to.have.length(0);
+
+        // 3. Active late window remains startable
+        currentHomework = {
+            ...openHomework(),
+            duration: 1,
+            beginAt: new Date(Date.now() - 2 * hour),
+            endAt: scheduledEnd,
+            legacyDeadline: { revision: 3, late: { enabled: true, onTimeAt, rules: { 1: 0.9 } } },
+        };
+        expect((await tryStart()).name).to.equal('');
+        expect(setCalls).to.have.length(1);
     });
 });

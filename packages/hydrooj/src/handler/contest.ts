@@ -504,6 +504,24 @@ export function contestCanStar(tdoc: Tdoc): boolean {
         && ['acm', 'oi', 'ioi', 'strictioi'].includes(unrankRosterRule(tdoc).toLowerCase());
 }
 
+function contestFormalEnd(tdoc: Tdoc): Date | null {
+    if (!(tdoc.endAt instanceof Date) || Number.isNaN(tdoc.endAt.getTime())) return null;
+    const cfg = storedSetConfigOrNull(tdoc);
+    if (cfg) return formalSetEnd(cfg.settings.late, tdoc.endAt);
+    const legacyLate = (tdoc as { legacyDeadline?: { late?: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline?.late;
+    return legacyLate ? formalSetEnd(legacyLate, tdoc.endAt) : tdoc.endAt;
+}
+
+function isContestFormallyDone(
+    tdoc: Tdoc,
+    tsdoc?: { attend?: number; startAt?: Date | null; endAt?: Date | null } | null,
+    now = new Date(),
+): boolean {
+    const formalEnd = contestFormalEnd(tdoc);
+    if (formalEnd !== null && now.getTime() >= formalEnd.getTime()) return true;
+    return contest.isDone(tdoc, tsdoc);
+}
+
 function contestCanAttend(
     actor: { hasPerm(perm: bigint): boolean },
     tdoc: Tdoc,
@@ -511,7 +529,7 @@ function contestCanAttend(
     mode: SetWorkspace['mode'],
 ): boolean {
     if (mode !== 'browser') return false;
-    if (tsdoc?.attend === 1 || contest.isDone(tdoc, tsdoc)) return false;
+    if (tsdoc?.attend === 1 || isContestFormallyDone(tdoc, tsdoc)) return false;
     return actor.hasPerm(PERM.PERM_ATTEND_CONTEST);
 }
 
@@ -671,13 +689,7 @@ async function contestWorkspaceFields(
             statusUrl,
         });
     const obscuredByControl = examControl?.obscurePaper === true;
-    const contestFormalEndAt = handler.tdoc.endAt instanceof Date && !Number.isNaN(handler.tdoc.endAt.getTime())
-        ? (config
-            ? formalSetEnd(config.settings.late, handler.tdoc.endAt)
-            : ((handler.tdoc as { legacyDeadline?: { late: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline
-                ? formalSetEnd((handler.tdoc as { legacyDeadline: { late: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline.late, handler.tdoc.endAt)
-                : handler.tdoc.endAt))
-        : null;
+    const contestFormalEndAt = contestFormalEnd(handler.tdoc);
     if (shouldRecordGenuineContestEntry({
         uid: handler.user._id,
         isStaffOrCollaborator: isStaffViewer || activeCollaborator,
@@ -718,7 +730,7 @@ async function contestWorkspaceFields(
     const showScoreboard = !clientOnly && (await contest.canShowScoreboardForUser.call(handler, handler.tdoc, true));
     const canClarify = !clientOnly && handler.tsdoc?.attend === 1 && contest.isOngoing(handler.tdoc);
     const canAttend = !clientOnly && (configured
-        ? mode !== 'preview' && !!handler.tdoc._code && !handler.tsdoc?.attend && !contest.isDone(handler.tdoc)
+        ? mode !== 'preview' && !!handler.tdoc._code && !handler.tsdoc?.attend && !isContestFormallyDone(handler.tdoc)
             && handler.user.hasPerm(PERM.PERM_ATTEND_CONTEST)
         : contestCanAttend(handler.user, handler.tdoc, handler.tsdoc, mode));
     const virtual = handler.response.body?.virtualContest;
@@ -1520,11 +1532,7 @@ export class ContestDetailBaseHandler extends Handler {
                 // Participant scope (scope_miss) is eligibility, not integrity, so it
                 // stays enforced regardless.
                 const gateNow = new Date();
-                const cfg = storedSetConfigOrNull(this.tdoc);
-                const legacyLate = (this.tdoc as { legacyDeadline?: { late?: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline?.late;
-                const formalEnd = this.tdoc.endAt instanceof Date && !Number.isNaN(this.tdoc.endAt.getTime())
-                    ? (cfg ? formalSetEnd(cfg.settings.late, this.tdoc.endAt) : legacyLate ? formalSetEnd(legacyLate, this.tdoc.endAt) : this.tdoc.endAt)
-                    : null;
+                const formalEnd = contestFormalEnd(this.tdoc);
                 const beforeFormalEnd = formalEnd !== null && gateNow.getTime() < formalEnd.getTime();
                 let activeExtendedPromise: Promise<boolean> | undefined;
                 const inActiveWindow = async () => {
@@ -1872,7 +1880,7 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
             throw new ValidationError('attend', null, localizedErrorText`你是本场题目集的协作者，不能以正式学生身份报名本场。`);
         }
         this.checkPerm(homework ? PERM.PERM_ATTEND_HOMEWORK : PERM.PERM_ATTEND_CONTEST);
-        if (contest.isDone(this.tdoc)) throw new ContestNotLiveError(tid);
+        if (isContestFormallyDone(this.tdoc)) throw new ContestNotLiveError(tid);
         if (this.tdoc._code && code !== this.tdoc._code) throw new InvalidTokenError(localizedErrorText`Contest Invitation`, code);
         const roster = readUnrankRoster(this.tdoc);
         if (roster.kind !== 'locked' && unrank) assertIndividualContestUnrankAllowed(unrankRosterRule(this.tdoc), contest.getParticipationMode(this.tdoc));
@@ -2183,14 +2191,21 @@ export class ContestProblemListHandler extends ContestDetailBaseHandler {
                 || Boolean(boardAccess?.canViewGrades)
                 || this.user.own(this.tdoc, true)
                 || this.user.hasPerm(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
-            const isLockedContest = typeof contest.isLocked === 'function'
-                ? contest.isLocked(this.tdoc)
-                : Boolean(this.tdoc.lockAt && !this.tdoc.unlocked);
-            const lockCutoff = isLockedContest && !canSeeHiddenStats && this.tdoc.lockAt instanceof Date
-                ? this.tdoc.lockAt
-                : null;
-            this.response.body.liveStats = await getContestLiveStats(authoritativeDomainId, tid, this.tdoc.pids, teamMode, lockCutoff);
-            this.response.body.liveStatsParticipantUnit = teamMode ? 'team' : 'user';
+            const canShowLiveStats = canSeeHiddenStats || (
+                typeof contest.canShowScoreboardForUser === 'function'
+                    ? await contest.canShowScoreboardForUser.call(this, this.tdoc, false)
+                    : !this.tdoc.keepScoreboardHidden || !isContestFormallyDone(this.tdoc)
+            );
+            if (canShowLiveStats) {
+                const isLockedContest = typeof contest.isLocked === 'function'
+                    ? contest.isLocked(this.tdoc)
+                    : Boolean(this.tdoc.lockAt && !this.tdoc.unlocked);
+                const lockCutoff = isLockedContest && !canSeeHiddenStats && this.tdoc.lockAt instanceof Date
+                    ? this.tdoc.lockAt
+                    : null;
+                this.response.body.liveStats = await getContestLiveStats(authoritativeDomainId, tid, this.tdoc.pids, teamMode, lockCutoff);
+                this.response.body.liveStatsParticipantUnit = teamMode ? 'team' : 'user';
+            }
         }
         this.response.template = 'contest_problemlist.html';
         this.response.body.showScore = Object.values(this.tdoc.score || {}).some((i) => i && i !== 100);
@@ -2747,7 +2762,7 @@ export class ContestEditHandler extends Handler {
         }
         if (!creatingContest && this.tdoc && readUnrankRoster(this.tdoc).kind !== 'off') {
             try {
-                assertUnrankRosterCanEnable(unrankRosterRule(this.tdoc), effectiveParticipationMode);
+                assertUnrankRosterCanEnable(setConfig ? unrankRosterRule(this.tdoc) : rule, effectiveParticipationMode);
             } catch (error) {
                 if (error instanceof ValidationError) {
                     throw new ValidationError('rule', null, localizedErrorText`这场比赛已打开指定打星名单，请先关闭后再修改赛制或参赛方式。`);

@@ -1,5 +1,5 @@
 import {
-    examPaperDurationMs, hasTeachPaperScores, isExamPaperDrawEnabled, isPlainObject, normalizeExamPaperPids, resolveExamPaperPids,
+    examPaperDurationMs, formalSetEnd, hasTeachPaperScores, isExamPaperDrawEnabled, isPlainObject, normalizeExamPaperPids, resolveExamPaperPids,
     STATUS, type ExamPaperStatusClock,
 } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
@@ -55,19 +55,27 @@ export async function hasLegacyAnswer(tdoc: Tdoc, uid: number | { $nin: number[]
     return Boolean(submission || draft);
 }
 
+function effectiveLegacyEndAt(tdoc: Pick<Tdoc, 'endAt' | 'legacyDeadline'>): Date {
+    if (!(tdoc.endAt instanceof Date) || Number.isNaN(tdoc.endAt.getTime())) return tdoc.endAt;
+    const late = (tdoc as { legacyDeadline?: { late?: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline?.late;
+    return late ? formalSetEnd(late, tdoc.endAt) : tdoc.endAt;
+}
+
 /** Direct entry can serve the full statement before the participant visits the problem list. */
 export async function openLegacyPaperOnEntry(
     domainId: string, tdoc: Tdoc, tsdoc: { attend?: number; startAt?: Date; endAt?: Date } | null | undefined,
     uid: number, contest: Pick<typeof import('../model/contest'), 'isOngoing' | 'setStatus'>,
 ) {
-    if (!hasIndividualPaper(tdoc) || tdoc.rule === 'exam' || tsdoc?.attend !== 1 || !contest.isOngoing(tdoc)) return false;
+    const endAt = effectiveLegacyEndAt(tdoc);
+    const formalTdoc = endAt === tdoc.endAt ? tdoc : { ...tdoc, endAt };
+    if (!hasIndividualPaper(tdoc) || tdoc.rule === 'exam' || tsdoc?.attend !== 1 || !contest.isOngoing(formalTdoc)) return false;
     const duration = examPaperDurationMs(tdoc);
     if (tdoc.rule === 'homework' && duration !== null) return false;
     if (tdoc.rule !== 'homework' && tsdoc.startAt) return false;
-    const { startAt, wroteStart } = await startLegacyClock(domainId, tdoc, uid, contest.setStatus, tsdoc.startAt);
+    const { startAt, wroteStart } = await startLegacyClock(domainId, formalTdoc, uid, contest.setStatus, tsdoc.startAt);
     if (!wroteStart && tsdoc.startAt?.getTime() === startAt.getTime()) return false;
     tsdoc.startAt = startAt;
-    if (duration !== null) tsdoc.endAt = new Date(Math.min(+tdoc.endAt, +startAt + duration));
+    if (duration !== null) tsdoc.endAt = new Date(Math.min(+endAt, +startAt + duration));
     return true;
 }
 
@@ -129,9 +137,10 @@ async function issueLegacyClock(domainId: string, tdoc: Tdoc, uid: number, visit
     if (live.rule === 'homework' && examPaperDurationMs(live) !== examPaperDurationMs(tdoc)) {
         throw new ValidationError('duration', null, localizedErrorText`作业个人限时已修改，请刷新后重新进入。`);
     }
+    const liveEndAt = effectiveLegacyEndAt(live);
     const checkedStart = () => {
         const now = new Date();
-        const open = live.beginAt <= now && now < live.endAt;
+        const open = live.beginAt <= now && now < liveEndAt;
         if (!open) throw new ContestNotLiveError(domainId, tdoc.docId);
         return now;
     };

@@ -512,12 +512,14 @@ export class RuntimeRepository {
 
     /** Only an authenticated, fully verified rollout can replace a live event profile. */
     private async commit(s: Loaded, op: Operation, layer: VigilLayer) {
-        if (!op.edit || op.edit.limited || op.phase !== (op.remote ? 'rolling' : 'confirming')) changed();
-        if (!s.profiles.some((p) => p._id === op.edit!.key && p.operationId === op._id)) {
-            if (!this.current(s, op, layer, !op.remote)) changed();
-            const { key, previous, definition } = op.edit;
+        const liveOp = await this.operations.findOne({ _id: op._id, domainId: op.domainId, eventId: op.eventId });
+        if (!liveOp?.edit || liveOp.edit.limited || liveOp.remote !== op.remote
+            || liveOp.phase !== (op.remote ? 'rolling' : 'confirming')) changed();
+        if (!s.profiles.some((p) => p._id === liveOp.edit!.key && p.operationId === liveOp._id)) {
+            if (!this.current(s, liveOp, layer, !liveOp.remote)) changed();
+            const { key, previous, definition } = liveOp.edit;
             const row = {
-                scope: layer.scope, definition, operationId: op._id, revision: previous + 1, actorUid: op.actorUid, updatedAt: new Date(),
+                scope: layer.scope, definition, operationId: liveOp._id, revision: previous + 1, actorUid: liveOp.actorUid, updatedAt: new Date(),
             };
             let saved = false;
             if (previous) {
@@ -530,9 +532,10 @@ export class RuntimeRepository {
                     if (!(error instanceof MongoServerError) || error.code !== 11000) throw error;
                 }
             }
-            if (!saved && !await this.profiles.findOne({ _id: key, operationId: op._id })) changed();
+            if (!saved && !await this.profiles.findOne({ _id: key, operationId: liveOp._id })) changed();
         }
-        await this.phase(op, 'active');
+        await this.phase(liveOp, 'active');
+        op.phase = liveOp.phase;
     }
 
     async promote(raw: unknown) {
@@ -560,12 +563,14 @@ export class RuntimeRepository {
             if (error instanceof PermissionError) return receipt;
             throw error;
         }
-        if (!mayEdit(s, layer.scope) || !this.current(s, op, layer, false)) return receipt;
-        if (op.phase !== 'active') {
+        const liveOp = await this.operations.findOne({ _id: operationId, domainId, eventId, policyRev, actorUid, type: 'settings' });
+        if (!mayEdit(s, layer.scope) || !liveOp?.edit || liveOp.edit.limited || !liveOp.remote || liveOp.tid !== raw.tid
+            || !['rolling', 'active'].includes(liveOp.phase) || !this.current(s, liveOp, layer, false)) return receipt;
+        if (liveOp.phase !== 'active') {
             const seats = new Map(s.seats.map((seat) => [seat.machineId, seat]));
-            if (op.seats.some((seat) => !isDeepStrictEqual(seats.get(seat.machineId)?.sitting, seat.sitting)
+            if (liveOp.seats.some((seat) => !isDeepStrictEqual(seats.get(seat.machineId)?.sitting, seat.sitting)
                 || seats.get(seat.machineId)?.roomId !== seat.roomId)) return receipt;
-            await this.commit(s, op, layer);
+            await this.commit(s, liveOp, layer);
         }
         return { ...receipt, saved: true };
     }
@@ -615,7 +620,7 @@ export class RuntimeRepository {
             if (before ? (revision !== 1 || !['preview', 'confirming'].includes(op.phase) || edit.previewUntil <= Date.now()) : !['active', 'rolling'].includes(op.phase)) changed();
             if (!this.current(s, op, layer, before)) changed();
             if (edit.denied || (before && edit.restart && !confirmRestart)) invalid();
-            if (before && op.phase === 'preview') await this.withBoundary(s.domainId, s.eventId, () => this.phase(op, 'confirming'));
+            if (op.remote && before && op.phase === 'preview') await this.withBoundary(s.domainId, s.eventId, () => this.phase(op, 'confirming'));
         }
         let result: VigilOperation;
         if (op.remote) {
@@ -634,7 +639,13 @@ export class RuntimeRepository {
                 const fresh = await this.load(s.domainId, s.eventId, actor);
                 if (!mayEdit(fresh, layer.scope)) throw new PermissionError();
                 if (op.remote) await this.phase(op, 'rolling');
-                else await this.commit(fresh, op, layer);
+                else {
+                    const liveOp = await this.operations.findOne({ _id: op._id, domainId: op.domainId, eventId: op.eventId });
+                    if (!liveOp?.edit || liveOp.remote !== op.remote || !['preview', 'confirming'].includes(liveOp.phase)
+                        || liveOp.edit.previewUntil <= Date.now()) changed();
+                    if (liveOp.phase === 'preview') await this.phase(liveOp, 'confirming');
+                    await this.commit(fresh, liveOp, layer);
+                }
             });
         } else if (action === 'cancel') await this.withBoundary(s.domainId, s.eventId, () => this.phase(op, 'cancelled'));
         return result;

@@ -1674,4 +1674,212 @@ describe('ClassSignin sync core engine, protocol, and migrateV5', () => {
         expect(syncRes.autoBoundStudents).to.equal(1);
         expect(deletedUserCaches.some((entry: any) => entry?._id === 603)).to.equal(true);
     });
+
+    it('CR3-O4-03: serializes concurrent resolveStudentConflict and closeOpenConflictsForStudent calls and fails closed on CAS miss without split-brain writes', async () => {
+        const schoolId = new ObjectId();
+        await schoolsColl.insertOne({ _id: schoolId, domainId, name: '冲突学校', createdAt: new Date(), createdBy: 1 });
+
+        const insertOpenConflict = async (
+            sourceStudentId: string,
+            overrides: Partial<ClassSigninConflict> = {},
+        ): Promise<{ conflict: ClassSigninConflict; mirrorId: string }> => {
+            const now = new Date();
+            const mirrorId = storeMod.mirrorDocId(domainId, UUID_INSTANCE, 'student', sourceStudentId);
+            await mirrorsColl.insertOne({
+                _id: mirrorId,
+                domainId,
+                sourceInstanceId: UUID_INSTANCE,
+                epoch: UUID_EPOCH_1,
+                kind: 'student',
+                sourceId: sourceStudentId,
+                sourceSchoolId: UUID_SCHOOL_1,
+                revision: '1',
+                updatedAt: now.toISOString(),
+                archived: false,
+                payload: {},
+                payloadHash: '0'.repeat(64),
+                pulledAt: now,
+                projectionStatus: 'conflict',
+                projectionError: 'conflict',
+                projectedAt: now,
+                suppressedRevision: null,
+                suppressedAction: null,
+            });
+            const conflict: ClassSigninConflict = {
+                _id: new ObjectId(),
+                domainId,
+                sourceInstanceId: UUID_INSTANCE,
+                sourceSchoolId: UUID_SCHOOL_1,
+                localSchoolId: schoolId,
+                sourceStudentId,
+                sourceStudentNumber: '202409101',
+                sourceRealName: '冲突生甲',
+                sourceRevision: '1',
+                kind: 'ambiguous_oj_users',
+                reason: '多账号冲突',
+                status: 'open',
+                existingStudentRecordId: null,
+                existingStudentId: null,
+                existingRealName: null,
+                existingBoundUserId: null,
+                candidateUserIds: [701, 702],
+                resolvedAction: null,
+                resolvedBy: null,
+                resolvedAt: null,
+                createdAt: now,
+                updatedAt: now,
+                ...overrides,
+            };
+            await conflictsColl.insertOne(conflict);
+            return { conflict, mirrorId };
+        };
+
+        // 1. Concurrent dismiss vs bind_uid must serialize and fail closed for loser without mutating students/users/mirrors
+        await usersColl.insertOne({ _id: 702, uname: 'u702' });
+        const case1 = await insertOpenConflict(UUID_STU_1);
+        const [rBind1, rDismiss1] = await Promise.allSettled([
+            syncMod.resolveStudentConflict({ domainId, conflictId: case1.conflict._id, action: 'bind_uid', targetUid: 702, actorUid: 1 }),
+            syncMod.resolveStudentConflict({ domainId, conflictId: case1.conflict._id, action: 'dismiss', actorUid: 1 }),
+        ]);
+        const fulfilled1 = [rBind1, rDismiss1].filter((r) => r.status === 'fulfilled');
+        const rejected1 = [rBind1, rDismiss1].filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+        expect(fulfilled1).to.have.lengthOf(1);
+        expect(rejected1).to.have.lengthOf(1);
+        expect((rejected1[0].reason as Error)?.name).to.equal('ValidationError');
+        if (rDismiss1.status === 'fulfilled') {
+            expect(await studentsColl.findOne({ domainId, schoolId, studentId: '202409101' })).to.equal(null);
+            expect((await usersColl.findOne({ _id: 702 }))?.studentId).to.equal(undefined);
+            expect((await mirrorsColl.findOne({ _id: case1.mirrorId }))?.suppressedAction).to.equal('dismiss');
+        }
+
+        // 2. Concurrent keep_local vs accept_classsignin must not leave split-brain realName/suppressedAction
+        const rec2: StudentRecord = {
+            _id: new ObjectId(),
+            domainId,
+            schoolId,
+            studentId: '202409102',
+            realName: '本地原名',
+            groupIds: [],
+            boundUserId: 703,
+            boundAt: new Date(),
+            enrollmentYear: 2024,
+            createdAt: new Date(),
+            createdBy: 1,
+        };
+        await studentsColl.insertOne(rec2);
+        await usersColl.insertOne({ _id: 703, uname: 'u703', studentId: '202409102', realName: '本地原名', boundStudentRecordId: rec2._id });
+        const case2 = await insertOpenConflict(UUID_STU_2, {
+            sourceStudentNumber: '202409102',
+            sourceRealName: '远端新名',
+            kind: 'name_mismatch_bound',
+            existingStudentRecordId: rec2._id,
+            existingStudentId: '202409102',
+            existingRealName: '本地原名',
+            existingBoundUserId: 703,
+            candidateUserIds: [],
+        });
+        const [rAccept2, rKeepLocal2] = await Promise.allSettled([
+            syncMod.resolveStudentConflict({ domainId, conflictId: case2.conflict._id, action: 'accept_classsignin', actorUid: 1 }),
+            syncMod.resolveStudentConflict({ domainId, conflictId: case2.conflict._id, action: 'keep_local', actorUid: 1 }),
+        ]);
+        expect([rAccept2, rKeepLocal2].filter((r) => r.status === 'fulfilled')).to.have.lengthOf(1);
+        expect([rAccept2, rKeepLocal2].filter((r) => r.status === 'rejected')).to.have.lengthOf(1);
+        if (rKeepLocal2.status === 'fulfilled') {
+            expect((await studentsColl.findOne({ _id: rec2._id }))?.realName).to.equal('本地原名');
+            expect((await usersColl.findOne({ _id: 703 }))?.realName).to.equal('本地原名');
+            expect((await mirrorsColl.findOne({ _id: case2.mirrorId }))?.suppressedAction).to.equal('keep_local');
+        }
+
+        // 3. Concurrent closeOpenConflictsForStudent vs resolveStudentConflict(keep_unbound) shares conflict gate
+        const case3 = await insertOpenConflict(UUID_STU_3, {
+            sourceStudentNumber: '202409103',
+            sourceRealName: '自动关闭生',
+        });
+        const [rClose3, rKeepUnbound3] = await Promise.allSettled([
+            storeMod.closeOpenConflictsForStudent(domainId, UUID_INSTANCE, UUID_STU_3),
+            syncMod.resolveStudentConflict({ domainId, conflictId: case3.conflict._id, action: 'keep_unbound', actorUid: 1 }),
+        ]);
+        expect(rClose3.status).to.equal('fulfilled');
+        if (rKeepUnbound3.status === 'rejected') {
+            expect((rKeepUnbound3.reason as Error)?.name).to.equal('ValidationError');
+            expect(await studentsColl.findOne({ domainId, schoolId, studentId: '202409103' })).to.equal(null);
+            expect((await mirrorsColl.findOne({ _id: case3.mirrorId }))?.suppressedAction).to.equal(null);
+        }
+
+        // 4. Simulated CAS-miss on keep_unbound, bind_uid, and accept_classsignin throws ValidationError and reverts pre-CAS writes
+        const origFindOneAndUpdate = conflictsColl.findOneAndUpdate.bind(conflictsColl);
+        const simulateCasMiss = async (fn: () => Promise<unknown>) => {
+            let injected = false;
+            (conflictsColl as any).findOneAndUpdate = async (filter: Record<string, unknown>, update: Record<string, unknown>, opts: any) => {
+                if (!injected && filter?.status === 'open') {
+                    injected = true;
+                    await conflictsColl.updateOne(
+                        { _id: filter._id },
+                        { $set: { status: 'dismissed', resolvedAction: 'dismiss', updatedAt: new Date() } },
+                    );
+                    return null;
+                }
+                return origFindOneAndUpdate(filter, update, opts);
+            };
+            let thrown: unknown = null;
+            try {
+                await fn();
+            } catch (err) {
+                thrown = err;
+            } finally {
+                (conflictsColl as any).findOneAndUpdate = origFindOneAndUpdate;
+            }
+            expect(injected).to.equal(true);
+            expect((thrown as Error)?.name).to.equal('ValidationError');
+        };
+
+        const casUnbound = await insertOpenConflict(UUID_STU_5, { sourceStudentNumber: '202409105', sourceRealName: '回滚未绑' });
+        await simulateCasMiss(() =>
+            syncMod.resolveStudentConflict({ domainId, conflictId: casUnbound.conflict._id, action: 'keep_unbound', actorUid: 1 }),
+        );
+        expect(await studentsColl.findOne({ domainId, schoolId, studentId: '202409105' })).to.equal(null);
+        expect((await mirrorsColl.findOne({ _id: casUnbound.mirrorId }))?.suppressedAction).to.equal(null);
+
+        await usersColl.insertOne({ _id: 704, uname: 'u704' });
+        const casBind = await insertOpenConflict(UUID_STU_6, { sourceStudentNumber: '202409106', sourceRealName: '回滚绑号' });
+        await simulateCasMiss(() =>
+            syncMod.resolveStudentConflict({ domainId, conflictId: casBind.conflict._id, action: 'bind_uid', targetUid: 704, actorUid: 1 }),
+        );
+        expect(await studentsColl.findOne({ domainId, schoolId, studentId: '202409106' })).to.equal(null);
+        expect((await usersColl.findOne({ _id: 704 }))?.studentId).to.equal(undefined);
+        expect((await usersColl.findOne({ _id: 704 }))?.boundStudentRecordId).to.equal(undefined);
+        expect((await mirrorsColl.findOne({ _id: casBind.mirrorId }))?.projectionStatus).to.equal('conflict');
+
+        const recCasAccept: StudentRecord = {
+            _id: new ObjectId(),
+            domainId,
+            schoolId,
+            studentId: '202409107',
+            realName: '原本地名',
+            groupIds: [],
+            boundUserId: 705,
+            boundAt: new Date(),
+            enrollmentYear: 2024,
+            createdAt: new Date(),
+            createdBy: 1,
+        };
+        await studentsColl.insertOne(recCasAccept);
+        await usersColl.insertOne({ _id: 705, uname: 'u705', studentId: '202409107', realName: '原本地名', boundStudentRecordId: recCasAccept._id });
+        const casAccept = await insertOpenConflict(UUID_STU_7, {
+            sourceStudentNumber: '202409107',
+            sourceRealName: '回滚覆盖名',
+            kind: 'name_mismatch_bound',
+            existingStudentRecordId: recCasAccept._id,
+            existingStudentId: '202409107',
+            existingRealName: '原本地名',
+            existingBoundUserId: 705,
+            candidateUserIds: [],
+        });
+        await simulateCasMiss(() =>
+            syncMod.resolveStudentConflict({ domainId, conflictId: casAccept.conflict._id, action: 'accept_classsignin', actorUid: 1 }),
+        );
+        expect((await studentsColl.findOne({ _id: recCasAccept._id }))?.realName).to.equal('原本地名');
+        expect((await usersColl.findOne({ _id: 705 }))?.realName).to.equal('原本地名');
+        expect((await mirrorsColl.findOne({ _id: casAccept.mirrorId }))?.projectionStatus).to.equal('conflict');
+    });
 });

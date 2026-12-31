@@ -1744,6 +1744,34 @@ describe('contest Vigil & buffer pre-write validation (#60 & #72)', { concurrenc
         expect(latchBeforeCalls).to.have.length(0);
     });
 
+    it('rejects changing an unrankRoster-enabled legacy ioi/acm contest to an unsupported rule (CR3-O2-02)', async () => {
+        for (const sourceRule of ['ioi', 'acm'] as const) {
+            for (const targetRule of ['oi', 'exam'] as const) {
+                edits.length = 0;
+                const handler = makeEditor(sourceRule, [5]);
+                handler.tdoc.participationMode = 'individual';
+                handler.tdoc.unrankRosterEnabled = true;
+                handler.tdoc.unrankRosterUids = [101];
+
+                const err = await handler.postUpdate(...vigilPostUpdateArgs({ tid: 'contest', rule: targetRule, pids: '5' })).then(() => null, errorView);
+                expect(err, `${sourceRule} -> ${targetRule}`).to.deep.equal({
+                    field: 'rule',
+                    text: '这场比赛已打开指定打星名单，请先关闭后再修改赛制或参赛方式。',
+                });
+                expect(edits).to.have.length(0);
+            }
+
+            edits.length = 0;
+            const sameRule = makeEditor(sourceRule, [5]);
+            sameRule.tdoc.participationMode = 'individual';
+            sameRule.tdoc.unrankRosterEnabled = true;
+            sameRule.tdoc.unrankRosterUids = [101];
+            await sameRule.postUpdate(...vigilPostUpdateArgs({ tid: 'contest', rule: sourceRule, pids: '5' }));
+            expect(edits.length).to.be.greaterThan(0);
+            expect((edits[0][2] as Record<string, unknown>).rule).to.equal(sourceRule);
+        }
+    });
+
     it('exposes parsed vigilGlobalProcessWhitelist and vigilLinkedExamEvents on ContestEditHandler.get (#40/#108/#67)', async () => {
         globalProcessWhitelist = 'Code.exe\npython.exe, msedge.exe';
         linkedExamEvents = [{ _id: { toHexString: () => '66b800000000000000000101' }, title: '期末机考' }];

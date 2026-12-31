@@ -2075,6 +2075,8 @@ describe('P1 T06-C-02 & T06-D-03: liveStats freeze/status filter & ghost scorebo
         tdoc: Record<string, unknown>;
         aggregateRows?: (match: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
         isLocked?: (tdoc: Record<string, unknown>) => boolean;
+        isDone?: (tdoc: Record<string, unknown>) => boolean;
+        canShowScoreboardForUser?: (this: any, tdoc: Record<string, unknown>, allowPermOverride?: boolean) => Promise<boolean>;
     }) {
         (global as any).Hydro ||= {};
         (global as any).Hydro.model ||= {};
@@ -2128,7 +2130,7 @@ describe('P1 T06-C-02 & T06-D-03: liveStats freeze/status filter & ghost scorebo
                         get: async () => ({ ...options.tdoc }),
                         getStatus: async () => ({ attend: 1 }),
                         getMultiClarification: async () => [],
-                        isDone: () => false,
+                        isDone: (doc: Record<string, unknown>) => (options.isDone ? options.isDone(doc) : false),
                         isNotStarted: () => false,
                         isOngoing: () => true,
                         isLocked: (doc: Record<string, unknown>) => options.isLocked ? options.isLocked(doc) : Boolean(doc.lockAt && !doc.unlocked),
@@ -2136,7 +2138,11 @@ describe('P1 T06-C-02 & T06-D-03: liveStats freeze/status filter & ghost scorebo
                         isClientFinished: () => false,
                         getParticipationMode: (doc: Record<string, unknown>) => doc.participationMode || 'individual',
                         canShowSelfRecordForUser: async () => false,
-                        canShowScoreboardForUser: async () => true,
+                        canShowScoreboardForUser(doc: Record<string, unknown>, allowPermOverride?: boolean) {
+                            return options.canShowScoreboardForUser
+                                ? options.canShowScoreboardForUser.call(this, doc, allowPermOverride)
+                                : Promise.resolve(true);
+                        },
                         getScoreboard: async () => [options.tdoc, [[{ type: 'rank', value: '#' }, { type: 'user', value: 'U' }]], {}, {}],
                     };
                 }
@@ -2338,6 +2344,145 @@ describe('P1 T06-C-02 & T06-D-03: liveStats freeze/status filter & ghost scorebo
             triedUsers: 1,
             acSubmits: 1,
             totalSubmits: 1,
+        });
+    });
+
+    it('CR3-O2-01: hides liveStats when scoreboard is hidden for student while allowing privileged viewers and ongoing frozen contests', async () => {
+        const makeListHandler = (mod: typeof import('../src/handler/contest'), tdoc: Record<string, unknown>, opts: { uid: number; isOwner?: boolean; canViewHiddenScoreboard?: boolean }) => {
+            const h = new (mod.ContestProblemListHandler as unknown as new () => any)();
+            h.domain = { _id: 'system' };
+            h.user = {
+                _id: opts.uid,
+                hasPerm: (perm: bigint) => Boolean(opts.canViewHiddenScoreboard && perm === RealPerm.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD),
+                hasPriv: () => false,
+                own: () => Boolean(opts.isOwner),
+            };
+            h.tdoc = tdoc;
+            h.tsdoc = { attend: 1, startAt: new Date(Date.now() - 3600_000) };
+            h.teachAccess = {
+                canView: Boolean(opts.isOwner),
+                canViewGrades: Boolean(opts.isOwner),
+                canOperateRuntime: Boolean(opts.isOwner),
+                canEditContent: Boolean(opts.isOwner),
+                role: opts.isOwner ? 'owner' : 'none',
+            };
+            h.request = { json: false, ip: '127.0.0.1' };
+            h.response = { body: {} };
+            h.url = () => '/contest';
+            return h;
+        };
+
+        // 1. Legacy ACM with keepScoreboardHidden: true after endAt (both without and with lockAt)
+        for (const lockAt of [undefined, new Date(Date.now() - 7200_000)]) {
+            const tid = new ObjectId();
+            const tdoc: Record<string, unknown> = {
+                domainId: 'system',
+                docId: tid,
+                owner: 42,
+                rule: 'acm',
+                keepScoreboardHidden: true,
+                pids: [11],
+                beginAt: new Date(Date.now() - 10_800_000),
+                endAt: new Date(Date.now() - 3600_000),
+                ...(lockAt ? { lockAt } : {}),
+            };
+            let aggCalls = 0;
+            const { mod } = loadIsolatedContestHandler({
+                tdoc,
+                isDone: () => true,
+                canShowScoreboardForUser(this: { user: { own: (d: unknown, allow?: boolean) => boolean; hasPerm: (p: bigint) => boolean } }, doc, allowPermOverride = true) {
+                    if (allowPermOverride && (this.user.own(doc, true) || this.user.hasPerm(RealPerm.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD))) {
+                        return Promise.resolve(true);
+                    }
+                    return Promise.resolve(false);
+                },
+                aggregateRows: async () => {
+                    aggCalls += 1;
+                    return [{ _id: 11, triedUsers: 1, acUsers: 1, totalSubmits: 1, acSubmits: 1 }];
+                },
+            });
+
+            const student = makeListHandler(mod, tdoc, { uid: 101 });
+            await student.get('system', tid);
+            expect(student.response.body.liveStats).to.equal(undefined);
+            expect(student.response.body.liveStatsParticipantUnit).to.equal(undefined);
+            expect(aggCalls).to.equal(0);
+
+            const owner = makeListHandler(mod, tdoc, { uid: 42, isOwner: true });
+            await owner.get('system', tid);
+            expect(owner.response.body.liveStats['11']).to.deep.equal({
+                acUsers: 1, triedUsers: 1, acSubmits: 1, totalSubmits: 1,
+            });
+            expect(owner.response.body.liveStatsParticipantUnit).to.equal('user');
+
+            const hiddenViewer = makeListHandler(mod, tdoc, { uid: 102, canViewHiddenScoreboard: true });
+            await hiddenViewer.get('system', tid);
+            expect(hiddenViewer.response.body.liveStats['11']).to.deep.equal({
+                acUsers: 1, triedUsers: 1, acSubmits: 1, totalSubmits: 1,
+            });
+        }
+
+        // 2. Legacy ACM with keepScoreboardHidden: true and lockAt DURING ongoing contest preserves frozen liveStats
+        const ongoingTid = new ObjectId();
+        const ongoingLockAt = new Date(Date.now() - 1800_000);
+        const ongoingDoc = {
+            domainId: 'system',
+            docId: ongoingTid,
+            owner: 42,
+            rule: 'acm',
+            keepScoreboardHidden: true,
+            pids: [11],
+            beginAt: new Date(Date.now() - 7200_000),
+            lockAt: ongoingLockAt,
+            endAt: new Date(Date.now() + 3600_000),
+        };
+        const { mod: ongoingMod, aggregateMatches: ongoingMatches } = loadIsolatedContestHandler({
+            tdoc: ongoingDoc,
+            isDone: () => false,
+            canShowScoreboardForUser: async () => true,
+            aggregateRows: async () => [{ _id: 11, triedUsers: 1, acUsers: 0, totalSubmits: 1, acSubmits: 0 }],
+        });
+        const frozenStudent = makeListHandler(ongoingMod, ongoingDoc, { uid: 101 });
+        await frozenStudent.get('system', ongoingTid);
+        expect(frozenStudent.response.body.liveStats['11']).to.deep.equal({
+            acUsers: 0, triedUsers: 1, acSubmits: 0, totalSubmits: 1,
+        });
+        expect((ongoingMatches[0]._id as { $lt?: ObjectId })?.$lt?.toHexString()).to.equal(
+            ObjectId.createFromTime(Math.floor(ongoingLockAt.getTime() / 1000)).toHexString(),
+        );
+
+        // 3. When canShowScoreboardForUser returns false for a non-privileged viewer (even before endAt, e.g. restricted viewer), liveStats is omitted while owner still sees it
+        const deniedTid = new ObjectId();
+        const deniedDoc = {
+            domainId: 'system',
+            docId: deniedTid,
+            owner: 42,
+            rule: 'acm',
+            keepScoreboardHidden: true,
+            pids: [11],
+            beginAt: new Date(Date.now() - 3600_000),
+            endAt: new Date(Date.now() + 3600_000),
+        };
+        let deniedAggCalls = 0;
+        const { mod: deniedMod } = loadIsolatedContestHandler({
+            tdoc: deniedDoc,
+            canShowScoreboardForUser(this: { user: { own: (d: unknown, allow?: boolean) => boolean } }, doc, allowPermOverride = true) {
+                return Promise.resolve(Boolean(allowPermOverride && this.user.own(doc, true)));
+            },
+            aggregateRows: async () => {
+                deniedAggCalls += 1;
+                return [{ _id: 11, triedUsers: 1, acUsers: 1, totalSubmits: 1, acSubmits: 1 }];
+            },
+        });
+        const deniedStudent = makeListHandler(deniedMod, deniedDoc, { uid: 101 });
+        await deniedStudent.get('system', deniedTid);
+        expect(deniedStudent.response.body.liveStats).to.equal(undefined);
+        expect(deniedStudent.response.body.liveStatsParticipantUnit).to.equal(undefined);
+        expect(deniedAggCalls).to.equal(0);
+        const deniedOwner = makeListHandler(deniedMod, deniedDoc, { uid: 42, isOwner: true });
+        await deniedOwner.get('system', deniedTid);
+        expect(deniedOwner.response.body.liveStats['11']).to.deep.equal({
+            acUsers: 1, triedUsers: 1, acSubmits: 1, totalSubmits: 1,
         });
     });
 

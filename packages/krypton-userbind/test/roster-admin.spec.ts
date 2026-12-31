@@ -482,6 +482,142 @@ describe('unbindStudent', () => {
         expect(userAfterA.parentUserGroupId).to.deep.equal([]);
         expect(deletedUserCaches.some((arg) => typeof arg === 'object' && arg !== null && (arg as { _id?: number })._id === 11)).to.equal(true);
     });
+
+    it('CR3-O4-02: serializes concurrent multi-domain unbindStudent calls so no ghost identity or school/group mirrors remain', async () => {
+        const domainB = 'domain-b';
+        const schoolB = new ObjectId();
+        const groupA = new ObjectId();
+        const groupB = new ObjectId();
+        await schools.insertOne({
+            _id: schoolB,
+            domainId: domainB,
+            name: '数学学院',
+            createdAt: new Date('2026-09-01T00:00:00Z'),
+            createdBy: 2,
+        });
+        const recA = studentRecord({ _id: new ObjectId(), groupIds: [groupA] });
+        const recB = studentRecord({
+            _id: new ObjectId(),
+            domainId: domainB,
+            schoolId: schoolB,
+            studentId: '240340999',
+            realName: '张三B',
+            groupIds: [groupB],
+        });
+        await students.insertOne(recA);
+        await students.insertOne(recB);
+        await usersColl.insertOne({ _id: 11 });
+
+        await bindMatchedStudent(recA, 11);
+        await bindMatchedStudent(recB, 11);
+
+        await Promise.all([
+            unbindStudent(domainId, recA._id, 11),
+            unbindStudent(domainB, recB._id, 11),
+        ]);
+
+        const storedA = await students.findOne({ _id: recA._id });
+        const storedB = await students.findOne({ _id: recB._id });
+        expect(storedA?.boundUserId).to.equal(null);
+        expect(storedB?.boundUserId).to.equal(null);
+
+        const finalUser = await usersColl.findOne({ _id: 11 });
+        expect(finalUser.boundStudentRecordId).to.equal(undefined);
+        expect(finalUser.studentId).to.equal(undefined);
+        expect(finalUser.realName).to.equal(undefined);
+        expect(finalUser.parentSchoolId).to.deep.equal([]);
+        expect(finalUser.parentUserGroupId).to.deep.equal([]);
+    });
+
+    it('CR3-O4-02: concurrent unbindStudent + bindMatchedStudent never leaks old school/group mirrors or strands unbind sentinel', async () => {
+        const domainB = 'domain-b';
+        const schoolB = new ObjectId();
+        const groupA = new ObjectId();
+        const groupB = new ObjectId();
+        await schools.insertOne({
+            _id: schoolB,
+            domainId: domainB,
+            name: '数学学院',
+            createdAt: new Date('2026-09-01T00:00:00Z'),
+            createdBy: 2,
+        });
+        const recA = studentRecord({ _id: new ObjectId(), groupIds: [groupA] });
+        const recB = studentRecord({
+            _id: new ObjectId(),
+            domainId: domainB,
+            schoolId: schoolB,
+            studentId: '240340999',
+            realName: '张三B',
+            groupIds: [groupB],
+        });
+        await students.insertOne(recA);
+        await students.insertOne(recB);
+        await usersColl.insertOne({ _id: 11 });
+        await bindMatchedStudent(recA, 11);
+
+        // Interleave deterministically: pause recA immediately after clearing boundUserId=null so bindMatchedStudent runs concurrently
+        const origStudentsUpdateOne = students.updateOne.bind(students);
+        let pausedOnce = false;
+        let releaseUnbindPause!: () => void;
+        let markUnboundDone!: () => void;
+        const unbindPaused = new Promise<void>((done) => { releaseUnbindPause = done; });
+        const unboundDone = new Promise<void>((done) => { markUnboundDone = done; });
+        students.updateOne = async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            const res = await origStudentsUpdateOne(filter, update);
+            const $set = (update.$set ?? {}) as Record<string, unknown>;
+            if (!pausedOnce && $set.boundUserId === null && res.matchedCount === 1) {
+                pausedOnce = true;
+                markUnboundDone();
+                await unbindPaused;
+            }
+            return res;
+        };
+
+        try {
+            const pUnbind = unbindStudent(domainId, recA._id, 11);
+            await unboundDone;
+            const pBind = bindMatchedStudent(recB, 11);
+            await Promise.resolve();
+            releaseUnbindPause();
+            await Promise.all([pUnbind, pBind]);
+        } finally {
+            students.updateOne = origStudentsUpdateOne;
+        }
+
+        const userAfter = await usersColl.findOne({ _id: 11 });
+        expect(String(userAfter.boundStudentRecordId)).to.not.match(/^unbind:/);
+        expect(userAfter.boundStudentRecordId.equals(recB._id)).to.equal(true);
+        expect(userAfter.studentId).to.equal('240340999');
+        expect(userAfter.realName).to.equal('张三B');
+        expect((userAfter.parentSchoolId as ObjectId[]).map((id) => id.toHexString())).to.deep.equal([schoolB.toHexString()]);
+        expect((userAfter.parentUserGroupId as ObjectId[]).map((id) => id.toHexString())).to.deep.equal([groupB.toHexString()]);
+
+        // Also verify plain Promise.all without hooks (unbind starts first, bind runs in parallel)
+        const recA2 = studentRecord({ _id: new ObjectId(), studentId: '240340222', realName: '李A', groupIds: [groupA] });
+        const recB2 = studentRecord({
+            _id: new ObjectId(),
+            domainId: domainB,
+            schoolId: schoolB,
+            studentId: '240340888',
+            realName: '李B',
+            groupIds: [groupB],
+        });
+        await students.insertOne(recA2);
+        await students.insertOne(recB2);
+        await usersColl.insertOne({ _id: 12 });
+        await bindMatchedStudent(recA2, 12);
+        await Promise.all([
+            unbindStudent(domainId, recA2._id, 12),
+            bindMatchedStudent(recB2, 12),
+        ]);
+        const userAfter2 = await usersColl.findOne({ _id: 12 });
+        expect(String(userAfter2.boundStudentRecordId)).to.not.match(/^unbind:/);
+        expect(userAfter2.boundStudentRecordId.equals(recB2._id)).to.equal(true);
+        expect(userAfter2.studentId).to.equal('240340888');
+        expect(userAfter2.realName).to.equal('李B');
+        expect((userAfter2.parentSchoolId as ObjectId[]).map((id) => id.toHexString())).to.deep.equal([schoolB.toHexString()]);
+        expect((userAfter2.parentUserGroupId as ObjectId[]).map((id) => id.toHexString())).to.deep.equal([groupB.toHexString()]);
+    });
 });
 
 describe('deleteStudent', () => {
@@ -769,11 +905,11 @@ describe('roster admin source contracts', () => {
         expect(studentsHandler).to.include('async postUpdateStudent(');
         expect(studentsHandler).to.include('clearEnrollmentYear');
         expect(handlerSource).to.include('safeUserbindReturnTo');
-        expect(readFileSync(resolve(__dirname, '../src/binding.ts'), 'utf8')).to.include(
-            'studentsColl.findOne({ boundUserId: expectedBoundUserId })',
-        );
-        expect(readFileSync(resolve(__dirname, '../src/binding.ts'), 'utf8')).to.include('boundStudentRecordId: studentRecordId');
-        expect(readFileSync(resolve(__dirname, '../src/binding.ts'), 'utf8')).to.include('boundStudentRecordId: claim');
+        const bindingSource = readFileSync(resolve(__dirname, '../src/binding.ts'), 'utf8');
+        expect(bindingSource).to.include('withUserMirrorWrites([expectedBoundUserId]');
+        expect(bindingSource).to.include('.find({ boundUserId: expectedBoundUserId }');
+        expect(bindingSource).to.include('boundStudentRecordId: studentRecordId');
+        expect(bindingSource).to.not.include('`unbind:');
         expect(readFileSync(resolve(__dirname, '../src/model.ts'), 'utf8')).to.include(
             'deleteOne({ domainId, _id: id, boundUserId: null })',
         );

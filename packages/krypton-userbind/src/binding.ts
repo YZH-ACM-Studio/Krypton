@@ -28,6 +28,7 @@ import { isSchoolSynced } from './classsignin/store';
 import { deriveEnrollmentYear, bumpLocalGroupRevision, userBindModel, writeBoundProfile } from './model';
 import { invalidateUserCacheByUids } from './user-cache';
 import { withStudentWrites } from './student-writes';
+import { withUserMirrorWrites } from './user-mirror-writes';
 import { resolveVigilTeamEligibility } from './vigil-team-eligibility';
 import type {
     BindToken,
@@ -307,91 +308,103 @@ async function unbindStudentRecord(domainId: string, studentRecordId: ObjectId, 
         }
     }
 
-    const liveBindings = await studentsColl
-        .find({ boundUserId: expectedBoundUserId }, { projection: { _id: 1, schoolId: 1, groupIds: 1, studentId: 1, realName: 1 } })
-        .toArray();
-    if (liveBindings.length > 0) {
-        const liveSchoolIds = new Set(liveBindings.map((item) => item.schoolId.toHexString()));
-        const liveGroupIds = new Set(liveBindings.flatMap((item) => (item.groupIds || []).map((id) => id.toHexString())));
-        const partialPull: Record<string, unknown> = {};
-        if (!liveSchoolIds.has(record.schoolId.toHexString())) {
-            partialPull.parentSchoolId = record.schoolId;
-        }
-        const unusedGroupIds = (record.groupIds || []).filter((id) => !liveGroupIds.has(id.toHexString()));
-        if (unusedGroupIds.length > 0) {
-            partialPull.parentUserGroupId = { $in: unusedGroupIds };
-        }
-        if (Object.keys(partialPull).length > 0) {
-            await UserModel.coll.updateOne(
+    return withUserMirrorWrites([expectedBoundUserId], async () => {
+        const liveBindings = await studentsColl
+            .find({ boundUserId: expectedBoundUserId }, { projection: { _id: 1, schoolId: 1, groupIds: 1, studentId: 1, realName: 1 } })
+            .toArray();
+        if (liveBindings.length > 0) {
+            const liveSchoolIds = new Set(liveBindings.map((item) => item.schoolId.toHexString()));
+            const liveGroupIds = new Set(liveBindings.flatMap((item) => (item.groupIds || []).map((id) => id.toHexString())));
+            const partialPull: Record<string, unknown> = {};
+            if (!liveSchoolIds.has(record.schoolId.toHexString())) {
+                partialPull.parentSchoolId = record.schoolId;
+            }
+            const unusedGroupIds = (record.groupIds || []).filter((id) => !liveGroupIds.has(id.toHexString()));
+            if (unusedGroupIds.length > 0) {
+                partialPull.parentUserGroupId = { $in: unusedGroupIds };
+            }
+            if (Object.keys(partialPull).length > 0) {
+                await UserModel.coll.updateOne(
+                    { _id: expectedBoundUserId } as any,
+                    { $pull: partialPull } as any,
+                );
+            }
+            const fallbackBinding = liveBindings[0];
+            const currentUser = await UserModel.coll.findOne(
                 { _id: expectedBoundUserId } as any,
-                { $pull: partialPull } as any,
+                { projection: { boundStudentRecordId: 1, studentId: 1 } },
             );
+            const liveIdHexes = new Set(liveBindings.map((item) => item._id.toHexString()));
+            const currentBoundHex =
+                currentUser?.boundStudentRecordId && typeof (currentUser.boundStudentRecordId as { toHexString?: unknown }).toHexString === 'function'
+                    ? (currentUser.boundStudentRecordId as ObjectId).toHexString()
+                    : typeof currentUser?.boundStudentRecordId === 'string'
+                        ? currentUser.boundStudentRecordId
+                        : null;
+            const shouldRepoint = Boolean(
+                currentUser &&
+                    (currentBoundHex === studentRecordId.toHexString() ||
+                        (currentUser.boundStudentRecordId == null && currentUser.studentId === record.studentId) ||
+                        (currentBoundHex !== null && !liveIdHexes.has(currentBoundHex))),
+            );
+            if (shouldRepoint) {
+                await UserModel.coll.updateOne(
+                    { _id: expectedBoundUserId } as any,
+                    {
+                        $set: {
+                            boundStudentRecordId: fallbackBinding._id,
+                            studentId: fallbackBinding.studentId,
+                            realName: fallbackBinding.realName,
+                        },
+                    } as any,
+                );
+            }
+            await invalidateUserCacheByUids([expectedBoundUserId], domainId);
+            rosterLogger.info(
+                'Skipped full profile clear after unbind because uid=%d still owns studentRecordId=%s (liveBindings=%d)',
+                expectedBoundUserId,
+                liveBindings[0]._id.toHexString(),
+                liveBindings.length,
+            );
+            return { studentRecordId, unboundUserId: expectedBoundUserId };
         }
-        const fallbackBinding = liveBindings[0];
-        await UserModel.coll.updateOne(
+
+        const pull: Record<string, unknown> = { parentSchoolId: record.schoolId };
+        if (record.groupIds.length > 0) {
+            pull.parentUserGroupId = { $in: record.groupIds };
+        }
+        const clearResult = await UserModel.coll.updateOne(
             {
                 _id: expectedBoundUserId,
                 $or: [{ boundStudentRecordId: studentRecordId }, { boundStudentRecordId: null, studentId: record.studentId }],
             } as any,
             {
-                $set: {
-                    boundStudentRecordId: fallbackBinding._id,
-                    studentId: fallbackBinding.studentId,
-                    realName: fallbackBinding.realName,
-                },
+                $unset: { studentId: '', realName: '', boundStudentRecordId: '' },
+                $pull: pull,
             } as any,
         );
+        if (clearResult.matchedCount === 0) {
+            // Still pull this unbound record's school/group mirrors when liveBindings is empty
+            // (e.g. a concurrent unbind for another domain has not yet run or already cleared identity).
+            const pullOnly = await UserModel.coll.updateOne(
+                { _id: expectedBoundUserId } as any,
+                { $pull: pull } as any,
+            );
+            if (pullOnly.matchedCount > 0) {
+                await invalidateUserCacheByUids([expectedBoundUserId], domainId);
+            }
+            return { studentRecordId, unboundUserId: expectedBoundUserId };
+        }
         await invalidateUserCacheByUids([expectedBoundUserId], domainId);
         rosterLogger.info(
-            'Skipped full profile clear after unbind because uid=%d still owns studentRecordId=%s (liveBindings=%d)',
+            'Unbound student record domain=%s studentRecordId=%s uid=%d',
+            domainId,
+            studentRecordId.toHexString(),
             expectedBoundUserId,
-            liveBindings[0]._id.toHexString(),
-            liveBindings.length,
         );
-        return { studentRecordId, unboundUserId: expectedBoundUserId };
-    }
 
-    const pull: Record<string, unknown> = { parentSchoolId: record.schoolId };
-    if (record.groupIds.length > 0) {
-        pull.parentUserGroupId = { $in: record.groupIds };
-    }
-    const claim = `unbind:${studentRecordId.toHexString()}`;
-    const claimed = await UserModel.coll.updateOne(
-        {
-            _id: expectedBoundUserId,
-            $or: [{ boundStudentRecordId: studentRecordId }, { boundStudentRecordId: null, studentId: record.studentId }],
-        } as any,
-        { $set: { boundStudentRecordId: claim } } as any,
-    );
-    if (claimed.matchedCount === 0) {
         return { studentRecordId, unboundUserId: expectedBoundUserId };
-    }
-    const rebound = await studentsColl.findOne({ boundUserId: expectedBoundUserId });
-    if (rebound) {
-        await invalidateUserCacheByUids([expectedBoundUserId], domainId);
-        rosterLogger.info(
-            'Skipped profile cleanup after unbind claim because uid=%d rebound to studentRecordId=%s',
-            expectedBoundUserId,
-            rebound._id.toHexString(),
-        );
-        return { studentRecordId, unboundUserId: expectedBoundUserId };
-    }
-    await UserModel.coll.updateOne(
-        { _id: expectedBoundUserId, boundStudentRecordId: claim } as any,
-        {
-            $unset: { studentId: '', realName: '', boundStudentRecordId: '' },
-            $pull: pull,
-        } as any,
-    );
-    await invalidateUserCacheByUids([expectedBoundUserId], domainId);
-    rosterLogger.info(
-        'Unbound student record domain=%s studentRecordId=%s uid=%d',
-        domainId,
-        studentRecordId.toHexString(),
-        expectedBoundUserId,
-    );
-
-    return { studentRecordId, unboundUserId: expectedBoundUserId };
+    });
 }
 
 export type BindingRequestApprovalIssue =
@@ -518,8 +531,10 @@ export async function joinUserGroup(userId: number, studentRecord: StudentRecord
         const wasMember = before.groupIds.some((id) => id.equals(userGroupId));
         const result = await studentsColl.updateOne({ _id, domainId, schoolId, boundUserId: userId }, { $addToSet: { groupIds: userGroupId } });
         if (!result.matchedCount) throw new ValidationError('student', null, localizedErrorText`学生记录刚刚被修改，请刷新后重试`);
-        await UserModel.coll.updateOne({ _id: userId }, { $addToSet: { parentUserGroupId: userGroupId } });
-        await invalidateUserCacheByUids([userId], domainId);
+        await withUserMirrorWrites([userId], async () => {
+            await UserModel.coll.updateOne({ _id: userId }, { $addToSet: { parentUserGroupId: userGroupId } });
+            await invalidateUserCacheByUids([userId], domainId);
+        });
         if (!wasMember) {
             await bumpLocalGroupRevision(domainId, group);
         }

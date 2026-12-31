@@ -1,6 +1,7 @@
 import { expect } from 'chai';
 import { readFileSync } from 'node:fs';
 import { after, beforeEach, describe, it } from 'node:test';
+import { createDraftConfig } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import { InMemoryStudentDirectory, studentRecord } from '../src/lib/testing/in-memory-student-directory';
 import { registerStudentDirectory } from '../src/service/student-directory';
@@ -825,5 +826,53 @@ describe('P3.7 course homework scope', () => {
         const records = readFileSync(require.resolve('../src/handler/record.ts'), 'utf8');
         expect(records).to.include('this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) && this.tdoc && isContestNotFoundError(error)');
         expect(records).to.include("error.name === 'ContestNotFoundError'");
+    });
+
+    it('rejects HomeworkDetailHandler.postAttend during [formalEnd, endAt) for both setConfig and legacyDeadline while keeping active late windows open (CR3-O2-04)', async () => {
+        const scheduledEnd = new Date(Date.now() + 4 * 60 * 60 * 1000);
+        const onTimeAt = new Date(Date.now() - 30 * 60 * 1000);
+        const closedAt = new Date(Date.now() - 10 * 60 * 1000);
+        const closedLate = {
+            enabled: false as const,
+            history: [{
+                until: closedAt,
+                endAt: scheduledEnd,
+                revision: 1,
+                terms: { enabled: true as const, onTimeAt, rules: { 1: 0.9 } },
+            }],
+        };
+        const origIsDone = contestStub.isDone;
+        contestStub.isDone = (tdoc: { endAt?: Date }) => Boolean(tdoc.endAt && tdoc.endAt <= new Date());
+        try {
+            studentGroupIds = [groupA];
+            const user = { own: () => false, hasPerm: () => false };
+            const baseHw = { ...currentHomework, participantScopeMode: 'groups', participantGroupIds: [groupA], beginAt: new Date(Date.now() - 3_600_000), endAt: scheduledEnd };
+
+            // 1. Configured homework with closed late window (direct postAttend guard)
+            const closedCfg = createDraftConfig('homework');
+            closedCfg.publication = 'published';
+            closedCfg.settings.late = closedLate;
+            const cfgHandler = makeHandler(routes.homework_detail, user);
+            cfgHandler.tdoc = { ...baseHw, setConfig: closedCfg };
+            const cfgErr = await cfgHandler.postAttend({ domainId: 'forged-domain' }).then(() => null, (e: Error) => e);
+            expect(cfgErr?.name).to.equal('HomeworkNotLiveError');
+
+            // 2. Legacy homework with early-closed legacyDeadline (through prepare + postAttend)
+            currentHomework = { ...baseHw, legacyDeadline: { revision: 2, late: closedLate } };
+            const legacyHandler = makeHandler(routes.homework_detail, user);
+            await legacyHandler.prepare('forged-domain', homeworkId);
+            const legacyErr = await legacyHandler.postAttend({ domainId: 'forged-domain' }).then(() => null, (e: Error) => e);
+            expect(legacyErr?.name).to.equal('HomeworkNotLiveError');
+            expect(calls.filter((c) => c.model === 'contest.attend')).to.have.length(0);
+
+            // 3. Active late window remains attendable
+            currentHomework = { ...baseHw, legacyDeadline: { revision: 3, late: { enabled: true, onTimeAt, rules: { 1: 0.9 } } } };
+            const openHandler = makeHandler(routes.homework_detail, user);
+            await openHandler.prepare('forged-domain', homeworkId);
+            await openHandler.postAttend({ domainId: 'forged-domain' });
+            expect(calls.filter((c) => c.model === 'contest.attend')).to.have.length(1);
+        } finally {
+            contestStub.isDone = origIsDone;
+        }
     });
 });

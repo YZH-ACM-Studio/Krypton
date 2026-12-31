@@ -11,6 +11,7 @@ import {
 import { deriveEnrollmentYear } from '../student-number';
 import { invalidateUserCacheByUids } from '../user-cache';
 import { withStudentWrites } from '../student-writes';
+import { withUserMirrorWrites } from '../user-mirror-writes';
 import type {
     ClassSigninConflict,
     ClassSigninMirrorDoc,
@@ -44,6 +45,7 @@ import {
     recordSyncFailure,
     updateSyncState,
     upsertOpenConflict,
+    withConflictGate,
 } from './store';
 
 const logger = new Logger('userbind.classsignin.sync');
@@ -347,7 +349,21 @@ async function findAutoBindCandidateUsers(
     return { kind: 'unique', uid };
 }
 
-async function writeBoundUserProfile(record: StudentRecord, uid: number, oldSchoolId?: ObjectId): Promise<void> {
+interface UserMirrorSnapshot {
+    studentId?: unknown;
+    realName?: unknown;
+    boundStudentRecordId?: unknown;
+    parentSchoolId?: unknown[];
+    parentUserGroupId?: unknown[];
+}
+
+function mirrorIdsContain(list: unknown[] | undefined, target: unknown): boolean {
+    if (!Array.isArray(list)) return false;
+    const targetStr = String(target);
+    return list.some((item) => String(item) === targetStr);
+}
+
+async function applyBoundUserProfileWrites(record: StudentRecord, uid: number, oldSchoolId?: ObjectId): Promise<void> {
     const update: Record<string, unknown> = {
         $set: {
             studentId: record.studentId,
@@ -364,6 +380,77 @@ async function writeBoundUserProfile(record: StudentRecord, uid: number, oldScho
         await UserModel.coll.updateOne({ _id: uid } as any, { $pull: { parentSchoolId: oldSchoolId } } as any);
     }
     await invalidateUserCacheByUids([uid], record.domainId);
+}
+
+async function writeBoundUserProfileWithSnapshot(
+    record: StudentRecord,
+    uid: number,
+    oldSchoolId?: ObjectId,
+): Promise<UserMirrorSnapshot | null> {
+    return withUserMirrorWrites([uid], async () => {
+        const prevUser = (await UserModel.coll.findOne(
+            { _id: uid } as any,
+            { projection: { studentId: 1, realName: 1, boundStudentRecordId: 1, parentSchoolId: 1, parentUserGroupId: 1 } },
+        )) as UserMirrorSnapshot | null;
+        await applyBoundUserProfileWrites(record, uid, oldSchoolId);
+        return prevUser;
+    });
+}
+
+async function revertUserMirrorSnapshot(
+    written: StudentRecord,
+    uid: number,
+    prevUser: UserMirrorSnapshot | null,
+    restoredOldSchoolId?: ObjectId,
+): Promise<void> {
+    await withUserMirrorWrites([uid], async () => {
+        const current = await UserModel.coll.findOne(
+            { _id: uid, boundStudentRecordId: written._id, studentId: written.studentId, realName: written.realName } as any,
+            { projection: { _id: 1 } },
+        );
+        if (!current) return;
+
+        const $set: Record<string, unknown> = {};
+        const $unset: Record<string, unknown> = {};
+        if (prevUser?.studentId !== undefined) $set.studentId = prevUser.studentId;
+        else $unset.studentId = '';
+        if (prevUser?.realName !== undefined) $set.realName = prevUser.realName;
+        else $unset.realName = '';
+        if (prevUser?.boundStudentRecordId !== undefined) $set.boundStudentRecordId = prevUser.boundStudentRecordId;
+        else $unset.boundStudentRecordId = '';
+
+        const $pull: Record<string, unknown> = {};
+        if (!mirrorIdsContain(prevUser?.parentSchoolId, written.schoolId)) {
+            $pull.parentSchoolId = written.schoolId;
+        }
+        const addedGroups = (written.groupIds || []).filter((gid) => !mirrorIdsContain(prevUser?.parentUserGroupId, gid));
+        if (addedGroups.length > 0) {
+            $pull.parentUserGroupId = { $in: addedGroups };
+        }
+
+        const revertOps: Record<string, unknown> = {};
+        if (Object.keys($set).length > 0) revertOps.$set = $set;
+        if (Object.keys($unset).length > 0) revertOps.$unset = $unset;
+        if (Object.keys($pull).length > 0) revertOps.$pull = $pull;
+        if (Object.keys(revertOps).length > 0) {
+            await UserModel.coll.updateOne(
+                { _id: uid, boundStudentRecordId: written._id, studentId: written.studentId, realName: written.realName } as any,
+                revertOps as any,
+            );
+        }
+        if (
+            restoredOldSchoolId &&
+            !restoredOldSchoolId.equals(written.schoolId) &&
+            mirrorIdsContain(prevUser?.parentSchoolId, restoredOldSchoolId)
+        ) {
+            await UserModel.coll.updateOne({ _id: uid } as any, { $addToSet: { parentSchoolId: restoredOldSchoolId } } as any);
+        }
+        await invalidateUserCacheByUids([uid], written.domainId);
+    });
+}
+
+async function writeBoundUserProfile(record: StudentRecord, uid: number, oldSchoolId?: ObjectId): Promise<void> {
+    await withUserMirrorWrites([uid], () => applyBoundUserProfileWrites(record, uid, oldSchoolId));
 }
 
 async function tryAutoBindRecord(
@@ -468,12 +555,16 @@ async function removeStudentFromSyncedGroups(domainId: string, record: StudentRe
             { domainId, _id: record._id },
             { $pull: { groupIds: { $in: toRemove } } as any },
         );
-        if (record.boundUserId !== null) {
-            await UserModel.coll.updateOne(
-                { _id: record.boundUserId } as any,
-                { $pull: { parentUserGroupId: { $in: toRemove } } } as any,
-            );
-            await invalidateUserCacheByUids([record.boundUserId], domainId);
+        const latest = await studentsColl.findOne({ domainId, _id: record._id }, { projection: { boundUserId: 1 } });
+        const boundUid = latest ? latest.boundUserId : record.boundUserId;
+        if (typeof boundUid === 'number' && boundUid > 0) {
+            await withUserMirrorWrites([boundUid], async () => {
+                await UserModel.coll.updateOne(
+                    { _id: boundUid } as any,
+                    { $pull: { parentUserGroupId: { $in: toRemove } } } as any,
+                );
+                await invalidateUserCacheByUids([boundUid], domainId);
+            });
         }
     });
 }
@@ -514,7 +605,7 @@ async function reconcileGroupMembership(
     if (lockedIds.length === 0) return;
 
     await withStudentWrites(lockedIds, async () => {
-        const affectedUids: number[] = [];
+        let removedUsers: number[] = [];
         if (toAdd.length > 0) {
             await studentsColl.updateMany(
                 { domainId, schoolId, _id: { $in: toAdd } },
@@ -526,17 +617,11 @@ async function reconcileGroupMembership(
                 { domainId, schoolId, _id: { $in: toRemove } },
                 { $pull: { groupIds: groupId } as any },
             );
-            const removedUsers = currentMembers
+            removedUsers = currentMembers
                 .filter((m) => toRemove.some((id) => id.equals(m._id)) && typeof m.boundUserId === 'number')
                 .map((m) => m.boundUserId as number);
-            if (removedUsers.length > 0) {
-                await UserModel.coll.updateMany(
-                    { _id: { $in: removedUsers } } as any,
-                    { $pull: { parentUserGroupId: groupId } } as any,
-                );
-                affectedUids.push(...removedUsers);
-            }
         }
+        let addedUsers: number[] = [];
         const userSyncIds = forceFullReconcile ? uniqueTargetIds : toAdd;
         if (userSyncIds.length > 0) {
             const memberDocs = await studentsColl
@@ -545,17 +630,25 @@ async function reconcileGroupMembership(
                     { projection: { boundUserId: 1 } },
                 )
                 .toArray();
-            const uids = memberDocs.map((m) => m.boundUserId).filter((u): u is number => typeof u === 'number');
-            if (uids.length > 0) {
-                await UserModel.coll.updateMany(
-                    { _id: { $in: uids } } as any,
-                    { $addToSet: { parentUserGroupId: groupId, parentSchoolId: schoolId } } as any,
-                );
-                affectedUids.push(...uids);
-            }
+            addedUsers = memberDocs.map((m) => m.boundUserId).filter((u): u is number => typeof u === 'number');
         }
+        const affectedUids = Array.from(new Set([...removedUsers, ...addedUsers]));
         if (affectedUids.length > 0) {
-            await invalidateUserCacheByUids(affectedUids, domainId);
+            await withUserMirrorWrites(affectedUids, async () => {
+                if (removedUsers.length > 0) {
+                    await UserModel.coll.updateMany(
+                        { _id: { $in: removedUsers } } as any,
+                        { $pull: { parentUserGroupId: groupId } } as any,
+                    );
+                }
+                if (addedUsers.length > 0) {
+                    await UserModel.coll.updateMany(
+                        { _id: { $in: addedUsers } } as any,
+                        { $addToSet: { parentUserGroupId: groupId, parentSchoolId: schoolId } } as any,
+                    );
+                }
+                await invalidateUserCacheByUids(affectedUids, domainId);
+            });
         }
     });
 }
@@ -2544,337 +2637,536 @@ export async function runClassSigninSync(
 }
 
 export async function resolveStudentConflict(input: ResolveConflictInput): Promise<ClassSigninConflict> {
-    const conflict = await classSigninConflictsColl.findOne({ _id: input.conflictId, domainId: input.domainId });
-    if (!conflict) {
+    const initialConflict = await classSigninConflictsColl.findOne({ _id: input.conflictId, domainId: input.domainId });
+    if (!initialConflict) {
         throw new ValidationError('conflictId', null, localizedErrorText`同步冲突记录不存在`);
     }
-    if (conflict.status !== 'open') {
-        throw new ValidationError('conflictId', null, localizedErrorText`该同步冲突已被处理`);
-    }
 
-    const now = new Date();
-    const mirrorId = mirrorDocId(input.domainId, conflict.sourceInstanceId, 'student', conflict.sourceStudentId);
-    const sourceBinding: StudentSourceBinding = {
-        sourceSystem: 'classsignin',
-        sourceInstanceId: conflict.sourceInstanceId,
-        sourceStudentId: conflict.sourceStudentId,
-        sourceSchoolId: conflict.sourceSchoolId,
-        sourceRevision: conflict.sourceRevision,
-        sourceDisabled: false,
-        sourceArchived: false,
-        syncedAt: now,
-    };
+    return withConflictGate(
+        initialConflict.domainId,
+        initialConflict.sourceInstanceId,
+        initialConflict.sourceStudentId,
+        async () => {
+            const conflict = await classSigninConflictsColl.findOne({ _id: input.conflictId, domainId: input.domainId });
+            if (!conflict) {
+                throw new ValidationError('conflictId', null, localizedErrorText`同步冲突记录不存在`);
+            }
+            if (conflict.status !== 'open') {
+                throw new ValidationError('conflictId', null, localizedErrorText`该同步冲突已被处理`);
+            }
 
-    if (input.action === 'dismiss' || input.action === 'keep_local') {
-        const updated = await classSigninConflictsColl.findOneAndUpdate(
-            { _id: conflict._id, domainId: input.domainId, status: 'open' },
-            {
-                $set: {
-                    status: input.action === 'dismiss' ? 'dismissed' : 'resolved',
-                    resolvedAction: input.action,
-                    resolvedBy: input.actorUid,
-                    resolvedAt: now,
-                    suppressedRevision: conflict.sourceRevision,
-                    updatedAt: now,
-                },
-            },
-            { returnDocument: 'after' },
-        );
-        if (!updated) throw new ValidationError('conflictId', null, localizedErrorText`冲突状态已变更`);
-        await classSigninMirrorsColl.updateOne(
-            { _id: mirrorId },
-            {
-                $set: {
-                    projectionStatus: 'applied',
-                    projectionError: null,
-                    projectedAt: now,
-                    suppressedRevision: conflict.sourceRevision,
-                    suppressedAction: input.action,
-                },
-            },
-        );
-        return updated;
-    }
-
-    if (input.action === 'keep_unbound') {
-        if (
-            conflict.kind === 'name_mismatch_bound' ||
-            conflict.kind === 'invalid_student_fields' ||
-            conflict.kind === 'student_id_collision'
-        ) {
-            throw new ValidationError('action', null, localizedErrorText`当前冲突类型不允许执行「暂保持未绑定」`);
-        }
-        if (
-            !isValidStudentId(normalizeStudentId(conflict.sourceStudentNumber)) ||
-            !isValidRealName(normalizeRealName(conflict.sourceRealName))
-        ) {
-            throw new ValidationError('action', null, localizedErrorText`学号或姓名不符合 OJ 校验规则，无法写入学生记录`);
-        }
-        let record = conflict.existingStudentRecordId
-            ? await studentsColl.findOne({ _id: conflict.existingStudentRecordId, domainId: input.domainId })
-            : await studentsColl.findOne({
-                  domainId: input.domainId,
-                  schoolId: conflict.localSchoolId,
-                  studentId: conflict.sourceStudentNumber,
-              });
-        if (!record) {
-            record = {
-                _id: new ObjectId(),
-                domainId: input.domainId,
-                schoolId: conflict.localSchoolId,
-                studentId: conflict.sourceStudentNumber,
-                realName: conflict.sourceRealName,
-                groupIds: [],
-                boundUserId: null,
-                boundAt: null,
-                enrollmentYear: deriveEnrollmentYear(conflict.sourceStudentNumber),
-                createdAt: now,
-                createdBy: input.actorUid,
-                sourceBinding,
+            const now = new Date();
+            const mirrorId = mirrorDocId(input.domainId, conflict.sourceInstanceId, 'student', conflict.sourceStudentId);
+            const sourceBinding: StudentSourceBinding = {
+                sourceSystem: 'classsignin',
+                sourceInstanceId: conflict.sourceInstanceId,
+                sourceStudentId: conflict.sourceStudentId,
+                sourceSchoolId: conflict.sourceSchoolId,
+                sourceRevision: conflict.sourceRevision,
+                sourceDisabled: false,
+                sourceArchived: false,
+                syncedAt: now,
             };
-            await studentsColl.insertOne(record);
-        } else {
-            if (record.boundUserId !== null) {
-                throw new ValidationError('action', null, localizedErrorText`已绑定学生记录不能直接「暂保持未绑定」`);
-            }
-            if (
-                record.studentId !== conflict.sourceStudentNumber ||
-                !record.schoolId.equals(conflict.localSchoolId) ||
-                (record.sourceBinding?.sourceStudentId && record.sourceBinding.sourceStudentId !== conflict.sourceStudentId)
-            ) {
-                throw new ValidationError('conflictId', null, localizedErrorText`目标学生记录学号、学校或同步来源不匹配`);
-            }
-            await withStudentWrites([record._id], async () => {
-                const updatedRec = await studentsColl.updateOne(
-                    { _id: record!._id, domainId: input.domainId, boundUserId: null },
-                    { $set: { realName: conflict.sourceRealName, sourceBinding } },
+            const assertConflictOpen = async () => {
+                const live = await classSigninConflictsColl.findOne(
+                    { _id: conflict._id, domainId: input.domainId },
+                    { projection: { status: 1 } },
                 );
-                if (updatedRec.matchedCount === 0) {
-                    throw new ValidationError('conflictId', null, localizedErrorText`该学生记录已被绑定，请刷新冲突列表`);
+                if (!live || live.status !== 'open') {
+                    throw new ValidationError('conflictId', null, localizedErrorText`冲突状态已变更`);
                 }
-            });
-        }
-        await classSigninMirrorsColl.updateOne(
-            { _id: mirrorId },
-            {
-                $set: {
-                    projectionStatus: 'applied',
-                    projectionError: null,
-                    projectedAt: now,
-                    suppressedRevision: conflict.sourceRevision,
-                    suppressedAction: 'keep_unbound',
-                },
-            },
-        );
-        const updated = await classSigninConflictsColl.findOneAndUpdate(
-            { _id: conflict._id, domainId: input.domainId, status: 'open' },
-            {
-                $set: {
-                    status: 'resolved',
-                    resolvedAction: 'keep_unbound',
-                    resolvedBy: input.actorUid,
-                    resolvedAt: now,
-                    suppressedRevision: conflict.sourceRevision,
-                    updatedAt: now,
-                },
-            },
-            { returnDocument: 'after' },
-        );
-        return updated!;
-    }
-
-    if (input.action === 'bind_uid') {
-        if (conflict.kind === 'invalid_student_fields' || conflict.kind === 'student_id_collision') {
-            throw new ValidationError('action', null, localizedErrorText`当前冲突类型不允许直接绑定 UID`);
-        }
-        if (
-            !isValidStudentId(normalizeStudentId(conflict.sourceStudentNumber)) ||
-            !isValidRealName(normalizeRealName(conflict.sourceRealName))
-        ) {
-            throw new ValidationError('action', null, localizedErrorText`学号或姓名不符合 OJ 校验规则，无法写入学生记录`);
-        }
-        const uid = input.targetUid;
-        if (typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid <= 1) {
-            throw new ValidationError('targetUid', null, localizedErrorText`必须指定有效的目标 OJ UID`);
-        }
-        const user = await UserModel.coll.findOne({ _id: uid } as any);
-        if (!user || (user as any).isTemporary === true || (user as any).isVirtual === true) {
-            throw new ValidationError('targetUid', null, localizedErrorText`目标 OJ 用户不存在或不可绑定学生`);
-        }
-
-        let record = conflict.existingStudentRecordId
-            ? await studentsColl.findOne({ _id: conflict.existingStudentRecordId, domainId: input.domainId })
-            : await studentsColl.findOne({
-                  domainId: input.domainId,
-                  schoolId: conflict.localSchoolId,
-                  studentId: conflict.sourceStudentNumber,
-              });
-        if (
-            record &&
-            (record.studentId !== conflict.sourceStudentNumber ||
-                !record.schoolId.equals(conflict.localSchoolId) ||
-                (record.sourceBinding?.sourceStudentId && record.sourceBinding.sourceStudentId !== conflict.sourceStudentId))
-        ) {
-            throw new ValidationError('conflictId', null, localizedErrorText`目标学生记录学号、学校或同步来源不匹配`);
-        }
-
-        const existingOccupation = await studentsColl.findOne({
-            domainId: input.domainId,
-            boundUserId: uid,
-            ...(record ? { _id: { $ne: record._id } } : {}),
-        });
-        if (existingOccupation) {
-            throw new ValidationError('targetUid', null, localizedErrorText`该 OJ 账号已绑定到学生 ${existingOccupation.studentId}`);
-        }
-
-        if (!record) {
-            record = {
-                _id: new ObjectId(),
-                domainId: input.domainId,
-                schoolId: conflict.localSchoolId,
-                studentId: conflict.sourceStudentNumber,
-                realName: conflict.sourceRealName,
-                groupIds: [],
-                boundUserId: uid,
-                boundAt: now,
-                enrollmentYear: deriveEnrollmentYear(conflict.sourceStudentNumber),
-                createdAt: now,
-                createdBy: input.actorUid,
-                sourceBinding,
             };
-            await studentsColl.insertOne(record);
-            await writeBoundUserProfile(record, uid);
-        } else {
-            await withStudentWrites([record._id], async () => {
-                const updatedRec = await studentsColl.findOneAndUpdate(
-                    {
-                        _id: record!._id,
-                        domainId: input.domainId,
-                        $or: [{ boundUserId: null }, { boundUserId: uid }],
-                    },
+
+            if (input.action === 'dismiss' || input.action === 'keep_local') {
+                const updated = await classSigninConflictsColl.findOneAndUpdate(
+                    { _id: conflict._id, domainId: input.domainId, status: 'open' },
                     {
                         $set: {
-                            realName: conflict.sourceRealName,
-                            boundUserId: uid,
-                            boundAt: now,
-                            sourceBinding,
+                            status: input.action === 'dismiss' ? 'dismissed' : 'resolved',
+                            resolvedAction: input.action,
+                            resolvedBy: input.actorUid,
+                            resolvedAt: now,
+                            suppressedRevision: conflict.sourceRevision,
+                            updatedAt: now,
                         },
                     },
                     { returnDocument: 'after' },
                 );
-                if (!updatedRec) {
-                    throw new ValidationError('conflictId', null, localizedErrorText`该学生记录已被其他账号绑定`);
-                }
-                await writeBoundUserProfile(updatedRec, uid);
-            });
-        }
-
-        await classSigninMirrorsColl.updateOne(
-            { _id: mirrorId },
-            {
-                $set: {
-                    projectionStatus: 'applied',
-                    projectionError: null,
-                    projectedAt: now,
-                    suppressedRevision: null,
-                    suppressedAction: null,
-                },
-            },
-        );
-        const updated = await classSigninConflictsColl.findOneAndUpdate(
-            { _id: conflict._id, domainId: input.domainId, status: 'open' },
-            {
-                $set: {
-                    status: 'resolved',
-                    resolvedAction: `bind_uid:${uid}`,
-                    resolvedBy: input.actorUid,
-                    resolvedAt: now,
-                    updatedAt: now,
-                },
-            },
-            { returnDocument: 'after' },
-        );
-        return updated!;
-    }
-
-    if (input.action === 'accept_classsignin') {
-        if (
-            conflict.kind === 'invalid_student_fields' ||
-            !isValidStudentId(normalizeStudentId(conflict.sourceStudentNumber)) ||
-            !isValidRealName(normalizeRealName(conflict.sourceRealName))
-        ) {
-            throw new ValidationError('action', null, localizedErrorText`学号或姓名不符合 OJ 校验规则，无法采用签到资料`);
-        }
-        const record = conflict.existingStudentRecordId
-            ? await studentsColl.findOne({ _id: conflict.existingStudentRecordId, domainId: input.domainId })
-            : await studentsColl.findOne({
-                  domainId: input.domainId,
-                  schoolId: conflict.localSchoolId,
-                  studentId: conflict.sourceStudentNumber,
-              });
-        if (!record) {
-            throw new ValidationError('conflictId', null, localizedErrorText`未找到对应的本地学生记录`);
-        }
-        if (record.sourceBinding?.sourceStudentId && record.sourceBinding.sourceStudentId !== conflict.sourceStudentId) {
-            throw new ValidationError('conflictId', null, localizedErrorText`目标本地学生记录已绑定另一签到学生`);
-        }
-        if (record.studentId !== conflict.sourceStudentNumber || !record.schoolId.equals(conflict.localSchoolId)) {
-            const collider = await studentsColl.findOne({
-                domainId: input.domainId,
-                schoolId: conflict.localSchoolId,
-                studentId: conflict.sourceStudentNumber,
-                _id: { $ne: record._id },
-            });
-            if (collider) {
-                throw new ValidationError('conflictId', null, localizedErrorText`目标学号仍被同校其他学生记录占用`);
+                if (!updated) throw new ValidationError('conflictId', null, localizedErrorText`冲突状态已变更`);
+                await classSigninMirrorsColl.updateOne(
+                    { _id: mirrorId },
+                    {
+                        $set: {
+                            projectionStatus: 'applied',
+                            projectionError: null,
+                            projectedAt: now,
+                            suppressedRevision: conflict.sourceRevision,
+                            suppressedAction: input.action,
+                        },
+                    },
+                );
+                return updated;
             }
-        }
-        const oldSchoolId = record.schoolId;
-        await withStudentWrites([record._id], async () => {
-            const updatedRec = await studentsColl.findOneAndUpdate(
-                { _id: record._id, domainId: input.domainId },
-                {
-                    $set: {
+
+            if (input.action === 'keep_unbound') {
+                if (
+                    conflict.kind === 'name_mismatch_bound' ||
+                    conflict.kind === 'invalid_student_fields' ||
+                    conflict.kind === 'student_id_collision'
+                ) {
+                    throw new ValidationError('action', null, localizedErrorText`当前冲突类型不允许执行「暂保持未绑定」`);
+                }
+                if (
+                    !isValidStudentId(normalizeStudentId(conflict.sourceStudentNumber)) ||
+                    !isValidRealName(normalizeRealName(conflict.sourceRealName))
+                ) {
+                    throw new ValidationError('action', null, localizedErrorText`学号或姓名不符合 OJ 校验规则，无法写入学生记录`);
+                }
+                let record = conflict.existingStudentRecordId
+                    ? await studentsColl.findOne({ _id: conflict.existingStudentRecordId, domainId: input.domainId })
+                    : await studentsColl.findOne({
+                          domainId: input.domainId,
+                          schoolId: conflict.localSchoolId,
+                          studentId: conflict.sourceStudentNumber,
+                      });
+                let createdNewRecord = false;
+                let prevRecordSnapshot: { realName: string; sourceBinding?: StudentSourceBinding } | null = null;
+                if (!record) {
+                    await assertConflictOpen();
+                    record = {
+                        _id: new ObjectId(),
+                        domainId: input.domainId,
                         schoolId: conflict.localSchoolId,
                         studentId: conflict.sourceStudentNumber,
                         realName: conflict.sourceRealName,
+                        groupIds: [],
+                        boundUserId: null,
+                        boundAt: null,
                         enrollmentYear: deriveEnrollmentYear(conflict.sourceStudentNumber),
+                        createdAt: now,
+                        createdBy: input.actorUid,
                         sourceBinding,
+                    };
+                    await studentsColl.insertOne(record);
+                    createdNewRecord = true;
+                } else {
+                    if (record.boundUserId !== null) {
+                        throw new ValidationError('action', null, localizedErrorText`已绑定学生记录不能直接「暂保持未绑定」`);
+                    }
+                    if (
+                        record.studentId !== conflict.sourceStudentNumber ||
+                        !record.schoolId.equals(conflict.localSchoolId) ||
+                        (record.sourceBinding?.sourceStudentId && record.sourceBinding.sourceStudentId !== conflict.sourceStudentId)
+                    ) {
+                        throw new ValidationError('conflictId', null, localizedErrorText`目标学生记录学号、学校或同步来源不匹配`);
+                    }
+                    await withStudentWrites([record._id], async () => {
+                        await assertConflictOpen();
+                        const fresh = await studentsColl.findOne({ _id: record!._id, domainId: input.domainId });
+                        if (!fresh || fresh.boundUserId !== null) {
+                            throw new ValidationError('conflictId', null, localizedErrorText`该学生记录已被绑定，请刷新冲突列表`);
+                        }
+                        prevRecordSnapshot = { realName: fresh.realName, sourceBinding: fresh.sourceBinding };
+                        const updatedRec = await studentsColl.updateOne(
+                            { _id: record!._id, domainId: input.domainId, boundUserId: null },
+                            { $set: { realName: conflict.sourceRealName, sourceBinding } },
+                        );
+                        if (updatedRec.matchedCount === 0) {
+                            throw new ValidationError('conflictId', null, localizedErrorText`该学生记录已被绑定，请刷新冲突列表`);
+                        }
+                    });
+                }
+                const updated = await classSigninConflictsColl.findOneAndUpdate(
+                    { _id: conflict._id, domainId: input.domainId, status: 'open' },
+                    {
+                        $set: {
+                            status: 'resolved',
+                            resolvedAction: 'keep_unbound',
+                            resolvedBy: input.actorUid,
+                            resolvedAt: now,
+                            suppressedRevision: conflict.sourceRevision,
+                            updatedAt: now,
+                        },
                     },
-                },
-                { returnDocument: 'after' },
-            );
-            if (updatedRec && updatedRec.boundUserId !== null) {
-                await writeBoundUserProfile(updatedRec, updatedRec.boundUserId, oldSchoolId);
+                    { returnDocument: 'after' },
+                );
+                if (!updated) {
+                    if (createdNewRecord) {
+                        await studentsColl.deleteOne({
+                            _id: record._id,
+                            domainId: input.domainId,
+                            boundUserId: null,
+                            'sourceBinding.syncedAt': now,
+                        });
+                    } else if (prevRecordSnapshot) {
+                        const snap = prevRecordSnapshot as { realName: string; sourceBinding?: StudentSourceBinding };
+                        await withStudentWrites([record._id], async () => {
+                            await studentsColl.updateOne(
+                                { _id: record!._id, domainId: input.domainId, boundUserId: null, 'sourceBinding.syncedAt': now },
+                                snap.sourceBinding
+                                    ? { $set: { realName: snap.realName, sourceBinding: snap.sourceBinding } }
+                                    : { $set: { realName: snap.realName }, $unset: { sourceBinding: '' } as any },
+                            );
+                        });
+                    }
+                    throw new ValidationError('conflictId', null, localizedErrorText`冲突状态已变更`);
+                }
+                await classSigninMirrorsColl.updateOne(
+                    { _id: mirrorId },
+                    {
+                        $set: {
+                            projectionStatus: 'applied',
+                            projectionError: null,
+                            projectedAt: now,
+                            suppressedRevision: conflict.sourceRevision,
+                            suppressedAction: 'keep_unbound',
+                        },
+                    },
+                );
+                return updated;
             }
-        });
-        await classSigninMirrorsColl.updateOne(
-            { _id: mirrorId },
-            {
-                $set: {
-                    projectionStatus: 'applied',
-                    projectionError: null,
-                    projectedAt: now,
-                    suppressedRevision: null,
-                    suppressedAction: null,
-                },
-            },
-        );
-        const updated = await classSigninConflictsColl.findOneAndUpdate(
-            { _id: conflict._id, domainId: input.domainId, status: 'open' },
-            {
-                $set: {
-                    status: 'resolved',
-                    resolvedAction: 'accept_classsignin',
-                    resolvedBy: input.actorUid,
-                    resolvedAt: now,
-                    updatedAt: now,
-                },
-            },
-            { returnDocument: 'after' },
-        );
-        return updated!;
-    }
 
-    throw new ValidationError('action', null, localizedErrorText`无效的冲突处理动作`);
+            if (input.action === 'bind_uid') {
+                if (conflict.kind === 'invalid_student_fields' || conflict.kind === 'student_id_collision') {
+                    throw new ValidationError('action', null, localizedErrorText`当前冲突类型不允许直接绑定 UID`);
+                }
+                if (
+                    !isValidStudentId(normalizeStudentId(conflict.sourceStudentNumber)) ||
+                    !isValidRealName(normalizeRealName(conflict.sourceRealName))
+                ) {
+                    throw new ValidationError('action', null, localizedErrorText`学号或姓名不符合 OJ 校验规则，无法写入学生记录`);
+                }
+                const uid = input.targetUid;
+                if (typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid <= 1) {
+                    throw new ValidationError('targetUid', null, localizedErrorText`必须指定有效的目标 OJ UID`);
+                }
+                const user = await UserModel.coll.findOne({ _id: uid } as any);
+                if (!user || (user as any).isTemporary === true || (user as any).isVirtual === true) {
+                    throw new ValidationError('targetUid', null, localizedErrorText`目标 OJ 用户不存在或不可绑定学生`);
+                }
+
+                let record = conflict.existingStudentRecordId
+                    ? await studentsColl.findOne({ _id: conflict.existingStudentRecordId, domainId: input.domainId })
+                    : await studentsColl.findOne({
+                          domainId: input.domainId,
+                          schoolId: conflict.localSchoolId,
+                          studentId: conflict.sourceStudentNumber,
+                      });
+                if (
+                    record &&
+                    (record.studentId !== conflict.sourceStudentNumber ||
+                        !record.schoolId.equals(conflict.localSchoolId) ||
+                        (record.sourceBinding?.sourceStudentId && record.sourceBinding.sourceStudentId !== conflict.sourceStudentId))
+                ) {
+                    throw new ValidationError('conflictId', null, localizedErrorText`目标学生记录学号、学校或同步来源不匹配`);
+                }
+
+                const existingOccupation = await studentsColl.findOne({
+                    domainId: input.domainId,
+                    boundUserId: uid,
+                    ...(record ? { _id: { $ne: record._id } } : {}),
+                });
+                if (existingOccupation) {
+                    throw new ValidationError('targetUid', null, localizedErrorText`该 OJ 账号已绑定到学生 ${existingOccupation.studentId}`);
+                }
+
+                let createdNewRecord = false;
+                let writtenRecord: StudentRecord | null = null;
+                let prevRecordSnapshot: {
+                    realName: string;
+                    boundUserId: number | null;
+                    boundAt: Date | null;
+                    sourceBinding?: StudentSourceBinding;
+                } | null = null;
+                let prevUserSnapshot: UserMirrorSnapshot | null = null;
+
+                if (!record) {
+                    await assertConflictOpen();
+                    record = {
+                        _id: new ObjectId(),
+                        domainId: input.domainId,
+                        schoolId: conflict.localSchoolId,
+                        studentId: conflict.sourceStudentNumber,
+                        realName: conflict.sourceRealName,
+                        groupIds: [],
+                        boundUserId: uid,
+                        boundAt: now,
+                        enrollmentYear: deriveEnrollmentYear(conflict.sourceStudentNumber),
+                        createdAt: now,
+                        createdBy: input.actorUid,
+                        sourceBinding,
+                    };
+                    await studentsColl.insertOne(record);
+                    createdNewRecord = true;
+                    writtenRecord = record;
+                    prevUserSnapshot = await writeBoundUserProfileWithSnapshot(record, uid);
+                } else {
+                    await withStudentWrites([record._id], async () => {
+                        await assertConflictOpen();
+                        const fresh = await studentsColl.findOne({
+                            _id: record!._id,
+                            domainId: input.domainId,
+                            $or: [{ boundUserId: null }, { boundUserId: uid }],
+                        });
+                        if (!fresh) {
+                            throw new ValidationError('conflictId', null, localizedErrorText`该学生记录已被其他账号绑定`);
+                        }
+                        prevRecordSnapshot = {
+                            realName: fresh.realName,
+                            boundUserId: fresh.boundUserId,
+                            boundAt: fresh.boundAt,
+                            sourceBinding: fresh.sourceBinding,
+                        };
+                        const updatedRec = await studentsColl.findOneAndUpdate(
+                            {
+                                _id: record!._id,
+                                domainId: input.domainId,
+                                $or: [{ boundUserId: null }, { boundUserId: uid }],
+                            },
+                            {
+                                $set: {
+                                    realName: conflict.sourceRealName,
+                                    boundUserId: uid,
+                                    boundAt: now,
+                                    sourceBinding,
+                                },
+                            },
+                            { returnDocument: 'after' },
+                        );
+                        if (!updatedRec) {
+                            throw new ValidationError('conflictId', null, localizedErrorText`该学生记录已被其他账号绑定`);
+                        }
+                        writtenRecord = updatedRec;
+                        prevUserSnapshot = await writeBoundUserProfileWithSnapshot(updatedRec, uid);
+                    });
+                }
+
+                const updated = await classSigninConflictsColl.findOneAndUpdate(
+                    { _id: conflict._id, domainId: input.domainId, status: 'open' },
+                    {
+                        $set: {
+                            status: 'resolved',
+                            resolvedAction: `bind_uid:${uid}`,
+                            resolvedBy: input.actorUid,
+                            resolvedAt: now,
+                            updatedAt: now,
+                        },
+                    },
+                    { returnDocument: 'after' },
+                );
+                if (!updated) {
+                    if (createdNewRecord && writtenRecord) {
+                        await studentsColl.deleteOne({
+                            _id: writtenRecord._id,
+                            domainId: input.domainId,
+                            boundUserId: uid,
+                            boundAt: now,
+                            'sourceBinding.syncedAt': now,
+                        });
+                        await revertUserMirrorSnapshot(writtenRecord, uid, prevUserSnapshot);
+                    } else if (prevRecordSnapshot && writtenRecord) {
+                        const snap = prevRecordSnapshot as {
+                            realName: string;
+                            boundUserId: number | null;
+                            boundAt: Date | null;
+                            sourceBinding?: StudentSourceBinding;
+                        };
+                        await withStudentWrites([writtenRecord._id], async () => {
+                            await studentsColl.updateOne(
+                                {
+                                    _id: writtenRecord!._id,
+                                    domainId: input.domainId,
+                                    boundUserId: uid,
+                                    boundAt: now,
+                                    'sourceBinding.syncedAt': now,
+                                },
+                                snap.sourceBinding
+                                    ? {
+                                          $set: {
+                                              realName: snap.realName,
+                                              boundUserId: snap.boundUserId,
+                                              boundAt: snap.boundAt,
+                                              sourceBinding: snap.sourceBinding,
+                                          },
+                                      }
+                                    : {
+                                          $set: {
+                                              realName: snap.realName,
+                                              boundUserId: snap.boundUserId,
+                                              boundAt: snap.boundAt,
+                                          },
+                                          $unset: { sourceBinding: '' } as any,
+                                      },
+                            );
+                            await revertUserMirrorSnapshot(writtenRecord!, uid, prevUserSnapshot);
+                        });
+                    }
+                    throw new ValidationError('conflictId', null, localizedErrorText`冲突状态已变更`);
+                }
+                await classSigninMirrorsColl.updateOne(
+                    { _id: mirrorId },
+                    {
+                        $set: {
+                            projectionStatus: 'applied',
+                            projectionError: null,
+                            projectedAt: now,
+                            suppressedRevision: null,
+                            suppressedAction: null,
+                        },
+                    },
+                );
+                return updated;
+            }
+
+            if (input.action === 'accept_classsignin') {
+                if (
+                    conflict.kind === 'invalid_student_fields' ||
+                    !isValidStudentId(normalizeStudentId(conflict.sourceStudentNumber)) ||
+                    !isValidRealName(normalizeRealName(conflict.sourceRealName))
+                ) {
+                    throw new ValidationError('action', null, localizedErrorText`学号或姓名不符合 OJ 校验规则，无法采用签到资料`);
+                }
+                const record = conflict.existingStudentRecordId
+                    ? await studentsColl.findOne({ _id: conflict.existingStudentRecordId, domainId: input.domainId })
+                    : await studentsColl.findOne({
+                          domainId: input.domainId,
+                          schoolId: conflict.localSchoolId,
+                          studentId: conflict.sourceStudentNumber,
+                      });
+                if (!record) {
+                    throw new ValidationError('conflictId', null, localizedErrorText`未找到对应的本地学生记录`);
+                }
+                if (record.sourceBinding?.sourceStudentId && record.sourceBinding.sourceStudentId !== conflict.sourceStudentId) {
+                    throw new ValidationError('conflictId', null, localizedErrorText`目标本地学生记录已绑定另一签到学生`);
+                }
+                if (record.studentId !== conflict.sourceStudentNumber || !record.schoolId.equals(conflict.localSchoolId)) {
+                    const collider = await studentsColl.findOne({
+                        domainId: input.domainId,
+                        schoolId: conflict.localSchoolId,
+                        studentId: conflict.sourceStudentNumber,
+                        _id: { $ne: record._id },
+                    });
+                    if (collider) {
+                        throw new ValidationError('conflictId', null, localizedErrorText`目标学号仍被同校其他学生记录占用`);
+                    }
+                }
+                let prevRecordSnapshot: {
+                    schoolId: ObjectId;
+                    studentId: string;
+                    realName: string;
+                    enrollmentYear: number | null;
+                    sourceBinding?: StudentSourceBinding;
+                } | null = null;
+                let writtenRecord: StudentRecord | null = null;
+                let prevUserSnapshot: UserMirrorSnapshot | null = null;
+                let restoredOldSchoolId: ObjectId | undefined;
+                await withStudentWrites([record._id], async () => {
+                    await assertConflictOpen();
+                    const fresh = await studentsColl.findOne({ _id: record._id, domainId: input.domainId });
+                    if (!fresh) {
+                        throw new ValidationError('conflictId', null, localizedErrorText`未找到对应的本地学生记录`);
+                    }
+                    restoredOldSchoolId = fresh.schoolId;
+                    prevRecordSnapshot = {
+                        schoolId: fresh.schoolId,
+                        studentId: fresh.studentId,
+                        realName: fresh.realName,
+                        enrollmentYear: fresh.enrollmentYear,
+                        sourceBinding: fresh.sourceBinding,
+                    };
+                    const updatedRec = await studentsColl.findOneAndUpdate(
+                        { _id: record._id, domainId: input.domainId },
+                        {
+                            $set: {
+                                schoolId: conflict.localSchoolId,
+                                studentId: conflict.sourceStudentNumber,
+                                realName: conflict.sourceRealName,
+                                enrollmentYear: deriveEnrollmentYear(conflict.sourceStudentNumber),
+                                sourceBinding,
+                            },
+                        },
+                        { returnDocument: 'after' },
+                    );
+                    if (updatedRec) {
+                        writtenRecord = updatedRec;
+                        if (updatedRec.boundUserId !== null) {
+                            prevUserSnapshot = await writeBoundUserProfileWithSnapshot(updatedRec, updatedRec.boundUserId, restoredOldSchoolId);
+                        }
+                    }
+                });
+                const updated = await classSigninConflictsColl.findOneAndUpdate(
+                    { _id: conflict._id, domainId: input.domainId, status: 'open' },
+                    {
+                        $set: {
+                            status: 'resolved',
+                            resolvedAction: 'accept_classsignin',
+                            resolvedBy: input.actorUid,
+                            resolvedAt: now,
+                            updatedAt: now,
+                        },
+                    },
+                    { returnDocument: 'after' },
+                );
+                if (!updated) {
+                    if (prevRecordSnapshot && writtenRecord) {
+                        const snap = prevRecordSnapshot as {
+                            schoolId: ObjectId;
+                            studentId: string;
+                            realName: string;
+                            enrollmentYear: number | null;
+                            sourceBinding?: StudentSourceBinding;
+                        };
+                        await withStudentWrites([record._id], async () => {
+                            await studentsColl.updateOne(
+                                { _id: record._id, domainId: input.domainId, 'sourceBinding.syncedAt': now },
+                                snap.sourceBinding
+                                    ? {
+                                          $set: {
+                                              schoolId: snap.schoolId,
+                                              studentId: snap.studentId,
+                                              realName: snap.realName,
+                                              enrollmentYear: snap.enrollmentYear,
+                                              sourceBinding: snap.sourceBinding,
+                                          },
+                                      }
+                                    : {
+                                          $set: {
+                                              schoolId: snap.schoolId,
+                                              studentId: snap.studentId,
+                                              realName: snap.realName,
+                                              enrollmentYear: snap.enrollmentYear,
+                                          },
+                                          $unset: { sourceBinding: '' } as any,
+                                      },
+                            );
+                            if (writtenRecord!.boundUserId !== null) {
+                                await revertUserMirrorSnapshot(
+                                    writtenRecord!,
+                                    writtenRecord!.boundUserId,
+                                    prevUserSnapshot,
+                                    restoredOldSchoolId,
+                                );
+                            }
+                        });
+                    }
+                    throw new ValidationError('conflictId', null, localizedErrorText`冲突状态已变更`);
+                }
+                await classSigninMirrorsColl.updateOne(
+                    { _id: mirrorId },
+                    {
+                        $set: {
+                            projectionStatus: 'applied',
+                            projectionError: null,
+                            projectedAt: now,
+                            suppressedRevision: null,
+                            suppressedAction: null,
+                        },
+                    },
+                );
+                return updated;
+            }
+
+            throw new ValidationError('action', null, localizedErrorText`无效的冲突处理动作`);
+        },
+    );
 }

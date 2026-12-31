@@ -848,6 +848,10 @@ function homeworkFormalEnd(tdoc: Tdoc): Date | null {
     return legacyDeadline ? formalSetEnd(legacyDeadline.late, tdoc.endAt) : tdoc.endAt;
 }
 
+function isHomeworkFormallyDone(tdoc: Tdoc, now = new Date(), formalEndAt = homeworkFormalEnd(tdoc)): boolean {
+    return formalEndAt !== null ? now.getTime() >= formalEndAt.getTime() : contest.isDone(tdoc);
+}
+
 async function attachHomeworkWorkspace(
     handler: HomeworkWorkspaceHost & Pick<Handler, 'domain' | 'session' | 'user'>,
     authoritativeDomainId: string,
@@ -866,7 +870,7 @@ async function attachHomeworkWorkspace(
     const setConfig = storedSetConfigOrNull(handler.tdoc);
     const configured = setConfig !== null;
     const formalEndAt = homeworkFormalEnd(handler.tdoc);
-    const isHomeworkDone = formalEndAt !== null ? now.getTime() >= formalEndAt.getTime() : contest.isDone(handler.tdoc);
+    const isHomeworkDone = isHomeworkFormallyDone(handler.tdoc, now, formalEndAt);
     const afterDeadline = await resolveContestAfterDeadline(authoritativeDomainId, tid, now, handler.tdoc, {
         latch: !preview,
     });
@@ -1155,7 +1159,7 @@ class HomeworkDetailHandler extends Handler {
             throw new ValidationError('attend', null, localizedErrorText`你是本场作业的协作者，不能以正式学生身份报名本场。`);
         }
         this.checkPerm(PERM.PERM_ATTEND_HOMEWORK);
-        if (contest.isDone(this.tdoc)) throw new HomeworkNotLiveError(this.tdoc.docId);
+        if (isHomeworkFormallyDone(this.tdoc)) throw new HomeworkNotLiveError(this.tdoc.docId);
         await contest.attend(authoritativeDomainId, this.tdoc.docId, this.user._id);
         this.back();
     }
@@ -1166,7 +1170,7 @@ class HomeworkDetailHandler extends Handler {
             throw new ValidationError('attend', null, localizedErrorText`你是本场作业的协作者，不能以正式学生身份开始作答本场。`);
         }
         this.checkPerm(PERM.PERM_ATTEND_HOMEWORK);
-        if (contest.isNotStarted(this.tdoc) || contest.isDone(this.tdoc)) throw new HomeworkNotLiveError(this.tdoc.docId);
+        if (contest.isNotStarted(this.tdoc) || isHomeworkFormallyDone(this.tdoc)) throw new HomeworkNotLiveError(this.tdoc.docId);
         if (positiveDurationHours(this.tdoc.duration) == null) {
             throw new ValidationError('operation', null, localizedErrorText`这份作业没有个人限时，不需要开始作答`);
         }

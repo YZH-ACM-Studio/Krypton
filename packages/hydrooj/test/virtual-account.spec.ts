@@ -456,8 +456,15 @@ stubModule(requireFromTest.resolve('../src/service/server'), {
             await Promise.resolve();
         }
 
-        url(name: string) {
-            return `/${name}`;
+        url(name: string, ...kwargsList: Record<string, any>[]) {
+            const query = new URLSearchParams();
+            for (const kwargs of kwargsList) {
+                for (const [key, value] of Object.entries((kwargs?.query as Record<string, unknown>) || {})) {
+                    if (value !== undefined) query.set(key, String(value));
+                }
+            }
+            const qs = query.toString();
+            return qs ? `/${name}?${qs}` : `/${name}`;
         }
 
         back(body?: any) {

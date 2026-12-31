@@ -1256,8 +1256,8 @@ function FileRow({ f, onOpen, readOnly = false }: { f: ProblemFileEntry; onOpen?
         className={readOnly ? 'cursor-not-allowed opacity-45' : 'cursor-grab active:cursor-grabbing'}
         aria-label="拖动以分配"
         title="拖动以分配"
-        {...(readOnly ? {} : attributes)}
-        {...(readOnly ? {} : listeners)}
+        {...attributes}
+        {...listeners}
       >
         <GripVertical />
       </Button>
@@ -1498,8 +1498,8 @@ function CaseRow({
           className={readOnly ? 'cursor-not-allowed opacity-45' : 'cursor-grab active:cursor-grabbing'}
           aria-label="拖动用例"
           title="拖动用例"
-          {...(readOnly ? {} : attributes)}
-          {...(readOnly ? {} : listeners)}
+          {...attributes}
+          {...listeners}
         >
           <GripVertical />
         </Button>

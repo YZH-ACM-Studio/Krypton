@@ -461,6 +461,22 @@ describe('Req 2 exam-mode selector, select APIs, exclusive removal, and multi-co
             if (request === '../model/teach-collaborator') {
                 return {
                     TEACH_COLLAB_DOC_TYPE_CONTEST: 30 as const,
+                    teachCollaboratorDocTypeFor: () => 30 as const,
+                    getForUser: async (domainId: string, docType: number, docId: ObjectId, uid: number) => {
+                        expect(domainId).to.be.a('string');
+                        expect(docType).to.equal(30);
+                        return state.activeCollaboratorTids.has(docId.toHexString())
+                            ? {
+                                  domainId,
+                                  docType,
+                                  docId,
+                                  uid,
+                                  active: true,
+                                  preset: 'viewer' as const,
+                                  capabilities: ['view_set'],
+                              }
+                            : null;
+                    },
                     listActiveForUserAndContainers: async (
                         domainId: string,
                         docType: number,

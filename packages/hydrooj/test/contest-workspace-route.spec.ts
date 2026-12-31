@@ -149,6 +149,7 @@ interface DetailHandler {
     url: UrlFn;
     __prepare: (domainId: string, tid: ObjectId) => Promise<void>;
     get: (domainId: string, tid: ObjectId) => Promise<void>;
+    after?: (domainId: string, tid: ObjectId) => Promise<void>;
 }
 
 interface PaperHandler {
@@ -600,6 +601,9 @@ const recordStub = {
         find(query: { setRoundId?: ObjectId }) {
             return emptyCursor(query.setRoundId ? storedRecords : []);
         },
+        aggregate() {
+            return emptyCursor();
+        },
     },
     async getList() { return {}; },
 };
@@ -860,12 +864,15 @@ const paperPassthrough = new Set([
 ]);
 
 const examEntryCalls: Array<{ domainId: string; tid: ObjectId; uid: number }> = [];
+const afterDeadlineLatches: Array<boolean | undefined> = [];
+let collaboratorDoc: { uid: number; role: string; preset?: string; capabilities: string[]; active: boolean } | null = null;
 let participantControlOverride: Record<string, unknown> | null = null;
 const examControlStub = {
     async assertParticipantCanOpenRound() { return undefined; },
     async assertParticipantCanWrite() { return undefined; },
     async hasActiveExtendedRoundForUser() { return false; },
-    async resolveContestAfterDeadlineState(_domainId: string, _tid: ObjectId, now = new Date(), preloadedTdoc?: ContestDoc) {
+    async resolveContestAfterDeadlineState(_domainId: string, _tid: ObjectId, now = new Date(), preloadedTdoc?: ContestDoc, options?: { latch?: boolean }) {
+        afterDeadlineLatches.push(options?.latch);
         const endAt = preloadedTdoc?.endAt instanceof Date ? preloadedTdoc.endAt : now;
         const bufferEndAt = contestBufferEndAt(endAt, {
             entryMode: preloadedTdoc?.entryMode === 'client_required' ? 'client_required' : 'open',
@@ -1003,6 +1010,18 @@ const cacheBefore = new Set(Object.keys(requireFromTest.cache));
 const vigilSessions = { async deleteClientSessionByVigilSessionId() { return 1; } };
 Module._load = function load(request: string, parent: NodeModule | null | undefined, isMain: boolean) {
     if (request === '../model/exam-readiness') return originalLoad.call(this, request, parent, isMain);
+    if (parent?.filename.endsWith('/lib/teach-permissions.ts') && request === '../model/teach-collaborator') {
+        return {
+            __esModule: true,
+            TEACH_COLLAB_DOC_TYPE_CONTEST: 'contest',
+            TEACH_COLLAB_DOC_TYPE_TRAINING: 'training',
+            teachCollaboratorDocTypeFor: (type: string) => (type === 'training' ? 'training' : 'contest'),
+            getForUser: async (_domainId: string, _docType: string, _docId: ObjectId, uid: number) =>
+                collaboratorDoc && collaboratorDoc.uid === uid ? collaboratorDoc : null,
+            isActiveCollaborator: async (_domainId: string, _docType: string, _docId: ObjectId, uid: number) =>
+                Boolean(collaboratorDoc && collaboratorDoc.uid === uid),
+        };
+    }
     if (parent?.filename.endsWith('/lib/teach-paper-statement.ts')) {
         if (request === '../model/system') return { default: { get: () => 'https://school.example' } };
         if (request === '../model/domain') return { default: { get: async () => ({ host: ['course.example'] }) } };
@@ -1404,6 +1423,8 @@ beforeEach(() => {
     savedCode = null;
     codeInserts = 0;
     examEntryCalls.length = 0;
+    afterDeadlineLatches.length = 0;
+    collaboratorDoc = null;
     participantControlOverride = null;
     bindVigil();
 });
@@ -3592,5 +3613,67 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         (submit as unknown as { authoritativeDomainId: () => string }).authoritativeDomainId = () => 'cs101';
         await (submit as unknown as { _prepare: (d: string, pid: number, tid: ObjectId) => Promise<void> })._prepare('cs101', PROBLEM_PID, tid);
         expect(submit.response.redirect).to.equal(`/d/cs101/exam-mode/${tid.toHexString()}`);
+    });
+
+    it('lets active viewer/verifier collaborators open legacy ContestProblemListHandler without latching and loads hidden problems (#CR-O2-3)', async () => {
+        const hiddenPid = PROBLEM_PID + 1;
+        problemDocs.set(hiddenPid, { ...statementProblem(), docId: hiddenPid, pid: hiddenPid, title: 'Hidden contest prob', hidden: true });
+        const collabUid = CLIENT_UID + 50;
+        collaboratorDoc = { uid: collabUid, role: 'collaborator', preset: 'viewer', capabilities: ['view_set'], active: true };
+        const collabUser = makeUser(collabUid, [PERM.PERM_VIEW_CONTEST]);
+
+        for (const phase of [
+            { beginAt: at(HOUR), endAt: at(2 * HOUR), allowPostContestView: true },
+            { ...runningWindow(), allowPostContestView: true },
+            { beginAt: at(-2 * HOUR), endAt: at(-HOUR), allowPostContestView: false },
+        ]) {
+            afterDeadlineLatches.length = 0;
+            const tid = new ObjectId();
+            const doc = makeContest({ docId: tid, rule: 'acm', pids: [PROBLEM_PID, hiddenPid], ...phase });
+            const list = bindContestHandler(contestModule.ContestProblemListHandler, collabUser, doc, null);
+            await list.__prepare(DOMAIN, tid);
+            expect(afterDeadlineLatches, '__prepare never latches afterDeadline').to.deep.equal([false]);
+            afterDeadlineLatches.length = 0;
+            await list.get(DOMAIN, tid);
+            expect(afterDeadlineLatches, 'collaborator never latches afterDeadline in ContestProblemListHandler.get').to.deep.equal([false]);
+            expect(list.response.body.visiblePids).to.deep.equal([PROBLEM_PID, hiddenPid]);
+            expect(list.response.body.pdict).to.have.property(String(hiddenPid));
+            await list.after!(DOMAIN, tid);
+            const nav = list.response.body.overrideNav as Array<{ name: string; checker: () => boolean }> | undefined;
+            const listItem = nav?.find((item) => item.name === 'contest_problemlist');
+            expect(listItem?.checker(), 'overrideNav contest_problemlist visible to collaborator').to.equal(true);
+        }
+    });
+
+    it('lets active viewer collaborators and PRIV_EDIT_SYSTEM admins open ExamModeProblemListHandler and ExamModeAnnouncementsHandler without bouncing (#CR-O2-3)', async () => {
+        const hiddenPid = PROBLEM_PID + 1;
+        problemDocs.set(hiddenPid, { ...statementProblem(), docId: hiddenPid, pid: hiddenPid, title: 'Hidden exam prob', hidden: true });
+        const collabUid = CLIENT_UID + 51;
+        const sysAdminUid = CLIENT_UID + 52;
+        collaboratorDoc = { uid: collabUid, role: 'collaborator', preset: 'viewer', capabilities: ['view_set'], active: true };
+        const collabUser = makeUser(collabUid, [PERM.PERM_VIEW_CONTEST]);
+        const sysAdminWithoutEditContest = {
+            ...makeUser(sysAdminUid, [PERM.PERM_VIEW_CONTEST]),
+            hasPriv: (p: number) => p === PRIV.PRIV_EDIT_SYSTEM,
+        };
+
+        for (const actor of [collabUser, sysAdminWithoutEditContest]) {
+            for (const phase of [
+                { beginAt: at(HOUR), endAt: at(2 * HOUR) },
+                runningWindow(),
+            ]) {
+                const tid = new ObjectId();
+                const doc = makeContest({ docId: tid, rule: 'acm', entryMode: 'open', pids: [PROBLEM_PID, hiddenPid], ...phase });
+                for (const routeName of ['exam_mode_problems', 'exam_mode_announcements'] as const) {
+                    const handler = bindPaperRoute(routeName, actor, doc, null);
+                    await (handler as unknown as { __prepare: (d: string, id: ObjectId) => Promise<void> }).__prepare(DOMAIN, tid);
+                    await handler.get(DOMAIN, tid);
+                    expect(handler.response.redirect, `${routeName} must not bounce preview actor`).to.equal(undefined);
+                    expect(handler.response.body.visiblePids).to.deep.equal([PROBLEM_PID, hiddenPid]);
+                    expect(handler.response.body.pdict).to.have.property(String(hiddenPid));
+                    expect(handler.response.body.examMode).to.be.an('object');
+                }
+            }
+        }
     });
 });

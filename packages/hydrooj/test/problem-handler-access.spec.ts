@@ -13,6 +13,7 @@ import { after as afterAll, before as beforeAll, beforeEach, describe, it } from
 import type { TokenDoc } from '../src/interface';
 import { selectPracticeIssueTargets, type PracticeIssueIdentity } from '../src/lib/practice-issue-targets';
 import { getParticipationMode } from '../src/model/contest-participation';
+import { managedProblemPatchCapability } from '../src/model/managed-problem-patch';
 
 const Module = require('module');
 (global as any).Hydro ||= { model: {}, module: { hash: {} }, ui: {} };
@@ -7433,6 +7434,131 @@ describe('W1-07 Problem API, handler sanitization, rewrite, structured edit, man
             problemStub.canEditProblemContent = origCanEditContent;
             problemStub.canEditProblemTags = origCanEditTags;
             problemStub.canEditProblemMetadata = origCanEditMetadata;
+        }
+    });
+
+    it('CR-O1-02: reloads full managedAuthoring so isProgrammingMetadataOnly edits preserve pendingTrainingPlacement', async () => {
+        const origCanEditContent = problemStub.canEditProblemContent;
+        const origCanEditTags = problemStub.canEditProblemTags;
+        const origCanEditMetadata = problemStub.canEditProblemMetadata;
+        const origEditAuthorized = problemStub.editAuthorized;
+        problemStub.canEditProblemContent = (user: any, pdoc: any) =>
+            Boolean(user.canEditContent && (pdoc.authoringMode !== 'managed' || pdoc.managedAuthoring));
+        problemStub.canEditProblemTags = (user: any, pdoc: any) =>
+            Boolean(user.canEditTags && (pdoc.authoringMode !== 'managed' || pdoc.managedAuthoring));
+        problemStub.canEditProblemMetadata = (user: any, pdoc: any) =>
+            Boolean(user.canEditMetadata && (pdoc.authoringMode !== 'managed' || pdoc.managedAuthoring));
+
+        try {
+            const pendingTrainingPlacement = {
+                trainingId: 'training-1',
+                chapterId: 3,
+                assignedBy: 1,
+                assignedAt: new Date('2026-01-01T00:00:00.000Z'),
+            };
+            const truncatedWorkspaceDoc = () => ({
+                domainId: 'system',
+                docId: 7,
+                pid: 'P7',
+                owner: 1,
+                hidden: true,
+                title: '待审核 · Working title',
+                content: 'statement',
+                config: '',
+                data: [],
+                additional_file: [],
+                tag: [],
+                problemKind: 'programming',
+                authoringMode: 'managed',
+                structureRevision: 2,
+                managedAuthoring: {
+                    metadataStatus: 'draft' as const,
+                    workingTitle: 'Working title',
+                    selectedMindmapNodeIds: ['node-1'],
+                },
+            });
+            const fullDbDoc = () => ({
+                ...truncatedWorkspaceDoc(),
+                managedAuthoring: {
+                    ...truncatedWorkspaceDoc().managedAuthoring,
+                    pendingTrainingPlacement,
+                },
+            });
+
+            problemStub.editAuthorized = async (...args: any[]) => {
+                const patch = (args[2] || {}) as Record<string, any>;
+                const guard = managedProblemPatchCapability(fullDbDoc() as any, patch, {});
+                expect(guard.immutableFields, `immutable managed fields: ${guard.immutableFields.join(', ')}`).to.deep.equal([]);
+                expect(guard.capability).to.equal('metadata');
+                return origEditAuthorized.apply(problemStub, args);
+            };
+
+            // 1. Metadata-capable collaborator updates working title under isProgrammingMetadataOnly
+            const metaHandler = makeHandler(ProblemEditHandler, {
+                _id: 77,
+                canEditMetadata: true,
+                canEditTags: true,
+                canEditContent: false,
+                canEditData: false,
+            });
+            getResults = [fullDbDoc()];
+            await metaHandler._prepare('system', 7);
+            maintainableResults = [truncatedWorkspaceDoc(), fullDbDoc()];
+            await metaHandler.prepare();
+            expect(metaHandler.canEditLoadedProblem).to.equal(false);
+            expect(metaHandler.pdoc.managedAuthoring.pendingTrainingPlacement).to.equal(undefined);
+
+            metaHandler.request.body = { title: 'Updated working title', expectedStructureRevision: '2' };
+            await metaHandler.post('forged', 'P7', 'Updated working title', undefined, undefined, false, [], undefined, [], undefined, undefined, 2);
+
+            expect(calls.getCapabilityAuthorized).to.have.lengthOf(2);
+            expect(calls.getCapabilityAuthorized[1]).to.deep.equal(['system', 7, metaHandler.user, 'metadata', ['managedAuthoring'], false]);
+            expect(calls.edit[0][2]).to.deep.equal({
+                title: '待审核 · Updated working title',
+                managedAuthoring: {
+                    metadataStatus: 'draft',
+                    workingTitle: 'Updated working title',
+                    selectedMindmapNodeIds: ['node-1'],
+                    pendingTrainingPlacement,
+                },
+            });
+            expect(calls.edit[0][5]).to.deep.equal({ expectedStructureRevision: 2 });
+            expect(metaHandler.response.body).to.deep.equal({ ok: true, pid: 'P7', problemKind: 'programming' });
+
+            // 2. Tag-only collaborator updates knowledgeNodeIds under isProgrammingMetadataOnly
+            calls.edit.length = 0;
+            calls.getCapabilityAuthorized.length = 0;
+            const tagHandler = makeHandler(ProblemEditHandler, {
+                _id: 78,
+                canEditTags: true,
+                canEditMetadata: false,
+                canEditContent: false,
+                canEditData: false,
+            });
+            getResults = [fullDbDoc()];
+            await tagHandler._prepare('system', 7);
+            maintainableResults = [truncatedWorkspaceDoc(), fullDbDoc()];
+            await tagHandler.prepare();
+
+            tagHandler.request.body = { knowledgeNodeIds: 'node-2', expectedStructureRevision: '2' };
+            await tagHandler.post('forged', 'P7', undefined, undefined, undefined, false, [], undefined, ['node-2'], undefined, undefined, 2);
+
+            expect(calls.getCapabilityAuthorized).to.have.lengthOf(2);
+            expect(calls.getCapabilityAuthorized[1]).to.deep.equal(['system', 7, tagHandler.user, 'tag', ['managedAuthoring'], false]);
+            expect(calls.edit[0][2]).to.deep.equal({
+                managedAuthoring: {
+                    metadataStatus: 'draft',
+                    workingTitle: 'Working title',
+                    selectedMindmapNodeIds: ['node-2'],
+                    pendingTrainingPlacement,
+                },
+            });
+            expect(tagHandler.response.body).to.deep.equal({ ok: true, pid: 'P7', problemKind: 'programming' });
+        } finally {
+            problemStub.canEditProblemContent = origCanEditContent;
+            problemStub.canEditProblemTags = origCanEditTags;
+            problemStub.canEditProblemMetadata = origCanEditMetadata;
+            problemStub.editAuthorized = origEditAuthorized;
         }
     });
 

@@ -77,6 +77,9 @@ interface HomeworkDoc extends ClockDoc {
     participantGroupIds: ObjectId[];
     score?: Record<string, number>;
     setConfig?: SetConfig;
+    entryMode?: string;
+    allowPostContestView?: boolean;
+    legacyDeadline?: { revision: number; late: import('@hydrooj/common').SetLatePolicy };
     _code?: string;
 }
 
@@ -420,6 +423,7 @@ const contestStub = {
 
 const homeworkPath = require.resolve('../src/handler/homework.ts');
 const isolatedHelpers = new Set([
+    '../src/lib/contest-correction.ts',
     '../src/lib/issued-workspace.ts',
     '../src/lib/legacy-paper-start.ts',
     '../src/lib/set-student-state.ts', '../src/lib/set-publish-facts.ts',
@@ -482,6 +486,10 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
             },
             async hasActiveExtendedRoundForUser() {
                 return false;
+            },
+            async resolveContestAfterDeadlineState(_domainId: string, _tid: ObjectId, now = new Date(), preloadedTdoc?: HomeworkDoc) {
+                const endAt = preloadedTdoc?.endAt instanceof Date ? preloadedTdoc.endAt : now;
+                return { open: now.getTime() >= endAt.getTime(), bufferEndAt: endAt, blockingCount: 0, latestBlockingDeadline: null };
             },
             async latchContestFeedbackBeforeSettingsChange() {
                 return undefined;
@@ -1062,5 +1070,74 @@ describe('homework workspace route', { concurrency: false }, () => {
         const workspace = workspaceOf(page.body);
         expect(workspace?.mode, 'preview mode').to.equal('preview');
         expect(workspace?.urls?.manage, 'manage url').to.equal(`/teach/homework/${homeworkId.toHexString()}`);
+    });
+
+    it('closes workspaceProblems and locks view_closed when formalSetEnd < now < endAt for configured and legacy homework (#CR-O2-1)', async () => {
+        const scheduledEnd = at(4 * HOUR);
+        const closedLatePolicy = {
+            enabled: false as const,
+            history: [
+                {
+                    until: at(-10 * 60 * 1000),
+                    endAt: scheduledEnd,
+                    revision: 1,
+                    terms: { enabled: true as const, onTimeAt: at(-30 * 60 * 1000), rules: { 1: 0.8 } },
+                },
+            ],
+        };
+        const config: SetConfig = {
+            ...createDraftConfig('homework'),
+            publication: 'published',
+            settings: {
+                ...createDraftConfig('homework').settings,
+                late: closedLatePolicy,
+            },
+        };
+        currentHomework = openHomework({
+            beginAt: at(-2 * HOUR),
+            endAt: scheduledEnd,
+            pids: [OBJECTIVE_PID],
+            entryMode: 'client_required',
+            allowPostContestView: false,
+            setConfig: config,
+        });
+        status = { attend: 1, startAt: at(-90 * 60 * 1000), journal: [] };
+        storedRounds = [{
+            _id: new ObjectId(),
+            domainId: DOMAIN,
+            tid: homeworkId,
+            participantKey: `u:${STUDENT_UID}`,
+            roundNo: 1,
+            state: 'closed',
+            startedAt: at(-90 * 60 * 1000),
+            closedAt: at(-15 * 60 * 1000),
+            paperPids: [OBJECTIVE_PID],
+            total: 0,
+            passed: false,
+            detail: {},
+            scoreRevision: config.revision,
+        }];
+
+        const configuredPage = await readBody(student());
+        const configuredWs = workspaceOf(configuredPage.body);
+        expect(configuredWs?.locked?.reason, 'configured view_closed before raw endAt').to.equal('view_closed');
+        expect(configuredPage.body.workspaceProblems, 'configured statements hidden after formalSetEnd').to.deep.equal({});
+        expect(configuredWs?.action?.canAttend, 'configured canAttend closed after formalSetEnd').to.equal(false);
+
+        currentHomework = openHomework({
+            beginAt: at(-2 * HOUR),
+            endAt: scheduledEnd,
+            pids: [OBJECTIVE_PID],
+            entryMode: 'client_required',
+            allowPostContestView: false,
+            legacyDeadline: { revision: 1, late: closedLatePolicy },
+        });
+        status = { attend: 1, startAt: at(-90 * 60 * 1000), journal: [] };
+        storedRounds = [];
+
+        const legacyPage = await readBody(student());
+        const legacyWs = workspaceOf(legacyPage.body);
+        expect(legacyWs?.locked?.reason, 'legacy view_closed before raw endAt').to.equal('view_closed');
+        expect(legacyPage.body.workspaceProblems, 'legacy statements hidden after formalSetEnd').to.deep.equal({});
     });
 });

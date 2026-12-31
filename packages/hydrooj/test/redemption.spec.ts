@@ -115,7 +115,18 @@ function actor(overrides: Record<string, unknown> = {}) {
     };
 }
 
-function memory<T extends { _id: ObjectId }>(rows: T[]) {
+function cloneDoc<V>(value: V): V {
+    if (value === null || value === undefined || typeof value !== 'object') return value;
+    if (value instanceof Date) return new Date(value.getTime()) as V;
+    if (value instanceof ObjectId || (value as any)._bsontype === 'ObjectId') return new ObjectId(String(value)) as V;
+    if (Array.isArray(value)) return value.map((item) => cloneDoc(item)) as V;
+    const copy: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) copy[k] = cloneDoc(v);
+    return copy as V;
+}
+
+function memory<T extends { _id: ObjectId }>(rows: T[], cloneReads = false) {
+    const out = <V>(value: V): V => (cloneReads ? cloneDoc(value) : value);
     return {
         async createIndex() {
             return 'ok';
@@ -123,12 +134,13 @@ function memory<T extends { _id: ObjectId }>(rows: T[]) {
         find(filter: any = {}) {
             return {
                 async toArray() {
-                    return rows.filter((row) => match(row, filter));
+                    return rows.filter((row) => match(row, filter)).map((row) => out(row));
                 },
             };
         },
         async findOne(filter: any) {
-            return rows.find((row) => match(row, filter)) || null;
+            const hit = rows.find((row) => match(row, filter)) || null;
+            return out(hit);
         },
         async insertOne(doc: T) {
             if (rows.some((row) => String(row._id) === String(doc._id))) {
@@ -216,12 +228,12 @@ function match(row: any, filter: any) {
     return true;
 }
 
-function harness() {
+function harness(cloneReads = false) {
     granted.length = 0;
     enrollments = 0;
-    const batches = memory([]) as any;
-    const codes = memory([]) as any;
-    const redemptions = memory([]) as any;
+    const batches = memory([], cloneReads) as any;
+    const codes = memory([], cloneReads) as any;
+    const redemptions = memory([], cloneReads) as any;
     return {
         batches,
         codes,
@@ -335,6 +347,45 @@ describe('P3.6 redemption codes', () => {
                 expiresAt: new Date('2026-01-01T00:00:00Z'),
             }),
         );
+    });
+
+    it('serializes concurrent frozen batch edits so monotonic expiresAt and maxUses cannot be downgraded (CR-O5-2)', async () => {
+        // Clone read results like real MongoDB so concurrent snapshots do not share mutable JS references.
+        const redemption = harness(true).redemption;
+        const created = await redemption.createBatch({
+            domainId,
+            user: actor(),
+            targetKind: 'problem_set',
+            targetId: setId,
+            kind: 'limited',
+            maxUses: 10,
+            expiresAt: new Date('2027-01-01T00:00:00Z'),
+            manualCodes: ['FrozenRace9'],
+        });
+        await redemption.redeem({ domainId, uid, user: actor(), code: 'FrozenRace9' });
+
+        const [firstEdit, secondEdit] = await Promise.allSettled([
+            redemption.editBatch({
+                domainId,
+                user: actor(),
+                batchId: created.batch._id,
+                maxUses: 20,
+                expiresAt: new Date('2027-12-31T00:00:00Z'),
+            }),
+            redemption.editBatch({
+                domainId,
+                user: actor(),
+                batchId: created.batch._id,
+                maxUses: 15,
+                expiresAt: new Date('2027-06-01T00:00:00Z'),
+            }),
+        ]);
+
+        expect(firstEdit.status).to.equal('fulfilled');
+        expect(secondEdit.status).to.equal('rejected');
+        const current = await redemption.getBatch(domainId, actor(), created.batch._id);
+        expect(current.codes[0].maxUses).to.equal(20);
+        expect(current.codes[0].expiresAt?.toISOString()).to.equal('2027-12-31T00:00:00.000Z');
     });
 
     it('does not grant an edited target after quota is claimed', async () => {

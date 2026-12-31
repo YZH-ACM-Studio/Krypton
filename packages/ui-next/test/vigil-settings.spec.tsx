@@ -188,7 +188,7 @@ it('requests effective values for the selected sitting and rejects a different m
   expect(screen.queryByText('本机当前配置')).toBeNull();
 });
 
-it('disables resume with inline reason when paused rollout has failed/verifying machines or no pending machines', async () => {
+it('keeps resume enabled when paused rollout has no blocking states (even with 0 pending), while failed/unknown/verifying still block', async () => {
   const pausedWithFailure = {
     operationId: 'video',
     state: 'paused',
@@ -215,12 +215,14 @@ it('disables resume with inline reason when paused rollout has failed/verifying 
       { ...pilot.machines[0], machineId: 'pc2', state: 'verified', restart: [] },
     ],
   } satisfies VigilOperation;
-  setup({ ...view, settingsId: 'video' });
+  const user2 = setup({ ...view, settingsId: 'video' });
   vi.mocked(postJson).mockResolvedValueOnce(pausedAllStaged);
   const second = render(<VigilSettings eventId="exam" />);
-  const resumeBtn2 = await screen.findByRole('button', { name: '继续分批' });
-  expect(resumeBtn2).toBeDisabled();
-  expect(screen.getByText(/没有待下发|无需继续分批/)).toBeInTheDocument();
+  const resumeBtn2 = await screen.findByRole('button', { name: '恢复并完成' });
+  expect(resumeBtn2).toBeEnabled();
+  expect(screen.queryByText(/没有待下发|无需继续分批/)).toBeNull();
+  await user2.click(resumeBtn2);
+  expect(bodies()).toContainEqual(expect.objectContaining({ action: 'resume', operationId: 'video', revision: 3 }));
   second.unmount();
 
   const pausedResumable = {
@@ -234,6 +236,45 @@ it('disables resume with inline reason when paused rollout has failed/verifying 
   vi.mocked(postJson).mockResolvedValueOnce(pausedResumable);
   render(<VigilSettings eventId="exam" />);
   expect(await screen.findByRole('button', { name: '继续分批' })).toBeEnabled();
+});
+
+it('allows resuming all-verified paused rollouts and blocks verifying/unknown states (#CR-O3-01)', async () => {
+  const basePaused = {
+    operationId: 'video',
+    state: 'paused',
+    revision: 5,
+    seats: [],
+    layer: { scope: 'event', values: { 'camera.fps': 12 } },
+    machines: [
+      { ...pilot.machines[0], machineId: 'pc1', state: 'verified', restart: [] },
+      { ...pilot.machines[0], machineId: 'pc2', state: 'verified', restart: [] },
+    ],
+  } satisfies VigilOperation;
+  const user = setup({ ...view, settingsId: 'video' });
+  vi.mocked(postJson).mockResolvedValueOnce(basePaused);
+  const first = render(<VigilSettings eventId="exam" />);
+  const resumeBtn = await screen.findByRole('button', { name: '恢复并完成' });
+  expect(resumeBtn).toBeEnabled();
+  expect(screen.queryByText(/没有待下发|无需继续分批/)).toBeNull();
+  await user.click(resumeBtn);
+  expect(bodies()).toContainEqual(expect.objectContaining({ action: 'resume', operationId: 'video', revision: 5 }));
+  first.unmount();
+
+  for (const blockingState of ['verifying', 'unknown'] as const) {
+    setup({ ...view, settingsId: 'video' });
+    vi.mocked(postJson).mockResolvedValueOnce({
+      ...basePaused,
+      machines: [
+        { ...pilot.machines[0], machineId: 'pc1', state: 'verified', restart: [] },
+        { ...pilot.machines[0], machineId: 'pc2', state: blockingState, restart: [] },
+      ],
+    });
+    const blockedRender = render(<VigilSettings eventId="exam" />);
+    const blockedBtn = await screen.findByRole('button', { name: '恢复并完成' });
+    expect(blockedBtn).toBeDisabled();
+    expect(screen.getByText(/存在失败、待核或仍在核实中的机器/)).toBeInTheDocument();
+    blockedRender.unmount();
+  }
 });
 
 it('caps camera.maxKbps at 1000 for permanent scopes even when view.record is false (#31)', async () => {

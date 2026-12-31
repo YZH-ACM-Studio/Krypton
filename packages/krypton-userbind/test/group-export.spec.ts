@@ -357,6 +357,47 @@ describe('P1.6 createGroupFromBoundUsers', () => {
         expect(deletedId?.equals(failId)).to.equal(true);
         expect(failFixture.state.logs[0].context.operationId).to.equal('op-planned-2');
     });
+
+    it('CR-O4-02: never calls onGroupPopulated when recordSuccess fails and triggers rollback, and never rolls back if onGroupPopulated fails after recordSuccess', async () => {
+        const records = [student(7), student(42)];
+        const failFix = fixture(records);
+        let populatedOnFail = 0;
+        failFix.dependencies.onGroupPopulated = async () => {
+            populatedOnFail += 1;
+        };
+        failFix.dependencies.recordSuccess = async () => {
+            throw new Error('oplog failed');
+        };
+
+        const error = await captureFailure(
+            createGroupFromBoundUsersWithDependencies(domainId, '外推顺序组', 2, targets(7, 42), { taskId: 't-pop-1' }, failFix.dependencies),
+        );
+        expect(error?.code).to.equal(500);
+        expect(failFix.state.deleted).to.equal(true);
+        expect(populatedOnFail).to.equal(0);
+
+        const orderFix = fixture(records);
+        const events: string[] = [];
+        orderFix.dependencies.recordSuccess = async () => {
+            events.push('recordSuccess');
+        };
+        orderFix.dependencies.onGroupPopulated = async () => {
+            events.push('onGroupPopulated');
+            throw new Error('enqueue push unavailable');
+        };
+        const result = await createGroupFromBoundUsersWithDependencies(
+            domainId,
+            '外推不回滚组',
+            2,
+            targets(7, 42),
+            { taskId: 't-pop-2' },
+            orderFix.dependencies,
+        );
+        expect(result.memberCount).to.equal(2);
+        expect(events).to.deep.equal(['recordSuccess', 'onGroupPopulated']);
+        expect(orderFix.state.deleted).to.equal(false);
+        expect(orderFix.state.logs.some((entry) => entry.message.includes('post-create hook failed'))).to.equal(true);
+    });
 });
 
 describe('TASK.2 preflightGroupFromBoundUsers & reconcilePlannedGroupFromBoundUsers', () => {
@@ -542,5 +583,168 @@ describe('TASK.2 preflightGroupFromBoundUsers & reconcilePlannedGroupFromBoundUs
         );
         expect(conflictRes.status).to.equal('conflict_modified');
         expect(touched).to.equal(false);
+    });
+
+    it('CR-O4-01: runs onGroupRepaired after recordSuccess, allows retry #2 with own reconcileOperationId/reconcileRevision to return confirmed_existing, and still rejects subsequent external edits', async () => {
+        const records = [student(7, schoolA), student(42, schoolA)];
+        const plannedId = new ObjectId();
+
+        // 1. If recordSuccess rejects, onGroupRepaired is NOT called and syncRevision stays 1
+        const recFail = fixture(records);
+        recFail.state.group = {
+            _id: plannedId,
+            domainId,
+            schoolId: schoolA,
+            name: '自修组',
+            createdAt: new Date(),
+            createdBy: 2,
+            origin: 'local',
+            syncRevision: 1,
+        };
+        recFail.state.studentMembership.add(records[0]._id.toHexString());
+        let repairCallsOnFail = 0;
+        const failErr = await captureFailure(
+            reconcilePlannedGroupFromBoundUsersWithDependencies(
+                domainId,
+                plannedId,
+                schoolA,
+                '自修组',
+                2,
+                targets(7, 42),
+                { taskId: 't-rep', operationId: 'op-rep-1' },
+                {
+                    ...recFail.dependencies,
+                    getGroup: async () => recFail.state.group,
+                    countTotalStudentMembership: async () => recFail.state.studentMembership.size,
+                    recordSuccess: async () => {
+                        throw new Error('oplog timeout');
+                    },
+                    onGroupRepaired: async () => {
+                        repairCallsOnFail += 1;
+                    },
+                },
+            ),
+        );
+        expect(failErr?.code).to.equal(500);
+        expect(repairCallsOnFail).to.equal(0);
+        expect(recFail.state.group.syncRevision).to.equal(1);
+
+        // 2. Retry #1 repairs membership, commits recordSuccess BEFORE onGroupRepaired bumps syncRevision -> 2 with reconcileOperationId/reconcileRevision
+        const live = fixture(records);
+        live.state.group = {
+            _id: plannedId,
+            domainId,
+            schoolId: schoolA,
+            name: '自修组',
+            createdAt: new Date(),
+            createdBy: 2,
+            origin: 'local',
+            syncRevision: 1,
+        };
+        live.state.studentMembership.add(records[0]._id.toHexString());
+        const sequence: string[] = [];
+        const repairRes = await reconcilePlannedGroupFromBoundUsersWithDependencies(
+            domainId,
+            plannedId,
+            schoolA,
+            '自修组',
+            2,
+            targets(7, 42),
+            { taskId: 't-rep', operationId: 'op-rep-1' },
+            {
+                ...live.dependencies,
+                getGroup: async () => live.state.group,
+                countTotalStudentMembership: async () => live.state.studentMembership.size,
+                recordSuccess: async () => {
+                    sequence.push('recordSuccess');
+                },
+                onGroupRepaired: async (_d, grp, opId) => {
+                    sequence.push(`onGroupRepaired:${opId}`);
+                    const nextRev = (grp.syncRevision ?? 1) + 1;
+                    live.state.group = {
+                        ...grp,
+                        syncRevision: nextRev,
+                        reconcileOperationId: opId,
+                        reconcileRevision: nextRev,
+                    };
+                },
+            },
+        );
+        expect(repairRes.status).to.equal('repaired_existing');
+        expect(sequence).to.deep.equal(['recordSuccess', 'onGroupRepaired:op-rep-1']);
+        expect(live.state.group?.syncRevision).to.equal(2);
+
+        // 3. Retry #2 (e.g. crash before markAssignGroupOpCreated) with same operationId sees own repair revision -> confirmed_existing
+        let retryRepairCalls = 0;
+        const retryRes = await reconcilePlannedGroupFromBoundUsersWithDependencies(
+            domainId,
+            plannedId,
+            schoolA,
+            '自修组',
+            2,
+            targets(7, 42),
+            { taskId: 't-rep', operationId: 'op-rep-1' },
+            {
+                ...live.dependencies,
+                getGroup: async () => live.state.group,
+                countTotalStudentMembership: async () => live.state.studentMembership.size,
+                onGroupRepaired: async () => {
+                    retryRepairCalls += 1;
+                },
+            },
+        );
+        expect(retryRes.status).to.equal('confirmed_existing');
+        expect(retryRepairCalls).to.equal(0);
+
+        // 4. Subsequent external edit bumps syncRevision to 3 (> reconcileRevision 2) -> conflict_modified
+        live.state.group = { ...live.state.group!, syncRevision: 3 };
+        const extConflict = await reconcilePlannedGroupFromBoundUsersWithDependencies(
+            domainId,
+            plannedId,
+            schoolA,
+            '自修组',
+            2,
+            targets(7, 42),
+            { taskId: 't-rep', operationId: 'op-rep-1' },
+            {
+                ...live.dependencies,
+                getGroup: async () => live.state.group,
+                countTotalStudentMembership: async () => live.state.studentMembership.size,
+            },
+        );
+        expect(extConflict.status).to.equal('conflict_modified');
+
+        // 5. Post-commit failure inside onGroupRepaired is logged without failing repaired_existing
+        const hookErrFix = fixture(records);
+        hookErrFix.state.group = {
+            _id: plannedId,
+            domainId,
+            schoolId: schoolA,
+            name: '自修组',
+            createdAt: new Date(),
+            createdBy: 2,
+            origin: 'local',
+            syncRevision: 1,
+        };
+        hookErrFix.state.studentMembership.add(records[0]._id.toHexString());
+        const postHookRes = await reconcilePlannedGroupFromBoundUsersWithDependencies(
+            domainId,
+            plannedId,
+            schoolA,
+            '自修组',
+            2,
+            targets(7, 42),
+            { taskId: 't-rep', operationId: 'op-rep-2' },
+            {
+                ...hookErrFix.dependencies,
+                getGroup: async () => hookErrFix.state.group,
+                countTotalStudentMembership: async () => hookErrFix.state.studentMembership.size,
+                onGroupRepaired: async () => {
+                    throw new Error('bump revision failed');
+                },
+            },
+        );
+        expect(postHookRes.status).to.equal('repaired_existing');
+        expect(hookErrFix.state.logs.some((entry) => entry.message.includes('repair post-hook failed'))).to.equal(true);
     });
 });

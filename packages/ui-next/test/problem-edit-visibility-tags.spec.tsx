@@ -759,6 +759,71 @@ describe('w3-05 authoring capability guards & metadataOnly workflows', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('retains expectedStructureRevision when canEditMetadataOnly updates working title on a managed programming draft (CR-O1-01)', async () => {
+    const user = userEvent.setup();
+    const fetchCalls: Array<{ url: string; body: string }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        fetchCalls.push({ url, body: String(init?.body || '') });
+        return jsonResponse({ ok: true, pid: 'P101', problemKind: 'programming', url: '/p/P101' });
+      }),
+    );
+
+    render(
+      <ToastProvider>
+        <BootstrapProvider
+          bootstrap={makeBootstrap(
+            makePublicNonManagedPageData({
+              pdoc: {
+                domainId: 'system',
+                docId: 101,
+                pid: 'P101',
+                title: '待审核 · 原工作标题',
+                content: '',
+                authoringMode: 'managed',
+                managedAuthoring: {
+                  metadataStatus: 'draft',
+                  workingTitle: '原工作标题',
+                  selectedMindmapNodeIds: ['node-public-1'],
+                },
+                hidden: true,
+                lockHidden: false,
+                problemKind: 'programming',
+                structureRevision: 7,
+              },
+              problemAuthoringCapabilities: {
+                canEditContent: false,
+                canEditData: false,
+                canEditTags: false,
+                canEditDraftMetadata: true,
+                canPublish: false,
+              },
+            }),
+          )}
+        >
+          <ProblemEditPage />
+        </BootstrapProvider>
+      </ToastProvider>,
+    );
+
+    const titleInput = screen.getByLabelText('工作标题');
+    await user.clear(titleInput);
+    await user.type(titleInput, '新工作标题');
+    await user.click(screen.getAllByRole('button', { name: '保存修改' })[0]!);
+
+    await waitFor(() => expect(fetchCalls.some((c) => c.url.endsWith('/p/P101/edit'))).toBe(true));
+
+    const editCall = fetchCalls.find((c) => c.url.endsWith('/p/P101/edit'))!;
+    const params = new URLSearchParams(editCall.body);
+    expect(params.get('title')).toBe('新工作标题');
+    expect(params.get('expectedStructureRevision')).toBe('7');
+    expect(params.has('content')).toBe(false);
+    expect(params.has('hidden')).toBe(false);
+    expect(params.has('lockHidden')).toBe(false);
+  });
+
   it('w3-O-F5 locks non-content/text-only edit_data collaborators and allows edit_data + edit_metadata_tags dual saving', async () => {
     const user = userEvent.setup();
     vi.stubGlobal(

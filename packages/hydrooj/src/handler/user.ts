@@ -243,6 +243,7 @@ async function successfulAuth(this: Handler, udoc: User) {
     this.session.sudoUid = null;
     this.session.scope = PERM.PERM_ALL.toString();
     this.session.oauthBind = null;
+    this.session.oauthRedirect = null;
     this.session.vigilLockoutNotice = null;
     this.session.recreate = true;
     if (udoc._id !== 0) {
@@ -1192,9 +1193,9 @@ class OauthCallbackHandler extends Handler {
         const ids = Array.isArray(r._id) ? r._id : [r._id];
         const existing = await Promise.all(ids.map((id) => this.ctx.oauth.get(args.type, id)));
         const oauthRedirect = this.session.oauthRedirect;
-        delete this.session.oauthRedirect;
+        this.session.oauthRedirect = null;
         if (!signing && this.session.oauthBind === args.type) {
-            delete this.session.oauthBind;
+            this.session.oauthBind = null;
             if (!this.user?._id || !this.user.hasPriv(PRIV.PRIV_USER_PROFILE) || isVirtualAccountDoc(this.user)) {
                 throw new ForbiddenError();
             }

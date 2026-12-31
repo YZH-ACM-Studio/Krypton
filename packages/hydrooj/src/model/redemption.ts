@@ -527,67 +527,67 @@ export class RedemptionService {
         expiresAt?: Date | null;
         maxUses?: number;
     }) {
-        const { batch, codes } = await this.getBatch(input.domainId, input.user, input.batchId);
-        return withBatchGate(String(batch._id), async () => {
-        const frozen = !!batch.firstRedeemedAt;
-        const $set: Partial<RedemptionCodeBatchDoc> = {};
-        if (input.note !== undefined) $set.note = String(input.note);
-        if (!frozen) {
-            if (input.targetKind || input.targetId || input.stageId !== undefined) {
-                const targetKind = input.targetKind || batch.targetKind;
-                const targetId = input.targetId || batch.targetId;
-                const stageId = input.stageId !== undefined
-                    ? input.stageId
-                    : targetKind === 'problem_set_stage'
-                      ? batch.stageId
-                      : ACCESS_ENTITLEMENT_WHOLE_SET_STAGE;
-                const tdoc = await this.resolveTarget(input.domainId, targetKind, targetId, stageId);
-                await assertCanManageTargetOrHide(input.domainId, input.user, tdoc, targetKind);
-                $set.targetKind = targetKind;
-                $set.targetId = targetId;
-                $set.stageId = stageId;
+        return withBatchGate(String(input.batchId), async () => {
+            const { batch, codes } = await this.getBatch(input.domainId, input.user, input.batchId);
+            const frozen = !!batch.firstRedeemedAt;
+            const $set: Partial<RedemptionCodeBatchDoc> = {};
+            if (input.note !== undefined) $set.note = String(input.note);
+            if (!frozen) {
+                if (input.targetKind || input.targetId || input.stageId !== undefined) {
+                    const targetKind = input.targetKind || batch.targetKind;
+                    const targetId = input.targetId || batch.targetId;
+                    const stageId = input.stageId !== undefined
+                        ? input.stageId
+                        : targetKind === 'problem_set_stage'
+                          ? batch.stageId
+                          : ACCESS_ENTITLEMENT_WHOLE_SET_STAGE;
+                    const tdoc = await this.resolveTarget(input.domainId, targetKind, targetId, stageId);
+                    await assertCanManageTargetOrHide(input.domainId, input.user, tdoc, targetKind);
+                    $set.targetKind = targetKind;
+                    $set.targetId = targetId;
+                    $set.stageId = stageId;
+                }
+                if (input.allowedGroupIds !== undefined) $set.allowedGroupIds = Array.from(new Set(input.allowedGroupIds));
+            } else if (input.targetKind || input.targetId || input.stageId !== undefined || input.allowedGroupIds !== undefined) {
+                throw new ValidationError('batch', null, localizedErrorText`首次兑换后不能修改目标和允许用户组`);
             }
-            if (input.allowedGroupIds !== undefined) $set.allowedGroupIds = Array.from(new Set(input.allowedGroupIds));
-        } else if (input.targetKind || input.targetId || input.stageId !== undefined || input.allowedGroupIds !== undefined) {
-            throw new ValidationError('batch', null, localizedErrorText`首次兑换后不能修改目标和允许用户组`);
-        }
-        const codeSet: Partial<RedemptionCodeDoc> = {};
-        if (input.note !== undefined) codeSet.note = String(input.note);
-        if (input.expiresAt !== undefined) {
-            if (frozen) {
+            const codeSet: Partial<RedemptionCodeDoc> = {};
+            if (input.note !== undefined) codeSet.note = String(input.note);
+            if (input.expiresAt !== undefined) {
+                if (frozen) {
+                    for (const code of codes) {
+                        const current = code.expiresAt;
+                        const next = input.expiresAt;
+                        const shortened = current === null && next !== null;
+                        const earlier = current && next && next.getTime() < current.getTime();
+                        if (shortened || earlier) throw new ValidationError('expiresAt', null, localizedErrorText`首次兑换后只能延长有效期`);
+                    }
+                }
+                codeSet.expiresAt = input.expiresAt;
+            }
+            if (input.maxUses !== undefined) {
+                if (!Number.isSafeInteger(input.maxUses) || input.maxUses < 1) throw new ValidationError('maxUses', null, localizedErrorText`兑换次数上限无效`);
                 for (const code of codes) {
-                    const current = code.expiresAt;
-                    const next = input.expiresAt;
-                    const shortened = current === null && next !== null;
-                    const earlier = current && next && next.getTime() < current.getTime();
-                    if (shortened || earlier) throw new ValidationError('expiresAt', null, localizedErrorText`首次兑换后只能延长有效期`);
+                    if (input.maxUses < code.usedCount) throw new ValidationError('maxUses', null, localizedErrorText`兑换次数上限不能低于已用次数`);
+                    if (frozen && input.maxUses < code.maxUses) throw new ValidationError('maxUses', null, localizedErrorText`首次兑换后只能提高上限`);
+                }
+                codeSet.maxUses = input.maxUses;
+            }
+            if (!Object.keys($set).length && !Object.keys(codeSet).length) {
+                return this.getBatch(input.domainId, input.user, input.batchId);
+            }
+            const freezeFilter = frozen ? { _id: batch._id, firstRedeemedAt: { $ne: null } } : { _id: batch._id, firstRedeemedAt: null };
+            const batchSet = Object.keys($set).length ? $set : { note: batch.note };
+            const result = await this.batches.updateOne(freezeFilter, { $set: batchSet });
+            const matched = result.matchedCount ?? result.modifiedCount;
+            if (matched !== 1) throw new ValidationError('batch', null, localizedErrorText`批次状态已变化`);
+            if (Object.keys(codeSet).length) {
+                for (const code of codes) {
+                    await this.codes.updateOne({ _id: code._id }, { $set: codeSet });
                 }
             }
-            codeSet.expiresAt = input.expiresAt;
-        }
-        if (input.maxUses !== undefined) {
-            if (!Number.isSafeInteger(input.maxUses) || input.maxUses < 1) throw new ValidationError('maxUses', null, localizedErrorText`兑换次数上限无效`);
-            for (const code of codes) {
-                if (input.maxUses < code.usedCount) throw new ValidationError('maxUses', null, localizedErrorText`兑换次数上限不能低于已用次数`);
-                if (frozen && input.maxUses < code.maxUses) throw new ValidationError('maxUses', null, localizedErrorText`首次兑换后只能提高上限`);
-            }
-            codeSet.maxUses = input.maxUses;
-        }
-        if (!Object.keys($set).length && !Object.keys(codeSet).length) {
+            logger.info('Redemption batch edited domain=%s batch=%s frozen=%s stage=edit result=success', input.domainId, batch._id, frozen);
             return this.getBatch(input.domainId, input.user, input.batchId);
-        }
-        const freezeFilter = frozen ? { _id: batch._id, firstRedeemedAt: { $ne: null } } : { _id: batch._id, firstRedeemedAt: null };
-        const batchSet = Object.keys($set).length ? $set : { note: batch.note };
-        const result = await this.batches.updateOne(freezeFilter, { $set: batchSet });
-        const matched = result.matchedCount ?? result.modifiedCount;
-        if (matched !== 1) throw new ValidationError('batch', null, localizedErrorText`批次状态已变化`);
-        if (Object.keys(codeSet).length) {
-            for (const code of codes) {
-                await this.codes.updateOne({ _id: code._id }, { $set: codeSet });
-            }
-        }
-        logger.info('Redemption batch edited domain=%s batch=%s frozen=%s stage=edit result=success', input.domainId, batch._id, frozen);
-        return this.getBatch(input.domainId, input.user, input.batchId);
         });
     }
 

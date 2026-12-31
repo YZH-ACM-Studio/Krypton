@@ -297,86 +297,104 @@ export class CourseVideoWriteHandler extends Handler {
         if (file.size > COURSE_VIDEO_MAX_BYTES) throw new FileLimitExceededError('size');
         const initialLocated = findCourseVideo(this.tdoc.dag || [], videoId);
         if (!initialLocated) throw new NotFoundError(localizedErrorText`video`);
+        const preparedRevision = initialLocated.video.contentRevision;
         const original = file.originalFilename || initialLocated.video.filename;
         const ext = courseVideoExtOf(String(original));
         const sha256 = await hashFileSha256(file.filepath);
-        const contentRevision = requireRewatch ? initialLocated.video.contentRevision + 1 : initialLocated.video.contentRevision;
-        const target = courseVideoStoragePath(this.domainId, String(tid), videoId, contentRevision, ext);
-        const initialPreviousPath = courseVideoStoragePath(
-            this.domainId,
-            String(tid),
-            videoId,
-            initialLocated.video.contentRevision,
-            initialLocated.video.ext,
-        );
-        let uploaded = false;
-        let committed: { next: CourseVideo; previousPath: string };
-        try {
-            await storage.put(target, file.filepath, this.user._id);
-            uploaded = true;
-            const meta = await storage.getMeta(target);
-            if (!meta) throw new FileUploadError();
-            committed = await updateCourseDagWithoutUpsert(this, this.domainId, tid, (latestTdoc) => {
-                const located = findCourseVideo(latestTdoc.dag || [], videoId);
-                if (!located) throw new NotFoundError(localizedErrorText`video`);
-                const expectedPrevRevision = requireRewatch ? contentRevision - 1 : contentRevision;
-                if (located.video.contentRevision !== expectedPrevRevision) {
-                    throw new ValidationError('videoId', null, localizedErrorText`视频已被同时替换，请刷新后重试`);
+        const outcome = await withCourseVideoMutationBoundary(this.domainId, tid, async () => {
+            const initialTdoc = await loadCourse(this.domainId, tid);
+            await assertCanManage(this, this.domainId, initialTdoc);
+            const currentLocated = findCourseVideo(initialTdoc.dag || [], videoId);
+            if (!currentLocated) throw new NotFoundError(localizedErrorText`video`);
+            if (currentLocated.video.contentRevision !== preparedRevision) {
+                throw new ValidationError('videoId', null, localizedErrorText`视频已被同时替换，请刷新后重试`);
+            }
+            const contentRevision = requireRewatch ? currentLocated.video.contentRevision + 1 : currentLocated.video.contentRevision;
+            const target = courseVideoStoragePath(this.domainId, String(tid), videoId, contentRevision, ext);
+            const initialPreviousPath = courseVideoStoragePath(
+                this.domainId,
+                String(tid),
+                videoId,
+                currentLocated.video.contentRevision,
+                currentLocated.video.ext,
+            );
+            let uploaded = false;
+            let committed!: { next: CourseVideo; previousPath: string };
+            try {
+                await storage.put(target, file.filepath, this.user._id);
+                uploaded = true;
+                const meta = await storage.getMeta(target);
+                if (!meta) throw new FileUploadError();
+                committed = await updateCourseFieldWithoutUpsertLocked(this, this.domainId, tid, 'dag', (latestTdoc) => {
+                    const located = findCourseVideo(latestTdoc.dag || [], videoId);
+                    if (!located) throw new NotFoundError(localizedErrorText`video`);
+                    if (located.video.contentRevision !== preparedRevision) {
+                        throw new ValidationError('videoId', null, localizedErrorText`视频已被同时替换，请刷新后重试`);
+                    }
+                    const next: CourseVideo = {
+                        ...located.video,
+                        title: title.trim() || located.video.title,
+                        filename: String(original),
+                        ext,
+                        size: file.size,
+                        sha256,
+                        durationMs: 0,
+                        confirmed: false,
+                        contentRevision,
+                    };
+                    const previousPath = courseVideoStoragePath(
+                        this.domainId,
+                        String(tid),
+                        videoId,
+                        located.video.contentRevision,
+                        located.video.ext,
+                    );
+                    const dag = mutateCourseVideos(latestTdoc.dag || [], located.chapterId, located.sectionId, (videos) =>
+                        videos.map((item) => (item.id === videoId ? next : item)),
+                    );
+                    return { value: dag, result: { next, previousPath } };
+                });
+            } catch (error) {
+                logger.error('Course video replace failed domain=%s tid=%s video=%s error=%o', this.domainId, tid, videoId, error);
+                if (uploaded && target !== initialPreviousPath) {
+                    await storage.del([target], this.user._id).catch((cleanupError) => {
+                        logger.error('Course video replace cleanup failed domain=%s path=%s error=%o', this.domainId, target, cleanupError);
+                    });
                 }
-                const next: CourseVideo = {
-                    ...located.video,
-                    title: title.trim() || located.video.title,
-                    filename: String(original),
-                    ext,
-                    size: file.size,
-                    sha256,
-                    durationMs: 0,
-                    confirmed: false,
-                    contentRevision,
-                };
-                const previousPath = courseVideoStoragePath(
-                    this.domainId,
-                    String(tid),
-                    videoId,
-                    located.video.contentRevision,
-                    located.video.ext,
-                );
-                const dag = mutateCourseVideos(latestTdoc.dag || [], located.chapterId, located.sectionId, (videos) =>
-                    videos.map((item) => (item.id === videoId ? next : item)),
-                );
-                return { dag, result: { next, previousPath } };
-            });
-        } catch (error) {
-            logger.error('Course video replace failed domain=%s tid=%s video=%s error=%o', this.domainId, tid, videoId, error);
-            if (uploaded && target !== initialPreviousPath) {
-                await storage.del([target], this.user._id).catch((cleanupError) => {
-                    logger.error('Course video replace cleanup failed domain=%s path=%s error=%o', this.domainId, target, cleanupError);
+                throw error;
+            }
+            if (committed.previousPath !== target) {
+                await storage.del([committed.previousPath], this.user._id).catch((error) => {
+                    logger.error('Course video replace leftover domain=%s path=%s error=%o', this.domainId, committed.previousPath, error);
                 });
             }
-            throw error;
-        }
-        if (committed.previousPath !== target) {
-            await storage.del([committed.previousPath], this.user._id).catch((error) => {
-                logger.error('Course video replace leftover domain=%s path=%s error=%o', this.domainId, committed.previousPath, error);
-            });
-        }
-        await oplog.log(this, 'course.video.replace', { tid, videoId, requireRewatch, contentRevision, size: file.size });
-        this.response.body = { video: videoPublicView(committed.next), requireRewatch };
+            return { committed, contentRevision };
+        });
+        await oplog.log(this, 'course.video.replace', {
+            tid,
+            videoId,
+            requireRewatch,
+            contentRevision: outcome.contentRevision,
+            size: file.size,
+        });
+        this.response.body = { video: videoPublicView(outcome.committed.next), requireRewatch };
     }
 
     @param('tid', Types.ObjectId)
     @param('videoId', Types.String)
     async postDelete(_domainId: string, tid: ObjectId, videoId: string) {
-        const deletedPath = await updateCourseDagWithoutUpsert(this, this.domainId, tid, (latestTdoc) => {
-            const located = findCourseVideo(latestTdoc.dag || [], videoId);
-            if (!located) throw new NotFoundError(localizedErrorText`video`);
-            const dag = mutateCourseVideos(latestTdoc.dag || [], located.chapterId, located.sectionId, (videos) =>
-                videos.filter((item) => item.id !== videoId),
-            );
-            const path = courseVideoStoragePath(this.domainId, String(tid), videoId, located.video.contentRevision, located.video.ext);
-            return { dag, result: path };
+        await withCourseVideoMutationBoundary(this.domainId, tid, async () => {
+            const deletedPath = await updateCourseFieldWithoutUpsertLocked(this, this.domainId, tid, 'dag', (latestTdoc) => {
+                const located = findCourseVideo(latestTdoc.dag || [], videoId);
+                if (!located) throw new NotFoundError(localizedErrorText`video`);
+                const dag = mutateCourseVideos(latestTdoc.dag || [], located.chapterId, located.sectionId, (videos) =>
+                    videos.filter((item) => item.id !== videoId),
+                );
+                const path = courseVideoStoragePath(this.domainId, String(tid), videoId, located.video.contentRevision, located.video.ext);
+                return { value: dag, result: path };
+            });
+            await storage.del([deletedPath], this.user._id);
         });
-        await storage.del([deletedPath], this.user._id);
         await oplog.log(this, 'course.video.delete', { tid, videoId });
         this.response.body = { deleted: videoId };
     }

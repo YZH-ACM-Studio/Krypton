@@ -2266,7 +2266,13 @@ export function canViewHiddenScoreboard(this: ScoreboardViewer, tdoc: Tdoc) {
 export function canShowRecord(this: ScoreboardViewer, tdoc: Tdoc, allowPermOverride = true) {
     const config = storedSetConfigOrNull(tdoc);
     if (config) {
-        if (config.publication === 'published' && config.settings.scoreboard !== 'off' && isDone(tdoc) && !isLocked(tdoc)) return true;
+        const now = new Date();
+        if (
+            config.publication === 'published'
+            && (config.settings.scoreboard === 'live' || config.settings.scoreboard === 'after_end')
+            && formalSetEnd(config.settings.late, tdoc.endAt) <= now
+            && !isLocked(tdoc)
+        ) return true;
     } else {
         if (!RULES[tdoc.rule]) throw new ValidationError('rule');
         if (RULES[tdoc.rule].showRecord(tdoc, new Date())) return true;
@@ -2328,7 +2334,12 @@ export async function canShowRecordForUser(this: { user: TeachActor }, tdoc: Tdo
     if (allowPermOverride && canViewHiddenScoreboard.call(this, tdoc)) return true;
     const now = new Date();
     if (config) {
-        if (config.publication === 'published' && config.settings.scoreboard !== 'off' && isDone(tdoc) && !isLocked(tdoc)) {
+        if (
+            config.publication === 'published'
+            && (config.settings.scoreboard === 'live' || config.settings.scoreboard === 'after_end')
+            && formalSetEnd(config.settings.late, tdoc.endAt) <= now
+            && !isLocked(tdoc)
+        ) {
             return (await resolveAfterDeadlineOpen(tdoc, now)).open;
         }
         return false;

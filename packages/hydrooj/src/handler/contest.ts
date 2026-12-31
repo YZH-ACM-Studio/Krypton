@@ -174,7 +174,7 @@ import * as examEvent from '../model/exam-event';
 import message from '../model/message';
 import * as oplog from '../model/oplog';
 import problem from '../model/problem';
-import { assertProblemBankSelection, problemViewReadFace } from '../model/problem-access';
+import { assertProblemBankSelection } from '../model/problem-access';
 import record from '../model/record';
 import ScheduleModel from '../model/schedule';
 import storage from '../model/storage';
@@ -1649,8 +1649,9 @@ export class ContestDetailBaseHandler extends Handler {
                 name: 'contest_problemlist',
                 args: { tid, prefix: 'contest_problemlist' },
                 checker: () => {
-                    if (contest.isDone(this.tdoc) && !allowsPostContestView(this.tdoc) && !this.canManageLoadedContest()) return false;
-                    return !!(this.tsdoc?.attend || this.staffSchoolContestView || contest.isDone(this.tdoc));
+                    const canPreview = this.canManageLoadedContest() || Boolean(this.teachAccess?.canView);
+                    if (contest.isDone(this.tdoc) && !allowsPostContestView(this.tdoc) && !canPreview) return false;
+                    return !!(this.tsdoc?.attend || this.staffSchoolContestView || contest.isDone(this.tdoc) || canPreview);
                 },
             },
             {
@@ -2105,30 +2106,34 @@ export class ContestProblemListHandler extends ContestDetailBaseHandler {
             return;
         }
         const authoritativeDomainId = this.authoritativeDomainId();
+        const teachAccess = this.teachAccess
+            ?? (await resolveTeachCapabilitiesForContestDoc(authoritativeDomainId, this.user, this.tdoc));
+        this.teachAccess = teachAccess;
         const canManageContest = this.canManageLoadedContest();
+        const canPreview = canManageContest || Boolean(teachAccess.canView);
         const now = new Date();
         const afterDeadline = await resolveContestAfterDeadline(authoritativeDomainId, this.tdoc.docId, now, this.tdoc, {
-            latch: !canManageContest,
+            latch: !canPreview,
         });
         const afterDeadlineAt = afterDeadline.latestBlockingDeadline ?? afterDeadline.bufferEndAt;
-        if (contest.isNotStarted(this.tdoc) && !canManageContest) throw new ContestNotLiveError(authoritativeDomainId, tid);
-        if (!this.tsdoc?.attend && !this.staffSchoolContestView && !contest.isDone(this.tdoc) && !canManageContest) {
+        if (contest.isNotStarted(this.tdoc) && !canPreview) throw new ContestNotLiveError(authoritativeDomainId, tid);
+        if (!this.tsdoc?.attend && !this.staffSchoolContestView && !contest.isDone(this.tdoc) && !canPreview) {
             throw new ContestNotAttendedError(authoritativeDomainId, tid);
         }
         if (
             !this.tsdoc?.attend
             && !this.staffSchoolContestView
             && !afterDeadline.open
-            && !canManageContest
+            && !canPreview
             && this.tdoc.endAt instanceof Date
             && now >= this.tdoc.endAt
         ) {
             throw new ContestNotAttendedError(authoritativeDomainId, tid);
         }
-        const studentHasActiveRound = contest.isDone(this.tdoc) && !canManageContest
+        const studentHasActiveRound = contest.isDone(this.tdoc) && !canPreview
             ? await hasActiveExtendedRound(this.tdoc, this.user._id, now)
             : false;
-        if (contest.isDone(this.tdoc) && !allowsPostContestView(this.tdoc) && !canManageContest && !studentHasActiveRound) {
+        if (contest.isDone(this.tdoc) && !allowsPostContestView(this.tdoc) && !canPreview && !studentHasActiveRound) {
             throw new ValidationError('contest', null, localizedErrorText`比赛结束后不能查看题目。`);
         }
         const postContestPractice = getPostContestPracticeState(this.tdoc, this.tsdoc, now, {
@@ -2137,14 +2142,17 @@ export class ContestProblemListHandler extends ContestDetailBaseHandler {
         });
         const visiblePids = await this.studentVisibleProblemPids();
         const studentTdoc = await this.projectLoadedContestForStudent();
-        const contestMembership = { kind: 'contest-membership' as const, tdoc: this.tdoc, tsdoc: this.tsdoc };
         const [pdict, udict, tcdocs, teamContext] = await Promise.all([
             readContestProblemTable(
                 authoritativeDomainId,
                 this.user,
                 visiblePids,
                 problem.PROJECTION_CONTEST_LIST,
-                problemViewReadFace(this.user, contestMembership) === 'container',
+                contestProblemTableUsesContainerFace(this.tdoc, this.tsdoc, canPreview, now, {
+                    afterDeadlineOpen: afterDeadline.open,
+                    afterDeadlineAt,
+                    studentHasActiveRound,
+                }),
             ),
             user.getList(authoritativeDomainId, [this.tdoc.owner, this.user._id]),
             contest.getMultiClarification(authoritativeDomainId, tid, this.user._id),

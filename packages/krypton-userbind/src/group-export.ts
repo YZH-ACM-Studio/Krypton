@@ -62,7 +62,7 @@ export interface ReconcilePlannedGroupFromBoundUsersDependencies {
     addUserMembership(userIds: number[], groupId: ObjectId): Promise<number>;
     countStudentMembership(domainId: string, recordIds: ObjectId[], groupId: ObjectId): Promise<number>;
     countUserMembership(userIds: number[], groupId: ObjectId): Promise<number>;
-    onGroupRepaired?(domainId: string, group: UserGroup): Promise<void>;
+    onGroupRepaired?(domainId: string, group: UserGroup, operationId?: string): Promise<void>;
     recordSuccess(result: CreateGroupFromBoundUsersResult): Promise<void>;
     logError(message: string, context: Record<string, unknown>): void;
 }
@@ -234,6 +234,7 @@ export async function createGroupFromBoundUsersWithDependencies(
     let finalStudentMembers: number | null = null;
     let finalUserMembers: number | null = null;
     let release: (() => void) | undefined;
+    let committedResult: CreateGroupFromBoundUsersResult;
 
     const structuredLogContext = () => ({
         ...baseLogContext,
@@ -284,14 +285,10 @@ export async function createGroupFromBoundUsersWithDependencies(
             throw new Error(`Final user membership count ${finalUserMembers}/${userIds.length}`);
         }
 
-        if (dependencies.onGroupPopulated) {
-            await dependencies.onGroupPopulated(domainId, group);
-        }
-
         const result = { group, memberCount: records.length };
         stage = 'record_success';
         await dependencies.recordSuccess(result);
-        return result;
+        committedResult = result;
     } catch (error) {
         if (!group) {
             if (error instanceof ValidationError) throw error;
@@ -347,6 +344,19 @@ export async function createGroupFromBoundUsersWithDependencies(
     } finally {
         release?.();
     }
+
+    if (dependencies.onGroupPopulated) {
+        try {
+            await dependencies.onGroupPopulated(domainId, committedResult.group);
+        } catch (hookError) {
+            dependencies.logError('[krypton-userbind] task group post-create hook failed', {
+                ...structuredLogContext(),
+                error: errorMessage(hookError),
+            });
+        }
+    }
+
+    return committedResult;
 }
 
 export async function reconcilePlannedGroupFromBoundUsersWithDependencies(
@@ -401,6 +411,13 @@ export async function reconcilePlannedGroupFromBoundUsersWithDependencies(
             dependencies.countTotalStudentMembership(domainId, plannedGroupId),
         ]);
 
+        const isOwnRepairRevision =
+            typeof context.operationId === 'string' &&
+            context.operationId.length > 0 &&
+            freshGroup.reconcileOperationId === context.operationId &&
+            freshGroup.reconcileRevision !== undefined &&
+            freshGroup.syncRevision === freshGroup.reconcileRevision;
+
         const externallyModified =
             freshGroup.domainId !== domainId ||
             !freshGroup.schoolId.equals(expectedSchoolId) ||
@@ -408,7 +425,7 @@ export async function reconcilePlannedGroupFromBoundUsersWithDependencies(
             freshGroup.origin === 'classsignin' ||
             freshGroup.name !== preflight.groupName ||
             Boolean(freshGroup.archivedAt) ||
-            (freshGroup.syncRevision ?? 1) > 1 ||
+            ((freshGroup.syncRevision ?? 1) > 1 && !isOwnRepairRevision) ||
             totalStudentMembers > studentMembers;
 
         if (
@@ -460,13 +477,25 @@ export async function reconcilePlannedGroupFromBoundUsersWithDependencies(
             throw new Error(`Reconcile user count ${finalUsers}/${preflight.userIds.length}`);
         }
 
-        if (dependencies.onGroupRepaired) {
-            await dependencies.onGroupRepaired(domainId, freshGroup);
-        }
-
         const result: CreateGroupFromBoundUsersResult = { group: freshGroup, memberCount: preflight.records.length };
         stage = 'reconcile_record_success';
         await dependencies.recordSuccess(result);
+
+        if (dependencies.onGroupRepaired) {
+            try {
+                await dependencies.onGroupRepaired(domainId, freshGroup, context.operationId);
+            } catch (repairHookError) {
+                dependencies.logError('[krypton-userbind] task group repair post-hook failed', {
+                    domainId,
+                    taskId: context.taskId || null,
+                    operationId: context.operationId || null,
+                    groupId: plannedGroupId.toHexString(),
+                    schoolId: expectedSchoolId.toHexString(),
+                    memberCount: preflight.userIds.length,
+                    error: errorMessage(repairHookError),
+                });
+            }
+        }
         return {
             status: 'repaired_existing',
             group: freshGroup,

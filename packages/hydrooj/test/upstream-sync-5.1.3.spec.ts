@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, describe, it } from 'node:test';
+import { omit } from 'lodash';
 import { PERM, PRIV } from '@hydrooj/common';
 import { randomstring, sortFiles } from '@hydrooj/utils/lib/common';
 import { errorMessage, unwrapAggregateError } from '@hydrooj/utils/lib/utils';
@@ -518,7 +519,8 @@ describe('Upstream Hydro 5.1.3 core sync regressions', () => {
             hBind.session = { oauthBind: 'sso', oauthRedirect: '/home/profile' };
             await hBind.get({ domainId: 'system', type: 'sso', externalId: 'ext-bind' });
             assert.equal(hBind.response.redirect, '/home/profile');
-            assert.equal(hBind.session.oauthRedirect, undefined);
+            assert.equal(hBind.session.oauthRedirect, null);
+            assert.equal(hBind.session.oauthBind, null);
 
             // Linked login honors oauthRedirect
             links.set('sso:ext-linked', 1);
@@ -538,6 +540,52 @@ describe('Upstream Hydro 5.1.3 core sync regressions', () => {
             hSigning.session = { oauthRedirect: '/d/algo/p/100' };
             await hSigning.get({ domainId: 'system', type: 'sso', state: stateId, externalId: 'ext-linked' });
             assert.equal(hSigning.response.redirect, `/d/system${signingDest}`);
+        });
+
+        it('clears oauthBind and oauthRedirect on prototype-backed sessions and recreated sessions (CR-O4-F1)', async () => {
+            const persistedBind = {
+                _id: 'sid-bind',
+                uid: 1,
+                oauthBind: 'sso',
+                oauthRedirect: '/home/profile',
+                updateAt: new Date(),
+            };
+            const hBind = instantiate('user_oauth_callback');
+            hBind.user = makeAccount(1, 'normal');
+            hBind.session = Object.create(persistedBind);
+            await hBind.get({ domainId: 'system', type: 'sso', externalId: 'ext-proto-bind' });
+            assert.equal(hBind.response.redirect, '/home/profile');
+            assert.ok(Object.getOwnPropertyNames(hBind.session).length > 0);
+
+            const persistedAfterBind = omit(hBind.session, ['_id', 'recreate']);
+            assert.equal(persistedAfterBind.oauthBind, null);
+            assert.equal(persistedAfterBind.oauthRedirect, null);
+
+            // Subsequent OAuth callback in the same session must not re-enter bind branch
+            links.set('sso:ext-other-login', 2);
+            const hNext = instantiate('user_oauth_callback');
+            hNext.user = makeAccount(1, 'normal');
+            hNext.session = Object.create({ _id: 'sid-bind', ...persistedAfterBind });
+            await hNext.get({ domainId: 'system', type: 'sso', externalId: 'ext-other-login' });
+            assert.equal(hNext.session.uid, 2);
+
+            // Recreated session after guest login must not inherit stale oauthRedirect
+            links.set('sso:ext-proto-login', 1);
+            const persistedGuest = {
+                _id: 'sid-guest',
+                uid: 0,
+                oauthRedirect: '/contest/123',
+                updateAt: new Date(),
+            };
+            const hLogin = instantiate('user_oauth_callback');
+            hLogin.session = Object.create(persistedGuest);
+            await hLogin.get({ domainId: 'system', type: 'sso', externalId: 'ext-proto-login' });
+            assert.equal(hLogin.response.redirect, '/contest/123');
+            assert.equal(hLogin.session.recreate, true);
+
+            const recreatedSession = omit(hLogin.session, ['_id', 'recreate']);
+            assert.equal(recreatedSession.oauthRedirect, null);
+            assert.equal(recreatedSession.oauthBind, null);
         });
     });
 });

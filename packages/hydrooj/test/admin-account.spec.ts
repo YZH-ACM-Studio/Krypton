@@ -560,6 +560,18 @@ describe('admin account handler mutations & redirects (#33:T01-D-05, #48:T01-C-0
         await returnSystem.post();
         expect(returnSystem.response.redirect).to.equal('/');
 
+        const impSchoolA = new AccountsHandler();
+        impSchoolA.domain = { _id: 'schoolA' };
+        impSchoolA.session = {};
+        await impSchoolA.postImpersonate({ uid: 10, password: 'secret' });
+        expect(impSchoolA.response.body).to.deep.equal({ ok: true, redirect: '/d/schoolA/' });
+
+        const impSystem = new AccountsHandler();
+        impSystem.domain = { _id: 'system' };
+        impSystem.session = {};
+        await impSystem.postImpersonate({ uid: 10, password: 'secret' });
+        expect(impSystem.response.body).to.deep.equal({ ok: true, redirect: '/' });
+
         await expect(
             Promise.resolve().then(() => {
                 if (![0, 1, 2].includes(USER_GENDER_OTHER)) throw new ValidationError('gender');

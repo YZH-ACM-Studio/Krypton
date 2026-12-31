@@ -236,8 +236,8 @@ function Rollout({ action, view, send, busy }: RuntimeControls & { action: Vigil
   const denied = machines.filter((m) => m.denied.length);
   const failed = machines.filter((m) => m.state === 'failed' || m.state === 'unknown');
   const blockedByState = paused && machines.some((m) => !['verified', 'recovered', 'pending', 'staged'].includes(m.state));
-  const noPending = paused && !machines.some((m) => m.state === 'pending');
-  const resumeBlocked = blockedByState || noPending;
+  const hasPending = machines.some((m) => m.state === 'pending');
+  const resumeBlocked = blockedByState;
   const names = new Map(view.seats.map((s) => [s.machineId, s.label]));
   const rows = machines.filter((m) => `${names.get(m.machineId)} ${m.machineId}`.toLowerCase().includes(filter.trim().toLowerCase()));
   const shown = rows.find((r) => r.machineId === selected)
@@ -295,7 +295,9 @@ function Rollout({ action, view, send, busy }: RuntimeControls & { action: Vigil
             variant="primary"
             size="sm"
             disabled={busy || !!denied.length || (!!pendingRestarts && !checked) || resumeBlocked}
-            onClick={() => control(preview ? 'confirm' : 'resume')}>{preview ? '确认应用' : '继续分批'}</Button>
+            onClick={() => control(preview ? 'confirm' : 'resume')}>
+            {preview ? '确认应用' : hasPending ? '继续分批' : '恢复并完成'}
+          </Button>
         ) : null}
         {preview || paused ? (
           <Button variant="secondary" type="button" size="sm" disabled={busy} onClick={() => control('cancel')}>
@@ -308,9 +310,7 @@ function Rollout({ action, view, send, busy }: RuntimeControls & { action: Vigil
       </div>
       {resumeBlocked ? (
         <p className="text-xs text-fg-subtle">
-          {blockedByState
-            ? '存在失败、待核或仍在核实中的机器，不可继续分批；请先等待核实完成或结束后续批次。'
-            : '没有待下发的后续机器，无需继续分批；可直接结束后续批次。'}
+          存在失败、待核或仍在核实中的机器，不可{hasPending ? '继续分批' : '恢复并完成'}；请先等待核实完成或结束后续批次。
         </p>
       ) : null}
     </div>

@@ -68,6 +68,10 @@ export interface UserGroup {
     lastSyncedAt?: Date | null;
     /** Count of local members without ClassSignin sourceBinding skipped on last push. */
     lastSyncSkippedLocalCount?: number;
+    /** Task operation ID that last bumped `syncRevision` via planned-group repair. */
+    reconcileOperationId?: string;
+    /** `syncRevision` produced by that task repair so retries match without conflict. */
+    reconcileRevision?: number;
 }
 
 export interface StudentSourceBinding {

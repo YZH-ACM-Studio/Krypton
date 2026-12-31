@@ -1650,7 +1650,9 @@ export class AdminAccountsHandler extends AdminAccountManagementHandler {
             this.session.sudo = null;
             this.session.sudoArgs = null;
             auditContext.progress = { stage: 'complete' };
-            return { value: { ok: true, redirect: '/' }, after: { actorUid: this.user._id, targetUid: uid } };
+            const homeUrl = typeof this.url === 'function' ? this.url('homepage') : '/';
+            const redirect = homeUrl && homeUrl !== '#' ? homeUrl : '/';
+            return { value: { ok: true, redirect }, after: { actorUid: this.user._id, targetUid: uid } };
         });
         this.response.body = value;
     }

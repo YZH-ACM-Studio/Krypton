@@ -385,6 +385,103 @@ describe('unbindStudent', () => {
         expect(liveUser.realName).to.equal('张三');
         expect(liveUser.boundStudentRecordId.equals(second._id)).to.equal(true);
     });
+
+    it('CR-O4-F2: pulls unbound domain schoolId/groupIds and invalidates domain cache when user still owns a live binding in another domain', async () => {
+        const domainB = 'domain-b';
+        const schoolB = new ObjectId();
+        const groupA = new ObjectId();
+        const groupB = new ObjectId();
+        await schools.insertOne({
+            _id: schoolB,
+            domainId: domainB,
+            name: '数学学院',
+            createdAt: new Date('2026-09-01T00:00:00Z'),
+            createdBy: 2,
+        });
+        const recA = studentRecord({ _id: new ObjectId(), groupIds: [groupA] });
+        const recB = studentRecord({
+            _id: new ObjectId(),
+            domainId: domainB,
+            schoolId: schoolB,
+            studentId: '240340999',
+            groupIds: [groupB],
+        });
+        await students.insertOne(recA);
+        await students.insertOne(recB);
+        await usersColl.insertOne({ _id: 11 });
+
+        await bindMatchedStudent(recA, 11);
+        await bindMatchedStudent(recB, 11);
+
+        deletedUserCaches.length = 0;
+        const result = await unbindStudent(domainId, recA._id, 11);
+        expect(result.unboundUserId).to.equal(11);
+        expect((await students.findOne({ _id: recA._id })).boundUserId).to.equal(null);
+        expect((await students.findOne({ _id: recB._id })).boundUserId).to.equal(11);
+
+        const userAfter = await usersColl.findOne({ _id: 11 });
+        expect(userAfter.studentId).to.equal('240340999');
+        expect(userAfter.realName).to.equal('张三');
+        expect(userAfter.boundStudentRecordId.equals(recB._id)).to.equal(true);
+        expect((userAfter.parentSchoolId as ObjectId[]).some((id) => id.equals(schoolId))).to.equal(false);
+        expect((userAfter.parentSchoolId as ObjectId[]).some((id) => id.equals(schoolB))).to.equal(true);
+        expect((userAfter.parentUserGroupId as ObjectId[]).some((id) => id.equals(groupA))).to.equal(false);
+        expect((userAfter.parentUserGroupId as ObjectId[]).some((id) => id.equals(groupB))).to.equal(true);
+        expect(deletedUserCaches.some((arg) => typeof arg === 'object' && arg !== null && (arg as { _id?: number })._id === 11)).to.equal(true);
+    });
+
+    it('CR-O4-F2 LIFO: repoints boundStudentRecordId to remaining live binding on unbind B and clears all mirrors on final unbind A', async () => {
+        const domainB = 'domain-b';
+        const schoolB = new ObjectId();
+        const groupA = new ObjectId();
+        const groupB = new ObjectId();
+        await schools.insertOne({
+            _id: schoolB,
+            domainId: domainB,
+            name: '数学学院',
+            createdAt: new Date('2026-09-01T00:00:00Z'),
+            createdBy: 2,
+        });
+        const recA = studentRecord({ _id: new ObjectId(), groupIds: [groupA] });
+        const recB = studentRecord({
+            _id: new ObjectId(),
+            domainId: domainB,
+            schoolId: schoolB,
+            studentId: '240340999',
+            realName: '张三B',
+            groupIds: [groupB],
+        });
+        await students.insertOne(recA);
+        await students.insertOne(recB);
+        await usersColl.insertOne({ _id: 11 });
+
+        await bindMatchedStudent(recA, 11);
+        await bindMatchedStudent(recB, 11);
+
+        deletedUserCaches.length = 0;
+        await unbindStudent(domainB, recB._id, 11);
+
+        const userAfterB = await usersColl.findOne({ _id: 11 });
+        expect(userAfterB.boundStudentRecordId.equals(recA._id)).to.equal(true);
+        expect(userAfterB.studentId).to.equal('240340179');
+        expect(userAfterB.realName).to.equal('张三');
+        expect((userAfterB.parentSchoolId as ObjectId[]).some((id) => id.equals(schoolB))).to.equal(false);
+        expect((userAfterB.parentSchoolId as ObjectId[]).some((id) => id.equals(schoolId))).to.equal(true);
+        expect((userAfterB.parentUserGroupId as ObjectId[]).some((id) => id.equals(groupB))).to.equal(false);
+        expect((userAfterB.parentUserGroupId as ObjectId[]).some((id) => id.equals(groupA))).to.equal(true);
+        expect(deletedUserCaches.some((arg) => typeof arg === 'object' && arg !== null && (arg as { _id?: number })._id === 11)).to.equal(true);
+
+        deletedUserCaches.length = 0;
+        await unbindStudent(domainId, recA._id, 11);
+
+        const userAfterA = await usersColl.findOne({ _id: 11 });
+        expect(userAfterA.boundStudentRecordId).to.equal(undefined);
+        expect(userAfterA.studentId).to.equal(undefined);
+        expect(userAfterA.realName).to.equal(undefined);
+        expect(userAfterA.parentSchoolId).to.deep.equal([]);
+        expect(userAfterA.parentUserGroupId).to.deep.equal([]);
+        expect(deletedUserCaches.some((arg) => typeof arg === 'object' && arg !== null && (arg as { _id?: number })._id === 11)).to.equal(true);
+    });
 });
 
 describe('deleteStudent', () => {

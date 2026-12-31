@@ -3949,7 +3949,12 @@ class ExamModeProblemListHandler extends ContestProblemListHandler {
         if (await redirectEndedProgrammingWorkspaceBeforeClientAccess(this, authoritativeDomainId, this.tdoc, tid)) return;
         const { previewMode, tsdoc, isAdminBypass, teamContext } = await ensureExamModeAccess(this, authoritativeDomainId, tid, this.tdoc);
         this.tsdoc = tsdoc;
-        const canManageContest = this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
+        const canManageContest =
+            isAdminBypass
+            || previewMode
+            || Boolean(this.teachAccess?.canView)
+            || this.user.own(this.tdoc)
+            || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
         if (!canManageContest && (contest.isNotStarted(this.tdoc) || (!tsdoc?.attend && !contest.isDone(this.tdoc)))) {
             bounceExamOverview(this, tid);
             return;
@@ -3987,7 +3992,12 @@ class ExamModeAnnouncementsHandler extends ContestProblemListHandler {
         const authoritativeDomainId = this.authoritativeDomainId();
         const { previewMode, tsdoc, isAdminBypass, teamContext } = await ensureExamModeAccess(this, authoritativeDomainId, tid, this.tdoc);
         this.tsdoc = tsdoc;
-        const canManageContest = this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
+        const canManageContest =
+            isAdminBypass
+            || previewMode
+            || Boolean(this.teachAccess?.canView)
+            || this.user.own(this.tdoc)
+            || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
         if (!canManageContest && (contest.isNotStarted(this.tdoc) || (!tsdoc?.attend && !contest.isDone(this.tdoc)))) {
             bounceExamOverview(this, tid);
             return;

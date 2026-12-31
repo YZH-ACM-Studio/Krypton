@@ -456,8 +456,14 @@ export async function reconcilePlannedGroupFromBoundUsers(
             countStudentMembership: (targetDomainId, recordIds, groupId) =>
                 studentsColl.countDocuments({ domainId: targetDomainId, _id: { $in: recordIds }, groupIds: groupId }),
             countUserMembership: (userIds, groupId) => UserModel.coll.countDocuments({ _id: { $in: userIds }, parentUserGroupId: groupId } as any),
-            onGroupRepaired: async (targetDomainId, group) => {
-                await bumpLocalGroupRevision(targetDomainId, group);
+            onGroupRepaired: async (targetDomainId, group, operationId) => {
+                const nextRevision = group.syncRevision === undefined ? Math.max(1, group.lastSyncedRevision ?? 0) + 1 : group.syncRevision + 1;
+                const setFields: Record<string, unknown> = { reconcileRevision: nextRevision };
+                if (operationId) setFields.reconcileOperationId = operationId;
+                await bumpLocalGroupRevision(targetDomainId, group, {
+                    $set: setFields,
+                    ...(operationId ? {} : { $unset: { reconcileOperationId: '' } }),
+                });
             },
             recordSuccess,
             logError: (message, logContext) => console.error(message, logContext),

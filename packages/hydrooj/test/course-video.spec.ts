@@ -1,7 +1,9 @@
 import { expect } from 'chai';
 import { describe, it } from 'node:test';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { ObjectId } from 'mongodb';
 import { parseCourseSections } from '../src/lib/course-chapter';
 import type { CourseVideo } from '../src/interface';
 import {
@@ -259,5 +261,303 @@ describe('course video wiring', () => {
         expect(progress).to.include('studentDirectory()');
         const afterStudent = progress.slice(progress.indexOf('findStudentByUserId'));
         expect(afterStudent).not.to.match(/groups\.some/);
+    });
+});
+
+describe('course video replace/delete concurrency boundary (CR-O5-01)', { concurrency: false }, () => {
+    it('keeps winner blob on concurrent postReplace(requireRewatch=true) and prevents orphaned blobs on concurrent postDelete + postReplace', async () => {
+        const Module = require('module');
+        const host = global as unknown as { Hydro?: Record<string, unknown> };
+        host.Hydro ||= {
+            version: { node: process.version, hydrooj: 'test' },
+            model: {},
+            script: {},
+            module: new Proxy({}, { get(target: Record<string, unknown>, key: string) { target[key] ||= {}; return target[key]; } }),
+            ui: {},
+            error: {},
+            locales: {},
+        };
+        const { NotFoundError, TrainingNotFoundError, ValidationError } = require('../src/error') as typeof import('../src/error');
+
+        const domainId = 'system';
+        const courseId = new ObjectId('66b800000000000000000f51');
+        const videoId = 'cv_racevideo0000000001';
+        let storedCourse: Record<string, any> | null = null;
+        const blobs = new Map<string, { size: number; filepath: string }>();
+        const putCalls: string[] = [];
+        const delCalls: string[][] = [];
+        let putGate: { target: string; promise: Promise<void>; release: () => void } | null = null;
+        let delGate: { target: string; promise: Promise<void>; release: () => void } | null = null;
+
+        function resetFixture() {
+            storedCourse = {
+                _id: courseId,
+                docId: courseId,
+                domainId,
+                docType: 40,
+                kind: 'course',
+                title: '视频并发测试课',
+                owner: 21,
+                maintainer: [],
+                dag: [
+                    {
+                        _id: 1,
+                        title: '第一章',
+                        requireNids: [],
+                        pids: [],
+                        videos: [
+                            {
+                                id: videoId,
+                                title: '原视频',
+                                filename: 'orig.mp4',
+                                ext: 'mp4',
+                                size: 12,
+                                sha256: 'a'.repeat(64),
+                                durationMs: 0,
+                                confirmed: false,
+                                contentRevision: 1,
+                            },
+                        ],
+                    },
+                ],
+            };
+            blobs.clear();
+            blobs.set(courseVideoStoragePath(domainId, courseId.toHexString(), videoId, 1, 'mp4'), { size: 12, filepath: 'orig.mp4' });
+            putCalls.length = 0;
+            delCalls.length = 0;
+            putGate = null;
+            delGate = null;
+        }
+
+        const storageStub = {
+            async put(target: string, filepath: string) {
+                putCalls.push(target);
+                blobs.set(target, { size: 13, filepath });
+                if (putGate && target === putGate.target) {
+                    const active = putGate;
+                    putGate = null;
+                    await active.promise;
+                }
+            },
+            async getMeta(target: string) {
+                const entry = blobs.get(target);
+                return entry ? { size: entry.size, lastModified: new Date('2026-10-18T00:00:00Z'), etag: `etag-${entry.filepath}` } : null;
+            },
+            async del(paths: string[] | string) {
+                const list = Array.isArray(paths) ? paths : [paths];
+                delCalls.push(list);
+                for (const p of list) blobs.delete(p);
+                if (delGate && list.includes(delGate.target)) {
+                    const active = delGate;
+                    delGate = null;
+                    await active.promise;
+                }
+            },
+        };
+
+        const collStub = {
+            async findOne(filter: Record<string, unknown>) {
+                if (!storedCourse) return null;
+                if (filter.docId && String(filter.docId) !== String(storedCourse.docId)) return null;
+                return storedCourse;
+            },
+            async updateOne(filter: Record<string, unknown>, update: { $set?: Record<string, unknown> }) {
+                if (!storedCourse) return { matchedCount: 0, modifiedCount: 0 };
+                if ('dag' in filter && JSON.stringify(filter.dag) !== JSON.stringify(storedCourse.dag)) {
+                    return { matchedCount: 0, modifiedCount: 0 };
+                }
+                storedCourse = { ...storedCourse, ...(update.$set ?? {}) };
+                return { matchedCount: 1, modifiedCount: 1 };
+            },
+        };
+
+        const trainingStub = {
+            async get(reqDomain: string, tid: InstanceType<typeof ObjectId>) {
+                if (!storedCourse || reqDomain !== domainId || String(tid) !== String(courseId)) {
+                    throw new TrainingNotFoundError(reqDomain, tid);
+                }
+                return structuredClone(storedCourse);
+            },
+        };
+
+        class FakeHandler {
+            domain = { _id: domainId };
+            user = { _id: 21, hasPriv: () => true, hasPerm: () => true, own: () => true };
+            request: Record<string, any> = { body: {}, files: {} };
+            response: Record<string, any> = { body: {} };
+        }
+
+        const serverPath = require.resolve('../src/service/server.ts');
+        const dbPath = require.resolve('../src/service/db.ts');
+        const docPath = require.resolve('../src/model/document.ts');
+        const storagePath = require.resolve('../src/model/storage.ts');
+        const trainingPath = require.resolve('../src/model/training.ts');
+        const problemPath = require.resolve('../src/model/problem.ts');
+        const userPath = require.resolve('../src/model/user.ts');
+        const oplogPath = require.resolve('../src/model/oplog.ts');
+        const courseAccessPath = require.resolve('../src/lib/course-access.ts');
+        const courseVideoHandlerPath = require.resolve('../src/handler/course-video.ts');
+
+        const beforeKeys = new Set(Object.keys(require.cache));
+        const cacheSnap = new Map<string, NodeModule | undefined>();
+        for (const p of [
+            courseVideoHandlerPath,
+            serverPath,
+            dbPath,
+            docPath,
+            storagePath,
+            trainingPath,
+            problemPath,
+            userPath,
+            oplogPath,
+            courseAccessPath,
+        ]) {
+            cacheSnap.set(p, require.cache[p]);
+            delete require.cache[p];
+        }
+
+        const tmpDir = mkdtempSync(join(tmpdir(), 'course-video-race-'));
+        const f1 = join(tmpDir, 'replace-1.mp4');
+        const f2 = join(tmpDir, 'replace-2.mp4');
+        writeFileSync(f1, 'video-one-123');
+        writeFileSync(f2, 'video-two-123');
+
+        const origLoad = Module._load;
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (typeof request === 'string') {
+                try {
+                    const resolved = Module._resolveFilename(request, parent, isMain);
+                    if (resolved === serverPath) {
+                        return {
+                            __esModule: true,
+                            Handler: FakeHandler,
+                            param: () => (_t: any, _k: any, d: PropertyDescriptor) => d,
+                            Types: new Proxy({}, { get: () => () => ({}) }),
+                        };
+                    }
+                    if (resolved === dbPath) return { collection: () => ({ ...collStub }) };
+                    if (resolved === docPath) return { TYPE_TRAINING: 40, coll: collStub };
+                    if (resolved === storagePath) return { __esModule: true, default: storageStub };
+                    if (resolved === trainingPath) return trainingStub;
+                    if (resolved === problemPath) return { __esModule: true, default: { assertProblemAclDomain: () => undefined } };
+                    if (resolved === userPath) return { __esModule: true, default: {} };
+                    if (resolved === oplogPath) return { log: async () => undefined };
+                    if (resolved === courseAccessPath) {
+                        return {
+                            canManageCourse: () => true,
+                            courseAccessibleTo: async () => true,
+                            courseUserGroupIds: async () => new Set(),
+                            isCourseHidden: () => false,
+                        };
+                    }
+                } catch {
+                    // ignore
+                }
+            }
+            return origLoad.call(this, request, parent, isMain);
+        };
+
+        try {
+            interface MockVideoWriteHandler {
+                request: {
+                    body: Record<string, unknown>;
+                    files: Record<string, { filepath: string; originalFilename: string; size: number }>;
+                };
+                prepare(domainId: string, tid: ObjectId): Promise<void>;
+                postReplace(domainId: string, tid: ObjectId, videoId: string, title?: string): Promise<void>;
+                postDelete(domainId: string, tid: ObjectId, videoId: string): Promise<void>;
+            }
+            const { CourseVideoWriteHandler } = require(courseVideoHandlerPath) as {
+                CourseVideoWriteHandler: new () => MockVideoWriteHandler;
+            };
+
+            // Case 1: Concurrent postReplace(requireRewatch=true) must serialize inside the boundary and keep winner's r2.mp4
+            resetFixture();
+            const r1Target = courseVideoStoragePath(domainId, courseId.toHexString(), videoId, 1, 'mp4');
+            const r2Target = courseVideoStoragePath(domainId, courseId.toHexString(), videoId, 2, 'mp4');
+            let releasePut!: () => void;
+            putGate = {
+                target: r2Target,
+                promise: new Promise<void>((resolveGate) => {
+                    releasePut = resolveGate;
+                }),
+                release: releasePut,
+            };
+
+            const h1 = new CourseVideoWriteHandler();
+            await h1.prepare(domainId, courseId);
+            h1.request.body = { requireRewatch: 'true' };
+            h1.request.files = { file: { filepath: f1, originalFilename: 'v1.mp4', size: 13 } };
+
+            const h2 = new CourseVideoWriteHandler();
+            await h2.prepare(domainId, courseId);
+            h2.request.body = { requireRewatch: 'true' };
+            h2.request.files = { file: { filepath: f2, originalFilename: 'v2.mp4', size: 13 } };
+
+            const p1 = h1.postReplace(domainId, courseId, videoId, '替换1');
+            while (!putCalls.includes(r2Target)) {
+                await new Promise((r) => setTimeout(r, 1));
+            }
+            const p2 = h2.postReplace(domainId, courseId, videoId, '替换2');
+            await new Promise((r) => setTimeout(r, 20));
+            expect(putCalls, 'second concurrent replace must serialize before storage.put').to.have.lengthOf(1);
+
+            releasePut();
+            const [res1, res2] = await Promise.allSettled([p1, p2]);
+            expect(res1.status).to.equal('fulfilled');
+            expect(res2.status).to.equal('rejected');
+            if (res2.status === 'rejected') {
+                expect(res2.reason).to.be.instanceOf(ValidationError);
+            }
+            expect(blobs.get(r2Target)?.filepath, 'winner r2.mp4 must stay intact in storage').to.equal(f1);
+            expect(blobs.has(r1Target), 'previous r1.mp4 must be deleted').to.equal(false);
+            expect(storedCourse?.dag[0]?.videos[0]?.contentRevision).to.equal(2);
+
+            // Case 2: Concurrent postDelete + postReplace(requireRewatch=false, same ext) must leave zero orphaned blobs
+            resetFixture();
+            let releaseDel!: () => void;
+            delGate = {
+                target: r1Target,
+                promise: new Promise<void>((resolveGate) => {
+                    releaseDel = resolveGate;
+                }),
+                release: releaseDel,
+            };
+
+            const hDel = new CourseVideoWriteHandler();
+            await hDel.prepare(domainId, courseId);
+            const hRep = new CourseVideoWriteHandler();
+            await hRep.prepare(domainId, courseId);
+            hRep.request.body = { requireRewatch: 'false' };
+            hRep.request.files = { file: { filepath: f2, originalFilename: 'late.mp4', size: 13 } };
+
+            const pDel = hDel.postDelete(domainId, courseId, videoId);
+            while (delCalls.length === 0) {
+                await new Promise((r) => setTimeout(r, 1));
+            }
+            const pRep = hRep.postReplace(domainId, courseId, videoId, '');
+            await new Promise((r) => setTimeout(r, 20));
+            releaseDel();
+
+            const [delOutcome, repOutcome] = await Promise.allSettled([pDel, pRep]);
+            expect(delOutcome.status).to.equal('fulfilled');
+            expect(repOutcome.status).to.equal('rejected');
+            if (repOutcome.status === 'rejected') {
+                expect(repOutcome.reason).to.be.instanceOf(NotFoundError);
+            }
+            expect(putCalls, 'postReplace after postDelete must reject before storage.put').to.have.lengthOf(0);
+            expect(storedCourse?.dag[0]?.videos ?? []).to.have.lengthOf(0);
+            expect(blobs.size, 'deleted video must leave zero orphaned blobs in storage').to.equal(0);
+        } finally {
+            Module._load = origLoad;
+            rmSync(tmpDir, { recursive: true, force: true });
+            for (const key of Object.keys(require.cache)) {
+                if (!beforeKeys.has(key)) delete require.cache[key];
+            }
+            for (const [p, snap] of cacheSnap) {
+                if (snap) require.cache[p] = snap;
+                else delete require.cache[p];
+            }
+        }
     });
 });

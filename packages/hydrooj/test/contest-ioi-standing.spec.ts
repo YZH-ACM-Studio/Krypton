@@ -1,6 +1,7 @@
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { describe, it } from 'node:test';
+import { createDraftConfig, type SetLatePolicy } from '@hydrooj/common';
 import { rankSkippingUnofficial } from '../src/lib/contest-unrank';
 import { compareByStatusSort, projectContestStatus } from '../src/lib/contest-scoreboard-live';
 import {
@@ -345,5 +346,105 @@ describe('IOI 赛后保持榜单隐藏', () => {
         expect(rule.showScoreboard(tdoc, after)).to.equal(true);
         expect(rule.showRecord(tdoc, after)).to.equal(true);
         expect(rule.showScoreboard(boardContest({ ...ended, keepScoreboardHidden: false }), after)).to.equal(true);
+    });
+});
+
+describe('configured setConfig canShowRecord and canShowRecordForUser (#CR-O2-2)', () => {
+    const viewer = (owner: boolean) => ({ user: { own: () => owner, hasPerm: () => false } as any });
+    const viewerActor = () => ({
+        user: {
+            _id: 42,
+            own: () => false,
+            hasPerm: () => false,
+            hasPriv: () => false,
+        } as any,
+    });
+
+    function configuredContest(scoreboard: 'off' | 'during_only' | 'live' | 'after_end', endAt: Date, late?: SetLatePolicy) {
+        const base = createDraftConfig('contest');
+        return boardContest({
+            rule: 'contest',
+            beginAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
+            endAt,
+            setConfig: {
+                ...base,
+                publication: 'published',
+                settings: {
+                    ...base.settings,
+                    scoreboard,
+                    ...(late ? { late } : {}),
+                },
+            },
+        });
+    }
+
+    async function withUserRecordStubs<T>(fn: () => Promise<T>): Promise<T> {
+        const teachPath = require.resolve('../src/lib/teach-permissions.ts');
+        const setPermPath = require.resolve('../src/lib/set-permissions.ts');
+        const examCtrlPath = require.resolve('../src/model/exam-control.ts');
+        const saved = new Map<string, NodeModule | undefined>([
+            [teachPath, require.cache[teachPath]],
+            [setPermPath, require.cache[setPermPath]],
+            [examCtrlPath, require.cache[examCtrlPath]],
+        ]);
+        const stubMod = (id: string, exports: Record<string, unknown>) => {
+            require.cache[id] = { id, filename: id, loaded: true, exports } as NodeModule;
+        };
+        stubMod(teachPath, {
+            resolveTeachCapabilitiesForContestDoc: async () => ({
+                role: 'none',
+                isCollaborator: false,
+                canViewGrades: false,
+                canViewCode: false,
+                canGrade: false,
+                canRejudgeRecords: false,
+            }),
+        });
+        stubMod(setPermPath, {
+            isSetManager: () => false,
+            canUseSetCapability: () => true,
+        });
+        stubMod(examCtrlPath, {
+            resolveContestAfterDeadlineState: async () => ({ open: true, bufferEndAt: null, blockingCount: 0, latestBlockingDeadline: null }),
+        });
+        try {
+            return await fn();
+        } finally {
+            for (const [id, cachedEntry] of saved) {
+                if (cachedEntry) require.cache[id] = cachedEntry;
+                else delete require.cache[id];
+            }
+        }
+    }
+
+    it('hides records post-end when scoreboard is during_only and opens live/after_end at formalSetEnd', async () => {
+        const pastEnd = new Date(Date.now() - 60 * 60 * 1000);
+        const duringOnlyPast = configuredContest('during_only', pastEnd);
+        expect(contestModel.canShowRecord.call(viewer(false), duringOnlyPast)).to.equal(false);
+
+        const futureScheduledEnd = new Date(Date.now() + 2 * 60 * 60 * 1000);
+        const closedEarlyLate: SetLatePolicy = {
+            enabled: false,
+            history: [{
+                until: new Date(Date.now() - 10 * 60 * 1000),
+                endAt: futureScheduledEnd,
+                revision: 1,
+                terms: { enabled: true, onTimeAt: new Date(Date.now() - 30 * 60 * 1000), rules: { 1: 0.8 } },
+            }],
+        };
+        const duringOnlyFormal = configuredContest('during_only', futureScheduledEnd, closedEarlyLate);
+        const liveFormal = configuredContest('live', futureScheduledEnd, closedEarlyLate);
+        const afterEndFormal = configuredContest('after_end', futureScheduledEnd, closedEarlyLate);
+
+        expect(contestModel.canShowRecord.call(viewer(false), duringOnlyFormal)).to.equal(false);
+        expect(contestModel.canShowRecord.call(viewer(false), liveFormal)).to.equal(true);
+        expect(contestModel.canShowRecord.call(viewer(false), afterEndFormal)).to.equal(true);
+
+        await withUserRecordStubs(async () => {
+            expect(await contestModel.canShowRecordForUser.call(viewerActor(), duringOnlyPast)).to.equal(false);
+            expect(await contestModel.canShowRecordForUser.call(viewerActor(), duringOnlyFormal)).to.equal(false);
+            expect(await contestModel.canShowRecordForUser.call(viewerActor(), liveFormal)).to.equal(true);
+            expect(await contestModel.canShowRecordForUser.call(viewerActor(), afterEndFormal)).to.equal(true);
+        });
     });
 });

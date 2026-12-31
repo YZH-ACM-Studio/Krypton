@@ -1331,8 +1331,11 @@ export function ProblemEditPage() {
         return;
       }
     }
-    // Legacy drafts also need the revision when changing their pending training chapter.
-    if (!structuredSave && !statementChanged && !fd.has('trainingId')) fd.delete('expectedStructureRevision');
+    // Legacy drafts and managed working-title edits also need the revision.
+    const touchesManagedDraftMetadata = managed && managedMetadataDraft && fd.has('title');
+    if (!structuredSave && !statementChanged && !fd.has('trainingId') && !touchesManagedDraftMetadata) {
+      fd.delete('expectedStructureRevision');
+    }
     const sentExpectedStructureRevision = fd.has('expectedStructureRevision');
     const savedVersion = editVersion.current;
     if (!isCreate && statementChanged) {

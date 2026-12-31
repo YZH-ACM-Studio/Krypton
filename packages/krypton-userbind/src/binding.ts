@@ -307,12 +307,46 @@ async function unbindStudentRecord(domainId: string, studentRecordId: ObjectId, 
         }
     }
 
-    const liveBinding = await studentsColl.findOne({ boundUserId: expectedBoundUserId });
-    if (liveBinding) {
+    const liveBindings = await studentsColl
+        .find({ boundUserId: expectedBoundUserId }, { projection: { _id: 1, schoolId: 1, groupIds: 1, studentId: 1, realName: 1 } })
+        .toArray();
+    if (liveBindings.length > 0) {
+        const liveSchoolIds = new Set(liveBindings.map((item) => item.schoolId.toHexString()));
+        const liveGroupIds = new Set(liveBindings.flatMap((item) => (item.groupIds || []).map((id) => id.toHexString())));
+        const partialPull: Record<string, unknown> = {};
+        if (!liveSchoolIds.has(record.schoolId.toHexString())) {
+            partialPull.parentSchoolId = record.schoolId;
+        }
+        const unusedGroupIds = (record.groupIds || []).filter((id) => !liveGroupIds.has(id.toHexString()));
+        if (unusedGroupIds.length > 0) {
+            partialPull.parentUserGroupId = { $in: unusedGroupIds };
+        }
+        if (Object.keys(partialPull).length > 0) {
+            await UserModel.coll.updateOne(
+                { _id: expectedBoundUserId } as any,
+                { $pull: partialPull } as any,
+            );
+        }
+        const fallbackBinding = liveBindings[0];
+        await UserModel.coll.updateOne(
+            {
+                _id: expectedBoundUserId,
+                $or: [{ boundStudentRecordId: studentRecordId }, { boundStudentRecordId: null, studentId: record.studentId }],
+            } as any,
+            {
+                $set: {
+                    boundStudentRecordId: fallbackBinding._id,
+                    studentId: fallbackBinding.studentId,
+                    realName: fallbackBinding.realName,
+                },
+            } as any,
+        );
+        await invalidateUserCacheByUids([expectedBoundUserId], domainId);
         rosterLogger.info(
-            'Skipped profile cleanup after unbind because uid=%d still owns studentRecordId=%s',
+            'Skipped full profile clear after unbind because uid=%d still owns studentRecordId=%s (liveBindings=%d)',
             expectedBoundUserId,
-            liveBinding._id.toHexString(),
+            liveBindings[0]._id.toHexString(),
+            liveBindings.length,
         );
         return { studentRecordId, unboundUserId: expectedBoundUserId };
     }

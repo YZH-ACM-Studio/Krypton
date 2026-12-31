@@ -4560,9 +4560,19 @@ export class ProblemEditHandler extends ProblemManageHandler {
                 if (Object.hasOwn(body, 'title')) $metaUpdate.title = title;
                 if (Object.hasOwn(body, 'difficulty')) $metaUpdate.difficulty = difficulty ?? 0;
             } else {
-                let nextManagedAuthoring = this.pdoc.managedAuthoring;
+                const reloadManagedAuthoring = Object.hasOwn(body, 'title') || Boolean(managedKnowledge);
+                const stableManaged = reloadManagedAuthoring
+                    ? await requireStableCapabilityProblem(
+                          this.user,
+                          this.pdoc,
+                          Object.hasOwn(body, 'title') || capabilities.canEditDraftMetadata ? 'metadata' : 'tag',
+                          ['managedAuthoring'],
+                      )
+                    : this.pdoc;
+                const currentManagedAuthoring = stableManaged.managedAuthoring;
+                let nextManagedAuthoring = currentManagedAuthoring;
                 if (Object.hasOwn(body, 'title')) {
-                    if (this.pdoc.managedAuthoring?.metadataStatus !== 'draft') {
+                    if (currentManagedAuthoring?.metadataStatus !== 'draft') {
                         await auditManagedWriteDenied(this, this.pdoc, 'edit', 'fields', ['title']);
                         throw new ValidationError('title', null, localizedErrorText`正式标题只能从统一题库审核入口确认`);
                     }
@@ -4577,7 +4587,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
                         selectedMindmapNodeIds: managedKnowledge.nodeIds,
                     };
                 }
-                if (nextManagedAuthoring !== this.pdoc.managedAuthoring) $metaUpdate.managedAuthoring = nextManagedAuthoring;
+                if (nextManagedAuthoring !== currentManagedAuthoring) $metaUpdate.managedAuthoring = nextManagedAuthoring;
                 if (Object.hasOwn(body, 'difficulty')) $metaUpdate.difficulty = difficulty ?? 0;
             }
             const pdoc = await problem.editAuthorized(domainId, this.pdoc.docId, $metaUpdate, this.user, {}, { expectedStructureRevision });

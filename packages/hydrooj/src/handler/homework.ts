@@ -840,6 +840,14 @@ function homeworkControlStatusUrl(
     return `/homework/${tid.toHexString()}/round/control-status`;
 }
 
+function homeworkFormalEnd(tdoc: Tdoc): Date | null {
+    if (!(tdoc.endAt instanceof Date) || Number.isNaN(tdoc.endAt.getTime())) return null;
+    const setConfig = storedSetConfigOrNull(tdoc);
+    if (setConfig) return formalSetEnd(setConfig.settings.late, tdoc.endAt);
+    const legacyDeadline = (tdoc as { legacyDeadline?: { late: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline;
+    return legacyDeadline ? formalSetEnd(legacyDeadline.late, tdoc.endAt) : tdoc.endAt;
+}
+
 async function attachHomeworkWorkspace(
     handler: HomeworkWorkspaceHost & Pick<Handler, 'domain' | 'session' | 'user'>,
     authoritativeDomainId: string,
@@ -857,14 +865,16 @@ async function attachHomeworkWorkspace(
         || (!preview && await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, handler.user._id, handler.tdoc));
     const setConfig = storedSetConfigOrNull(handler.tdoc);
     const configured = setConfig !== null;
+    const formalEndAt = homeworkFormalEnd(handler.tdoc);
+    const isHomeworkDone = formalEndAt !== null ? now.getTime() >= formalEndAt.getTime() : contest.isDone(handler.tdoc);
     const afterDeadline = await resolveContestAfterDeadline(authoritativeDomainId, tid, now, handler.tdoc, {
         latch: !preview,
     });
     const afterDeadlineAt = afterDeadline.latestBlockingDeadline ?? afterDeadline.bufferEndAt;
-    const studentHasActiveRound = contest.isDone(handler.tdoc) && !preview
+    const studentHasActiveRound = isHomeworkDone && !preview
         ? await hasActiveExtendedRound(handler.tdoc, handler.user._id, now)
         : false;
-    const postContestViewClosed = contest.isDone(handler.tdoc) && !allowsPostContestView(handler.tdoc) && !preview && !studentHasActiveRound;
+    const postContestViewClosed = isHomeworkDone && !allowsPostContestView(handler.tdoc) && !preview && !studentHasActiveRound;
     const statusUrl = homeworkControlStatusUrl(handler, tid);
     const invitationRequired = !!handler.tdoc._code && !tsdoc?.attend;
     const official = configured && !preview && !postContestViewClosed
@@ -885,13 +895,6 @@ async function attachHomeworkWorkspace(
             statusUrl,
         });
     const obscuredByControl = examControl?.obscurePaper === true;
-    const formalEndAt = handler.tdoc.endAt instanceof Date && !Number.isNaN(handler.tdoc.endAt.getTime())
-        ? (setConfig
-            ? formalSetEnd(setConfig.settings.late, handler.tdoc.endAt)
-            : ((handler.tdoc as { legacyDeadline?: { late: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline
-                ? formalSetEnd((handler.tdoc as { legacyDeadline: { late: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline.late, handler.tdoc.endAt)
-                : handler.tdoc.endAt))
-        : null;
     const eligibleLegacyStudent = configured || (
         handler.user.hasPerm(PERM.PERM_ATTEND_HOMEWORK)
         && !handler.user.hasPerm(PERM.PERM_VIEW_HOMEWORK_HIDDEN_SCOREBOARD)
@@ -925,7 +928,7 @@ async function attachHomeworkWorkspace(
     const workspaceProblems = obscuredByControl ? {} : await projectAndAbsolutizeStudentPdict(handler, raw, tid, false, edition);
     const timed = positiveDurationHours(handler.tdoc.duration) != null;
     const canAttend = (configured ? !!handler.tdoc._code : !timed)
-        && !preview && tsdoc?.attend !== 1 && !contest.isDone(handler.tdoc) && handler.user.hasPerm(PERM.PERM_ATTEND_HOMEWORK);
+        && !preview && tsdoc?.attend !== 1 && !isHomeworkDone && handler.user.hasPerm(PERM.PERM_ATTEND_HOMEWORK);
     const status = (tsdoc ?? null) as Record<string, unknown> | null;
     const kindMeta = Object.keys(workspaceProblems).length === 0 ? await readHomeworkProblemMeta(handler, authoritativeDomainId) : null;
     const listed = edition?.pids.length ? { ...handler.tdoc, pids: edition.pids } : handler.tdoc;
@@ -934,9 +937,12 @@ async function attachHomeworkWorkspace(
         ? []
         : homeworkProblemInputs(listed, workspaceProblems, handler.response.body?.pdict, kindMeta)
             .filter((item) => !configured || preview || official?.pids.includes(item.pid));
+    const workspaceTdoc = !configured && formalEndAt && formalEndAt.getTime() !== handler.tdoc.endAt?.getTime()
+        ? { ...handler.tdoc, endAt: formalEndAt }
+        : handler.tdoc;
     const builtWorkspace = buildSetWorkspace({
         kind: 'homework',
-        tdoc: handler.tdoc,
+        tdoc: workspaceTdoc,
         tsdoc: status,
         now,
         mode: preview ? 'preview' : 'browser',
@@ -1047,7 +1053,9 @@ class HomeworkDetailHandler extends Handler {
             .replace(/\(file:\/\//g, `(./${this.tdoc.docId}/file/public/`)
             .replace(/="file:\/\//g, `="./${this.tdoc.docId}/file/public/`);
         const hwNow = new Date();
-        const hwAfterDeadline = contest.isDone(this.tdoc)
+        const hwFormalEndAt = homeworkFormalEnd(this.tdoc);
+        const hwDone = hwFormalEndAt !== null ? hwNow.getTime() >= hwFormalEndAt.getTime() : contest.isDone(this.tdoc);
+        const hwAfterDeadline = hwDone
             ? await resolveContestAfterDeadline(authoritativeDomainId, tid, hwNow, this.tdoc, { latch: false })
             : null;
         const hwTeachAccess = await resolveTeachCapabilities(authoritativeDomainId, this.user as TeachActor, 'homework', this.tdoc);
@@ -1061,10 +1069,10 @@ class HomeworkDetailHandler extends Handler {
             await attachHomeworkWorkspace(this, authoritativeDomainId, tsdoc, {});
             return;
         }
-        const hwStudentHasActiveRound = contest.isDone(this.tdoc) && !canEditHomework(this.user, this.tdoc) && !hwTeachAccess.canView
+        const hwStudentHasActiveRound = hwDone && !canEditHomework(this.user, this.tdoc) && !hwTeachAccess.canView
             ? await hasActiveExtendedRound(this.tdoc, this.user._id, hwNow)
             : false;
-        if (contest.isDone(this.tdoc) && !allowsPostContestView(this.tdoc) && !canEditHomework(this.user, this.tdoc) && !hwTeachAccess.canView && !hwStudentHasActiveRound) {
+        if (hwDone && !allowsPostContestView(this.tdoc) && !canEditHomework(this.user, this.tdoc) && !hwTeachAccess.canView && !hwStudentHasActiveRound) {
             if (homeworkStart.required) Object.assign(this.response.body, { pdict: {}, psdict: {}, rdict: {} });
             await attachHomeworkWorkspace(this, authoritativeDomainId, tsdoc, {});
             return;

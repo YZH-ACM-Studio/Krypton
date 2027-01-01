@@ -4498,7 +4498,14 @@ export class ProblemModel {
         } else {
             result = await document.set(domainId, document.TYPE_PROBLEM, _id, $set, $unset);
         }
-        if (Object.hasOwn($set, 'config') || Object.hasOwn($unset, 'config')) {
+        if (
+            Object.hasOwn($set, 'config')
+            || Object.hasOwn($unset, 'config')
+            || Object.hasOwn($set, 'reference')
+            || Object.hasOwn($unset, 'reference')
+            || Object.hasOwn($set, 'data')
+            || Object.hasOwn($unset, 'data')
+        ) {
             await syncUnstartedSetRawMaxForProblem(domainId, _id);
         }
         const editPrevState: { hidden?: boolean; actor?: number } = options.autoUnhide
@@ -5446,7 +5453,14 @@ export class ProblemModel {
             }
         }
         if (!result) throw new Error(`problem write claim ownership lost during edit: ${claim.requestId}`);
-        if (Object.hasOwn($set, 'config') || Object.hasOwn($unset, 'config')) {
+        if (
+            Object.hasOwn($set, 'config')
+            || Object.hasOwn($unset, 'config')
+            || Object.hasOwn($set, 'reference')
+            || Object.hasOwn($unset, 'reference')
+            || Object.hasOwn($set, 'data')
+            || Object.hasOwn($unset, 'data')
+        ) {
             await syncUnstartedSetRawMaxForProblem(domainId, _id);
         }
         const claimPrevState: { hidden?: boolean; actor?: number } = { hidden: current.hidden, actor: claim.actor };
@@ -7202,12 +7216,15 @@ export async function apply(ctx: Context) {
     await ensurePidNamespaceIndexes();
     ctx.on('problem/addTestdata', async (domainId, docId, name, _payload, claim?: ProblemWriteClaim) => {
         if (isProblemConfigFilename(name)) await syncTestdataConfig(domainId, docId, claim);
+        else await syncUnstartedSetRawMaxForProblem(domainId, docId);
     });
     ctx.on('problem/delTestdata', async (domainId, docId, names, claim?: ProblemWriteClaim) => {
         if (names.some(isProblemConfigFilename)) await syncTestdataConfig(domainId, docId, claim);
+        else await syncUnstartedSetRawMaxForProblem(domainId, docId);
     });
     ctx.on('problem/renameTestdata', async (domainId, docId, file, newName, claim?: ProblemWriteClaim) => {
         if (isProblemConfigFilename(file) || isProblemConfigFilename(newName)) await syncTestdataConfig(domainId, docId, claim);
+        else await syncUnstartedSetRawMaxForProblem(domainId, docId);
     });
 }
 

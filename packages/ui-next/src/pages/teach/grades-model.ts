@@ -65,6 +65,8 @@ export interface GradePracticeCell {
   best: number | null;
   pending: boolean;
   onPaper: boolean;
+  /** True only when the server explicitly marked this problem not on the student's issued paper (e.g. mid-exam append). */
+  excludedFromPaper?: boolean;
 }
 
 export interface GradePracticeSummary {
@@ -77,6 +79,8 @@ export interface GradePracticeSummary {
 export interface GradeRow {
   key: string;
   totalScore: number | null;
+  /** True when the row belongs to the formal participants roster (not a board-only practice-only outsider). */
+  inRoster?: boolean;
   studentId: string;
   name: string;
   groupNames: string;
@@ -704,6 +708,7 @@ function finishRow(
   return {
     key: draft.key,
     totalScore: draft.board?.totalScore ?? null,
+    inRoster: draft.participant !== null,
     studentId: draft.studentId,
     name: draft.name,
     groupNames: draft.groupNames,
@@ -981,6 +986,7 @@ function buildContest(input: {
               best: onPaper ? (p?.best ?? null) : null,
               pending: onPaper && Boolean(p?.pending),
               onPaper,
+              ...(p?.onPaper === false ? { excludedFromPaper: true } : {}),
             };
             if (onPaper && p?.best != null) {
               bestSum += p.best;

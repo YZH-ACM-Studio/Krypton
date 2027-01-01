@@ -11,6 +11,7 @@ import {
     isExamPaperFinalized,
     isExamPaperStarted,
     isRecord,
+    lateCoefficient,
     NO_NETWORK_WAIT,
     resolveRoundCloseReason,
     roundPersonalEnd,
@@ -19,6 +20,7 @@ import {
     teachDocKind,
     type NetworkWaitReason,
     type RoundCloseReason,
+    type SetLatePolicy,
     type StudentEntryStage,
     type TeachType,
 } from '@hydrooj/common';
@@ -143,7 +145,12 @@ function problemPid(row: Record<string, unknown>): string {
     return String(row.pid);
 }
 
-function readJournal(journal: unknown, penaltySince: Date | null, countLate: boolean): { lastSubmitAt: string | null; late: boolean; problems: Record<string, TeachProblemFact> } {
+function readJournal(
+    journal: unknown,
+    penaltySince: Date | null,
+    countLate: boolean,
+    latePolicy: SetLatePolicy | null = null,
+): { lastSubmitAt: string | null; late: boolean; problems: Record<string, TeachProblemFact> } {
     if (journal == null) return { lastSubmitAt: null, late: false, problems: {} };
     if (!Array.isArray(journal)) invalidSubmission();
     let latest: number | null = null;
@@ -153,7 +160,9 @@ function readJournal(journal: unknown, penaltySince: Date | null, countLate: boo
     for (const entry of journal) {
         const { time, row } = readJournalEntry(entry);
         if (latest === null || time > latest) latest = time;
-        const afterPenalty = countLate && penaltyAt !== null && time > penaltyAt;
+        const afterPenalty = latePolicy
+            ? lateCoefficient({ late: latePolicy }, new Date(time)) < 1
+            : countLate && penaltyAt !== null && time > penaltyAt;
         if (afterPenalty) late = true;
         if (row.status === STATUS.STATUS_CANCELED) continue;
         const pid = problemPid(row);
@@ -183,10 +192,13 @@ function absentFact(): ParticipantFact {
     };
 }
 
-function readStatusFact(row: Record<string, unknown>, input: { isExam: boolean; penaltySince: Date | null; countLate: boolean }): ParticipantFact {
+function readStatusFact(
+    row: Record<string, unknown>,
+    input: { isExam: boolean; penaltySince: Date | null; countLate: boolean; latePolicy: SetLatePolicy | null },
+): ParticipantFact {
     const started = readOptionalDate(row.startAt, 'startAt');
     const finalized = input.isExam ? readOptionalDate(row.paperFinalizedAt, 'paperFinalizedAt') : null;
-    const journal = readJournal(row.journal, input.penaltySince, input.countLate);
+    const journal = readJournal(row.journal, input.penaltySince, input.countLate, input.latePolicy);
     return {
         attended: row.attend === 1,
         startAt: started ? started.toISOString() : null,
@@ -404,9 +416,10 @@ async function participantsForContainer(
     const practice = teachDocKind(parsed) === 'training';
     const rule = typeof doc.rule === 'string' ? doc.rule : '';
     const setConfig = !practice && 'setConfig' in doc ? storedSetConfigOrNull(doc as Tdoc) : null;
-    const countLate = setConfig ? setConfig.settings.late.enabled : rule === 'homework';
-    const penaltySince = setConfig
-        ? (setConfig.settings.late.enabled ? readOptionalDate(setConfig.settings.late.onTimeAt, 'onTimeAt') : null)
+    const latePolicy = setConfig ? setConfig.settings.late : null;
+    const countLate = latePolicy ? latePolicy.enabled : rule === 'homework';
+    const penaltySince = latePolicy
+        ? (latePolicy.enabled ? readOptionalDate(latePolicy.onTimeAt, 'onTimeAt') : null)
         : countLate ? readOptionalDate(doc.penaltySince, 'penaltySince') : null;
     const isExam = rule === 'exam';
     const rows = await loadStatusRows(
@@ -419,7 +432,7 @@ async function participantsForContainer(
     for (const row of rows) {
         const enrolled = practice ? row.enroll === 1 : row.attend === 1;
         if (!enrolled) continue;
-        rememberFact(facts, readUid(row), readStatusFact(row, { isExam, penaltySince, countLate }));
+        rememberFact(facts, readUid(row), readStatusFact(row, { isExam, penaltySince, countLate, latePolicy }));
         if (facts.size > PARTICIPANT_LIMIT) tooManyParticipants();
     }
     if (withRoster && !practice && ('setConfig' in doc || 'legacyDeadline' in doc)) {

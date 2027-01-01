@@ -393,11 +393,16 @@ function winningSubtasks(settings: ScoringSettings, ordered: readonly CodeAttemp
     const { subtasks } = resolveWinningSubtasks(settings, ordered, pointEntry);
     const projected = new Map<string, CodeScore>();
     for (const [key, item] of subtasks) {
-        const score = !pointEntry
-            ? item.score
-            : pointEntry.excluded || item.score <= 0
-              ? 0
-              : roundPaperPoints(item.share * pointEntry.points);
+        let score: number;
+        if (!pointEntry) {
+            score = item.score;
+        } else if (pointEntry.excluded) {
+            score = 0;
+        } else {
+            if (!Number.isFinite(item.score)) throw new TypeError('set_points_invalid');
+            score = item.score <= 0 ? 0 : item.share * pointEntry.points;
+            if (!Number.isFinite(score)) throw new TypeError('set_points_invalid');
+        }
         projected.set(key, { score, status: item.status, acceptedAt: item.acceptedAt, recordId: item.recordId });
     }
     return projected;
@@ -416,7 +421,16 @@ function* scoredAttempts(
     pointEntry?: SetProblemPoints,
 ): Generator<ScoredAttemptEntry> {
     const useLegacyRetryRound =
-        settings.codePolicy === 'retry_decay' && (!pointEntry || ordered.every((attempt) => attemptDenom(attempt, pointEntry) === 100));
+        settings.codePolicy === 'retry_decay'
+        && (!pointEntry
+            || ordered
+                .filter(
+                    (attempt) =>
+                        attempt.status !== STATUS.STATUS_COMPILE_ERROR
+                        && attempt.status !== STATUS.STATUS_FORMAT_ERROR
+                        && (attempt.status !== STATUS.STATUS_SYSTEM_ERROR || !Number.isFinite(attempt.score) || attempt.score > 0),
+                )
+                .every((attempt) => attemptDenom(attempt, pointEntry) === 100));
     let tries = 0;
     for (const attempt of ordered) {
         if (settings.codePolicy === 'retry_decay') {
@@ -435,6 +449,7 @@ function* scoredAttempts(
                 yield { attempt, score: paperAwardForAttempt(pointEntry, eff, 100), compareNum: eff, compareDenom: 100 };
                 continue;
             }
+            if (!pointEntry.excluded && valid && !Number.isFinite(attempt.score)) throw new TypeError('set_points_invalid');
             const denom = attemptDenom(attempt, pointEntry);
             const late = lateCoefficient(settings, attempt.acceptedAt);
             const eff = valid ? decay * attempt.score * late : 0;

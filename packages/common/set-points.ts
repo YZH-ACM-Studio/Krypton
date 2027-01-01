@@ -53,7 +53,9 @@ export function paperAward(entry: SetProblemPoints, raw: number): number {
 }
 
 export function paperAwardForAttempt(entry: SetProblemPoints, raw: number, judgeMaxScore?: number | null): number {
-    if (entry.excluded || raw <= 0) return 0;
+    if (entry.excluded) return 0;
+    if (!Number.isFinite(raw)) throw new TypeError('set_points_invalid');
+    if (raw <= 0) return 0;
     const denom = effectiveJudgeMax(judgeMaxScore, entry.rawMax);
     return paperAward({ ...entry, rawMax: denom }, raw);
 }

@@ -1,4 +1,4 @@
-import { effectiveJudgeMax, isRecord, paperAwardForAttempt, STATUS } from '@hydrooj/common';
+import { isRecord, paperAwardForAttempt, STATUS } from '@hydrooj/common';
 import {
   acknowledgeCodeSubmission,
   codeDraftScope,
@@ -566,7 +566,23 @@ function SubmissionHistoryImpl({
               </tr>
             </thead>
             <tbody>
-              {rows.map((row) => (
+              {rows.map((row) => {
+                const resolved = row.score !== null && !preScaled && paperScore !== null
+                  ? resolveDisplayScore({ score: paperScore, rawMax }, row.score, row.judgeMaxScore)
+                  : null;
+                const scoreTitle = row.score !== null && !preScaled && resolved?.scaled && resolved.denom !== null
+                  ? `评测原始分 ${row.score}/${resolved.denom}`
+                  : row.score !== null && !preScaled && row.judgeMaxScore !== null && row.judgeMaxScore > 0
+                    ? `评测原始分 ${row.score}/${row.judgeMaxScore}`
+                    : undefined;
+                const scoreCell = row.score === null
+                  ? '—'
+                  : paperScore !== null && preScaled
+                    ? `${row.score} / ${paperScore}`
+                    : resolved?.scaled && paperScore !== null
+                      ? `${resolved.text} / ${paperScore}`
+                      : row.score;
+                return (
                 <tr key={row.id} className="border-b border-line-subtle last:border-0 hover:bg-surface-hover">
                   <td className="whitespace-nowrap px-3 py-1.5">{row.status === null ? '—' : <Verdict status={row.status} compact />}</td>
                   <td className="whitespace-nowrap px-3 py-1.5 text-fg">
@@ -574,19 +590,9 @@ function SubmissionHistoryImpl({
                   </td>
                   <td
                     className="px-3 py-1.5 text-right font-mono tabular"
-                    title={row.score !== null && !preScaled && paperScore !== null
-                      ? `评测原始分 ${row.score}/${effectiveJudgeMax(row.judgeMaxScore, rawMax ?? 100)}`
-                      : row.score !== null && !preScaled && row.judgeMaxScore !== null && row.judgeMaxScore > 0
-                        ? `评测原始分 ${row.score}/${row.judgeMaxScore}`
-                        : undefined}
+                    title={scoreTitle}
                   >
-                    {row.score === null
-                      ? '—'
-                      : paperScore !== null
-                        ? preScaled
-                          ? `${row.score} / ${paperScore}`
-                          : `${formatScaledScore(paperScore, row.score, rawMax, row.judgeMaxScore)} / ${paperScore}`
-                        : row.score}
+                    {scoreCell}
                   </td>
                   <td className="px-3 py-1.5 text-right font-mono tabular">{row.time === null ? '—' : `${Math.round(row.time)} ms`}</td>
                   <td className="px-3 py-1.5 text-right font-mono tabular">{formatMemory(row.memory)}</td>
@@ -597,7 +603,8 @@ function SubmissionHistoryImpl({
                     ) : null}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         ) : null}
@@ -928,16 +935,37 @@ function showVerdict(ws: SetWorkspace, item: WsItem): boolean {
   return ws.verdictVisible;
 }
 
-/** Judge records retain the original problem scale. */
-function formatScaledScore(
-  itemScore: number,
+function formatScoreNumber(value: number): string {
+  const rounded = Math.round(value * 100) / 100;
+  return String(Object.is(rounded, -0) ? 0 : rounded);
+}
+
+/**
+ * Resolve paper-scaled score for a code attempt.
+ * - Returns `null` when the problem is excluded or has no positive paper maximum.
+ * - Uses `judgeMaxScore` when valid (> 0), else `item.rawMax` when valid (> 0).
+ * - Never invents `rawMax = 100` when both `item.rawMax` and `judgeMaxScore` are absent
+ *   (legacy non-configured sets with pre-snapshot records) and never divides by `rawMax <= 0`.
+ */
+function resolveDisplayScore(
+  item: Pick<WsItem, 'score' | 'rawMax' | 'excluded'>,
   recordScore: number,
-  rawMax = 100,
   judgeMaxScore?: number | null,
-): string {
-  const value = paperAwardForAttempt({ points: itemScore, rawMax }, recordScore, judgeMaxScore);
+): { text: string; scaled: boolean; denom: number | null } | null {
+  if (item.excluded || !Number.isFinite(item.score) || item.score <= 0) return null;
+  const validJudgeMax = typeof judgeMaxScore === 'number' && Number.isFinite(judgeMaxScore) && judgeMaxScore > 0
+    ? judgeMaxScore
+    : null;
+  const validRawMax = typeof item.rawMax === 'number' && Number.isFinite(item.rawMax) && item.rawMax > 0
+    ? item.rawMax
+    : null;
+  const denom = validJudgeMax ?? validRawMax;
+  if (denom === null) {
+    return { text: formatScoreNumber(recordScore), scaled: false, denom: null };
+  }
+  const value = paperAwardForAttempt({ points: item.score, rawMax: denom }, recordScore, validJudgeMax);
   if (!Number.isFinite(value)) throw new TypeError('得分无法换算');
-  return String(Math.round(value * 100) / 100);
+  return { text: formatScoreNumber(value), scaled: true, denom };
 }
 
 function classifySubmit(body: Record<string, unknown>): { kind: 'rid'; rid: string } | { kind: 'deferred' } {
@@ -1667,8 +1695,11 @@ function ProgramProblemPageImpl({
     [showStructuredPretest, pretestUrl, recordDetailTemplate, samples],
   );
   const acm = !ws.practice && isAcmWorkspace(ws);
-  const scoreText = result && !deferred && !judging && result.score !== null && (!acm || !reveal) && (ws.practice || contestPostPractice || (item.feedback ? item.feedback.score : reveal))
-    ? `${ws.practice || contestPostPractice ? '补题得分' : '得分'} ${formatScaledScore(item.score, result.score, item.rawMax, result.judgeMaxScore)} / ${item.score}`
+  const resolvedResultScore = result && !deferred && !judging && result.score !== null && (!acm || !reveal) && (ws.practice || contestPostPractice || (item.feedback ? item.feedback.score : reveal))
+    ? resolveDisplayScore(item, result.score, result.judgeMaxScore)
+    : null;
+  const scoreText = resolvedResultScore
+    ? `${ws.practice || contestPostPractice ? '补题得分' : '得分'} ${resolvedResultScore.text}${resolvedResultScore.scaled ? ` / ${item.score}` : ''}`
     : null;
   const passed = result?.status === 1;
   const attemptText = result && !deferred && !judging && reveal && result.status !== null && acm && seenSubmits > 0

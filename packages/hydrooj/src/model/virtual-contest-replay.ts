@@ -35,7 +35,7 @@ async function loadReplayFacts(tdoc: Tdoc): Promise<ReplayPaper['facts']> {
 async function loadSource(tdoc: Tdoc) {
     const { domainId, docId: tid } = tdoc;
     const config = tdoc.setConfig && readStoredSetConfig(tdoc);
-    const statuses = contest.getMultiStatus(domainId, { docId: tid });
+    const statuses = contest.getMultiStatus(domainId, config ? { docId: tid, uid: { $gt: 1 }, attend: 1 } : { docId: tid });
     const [official, rounds, facts] = await Promise.all([
         statuses.project<LegacyReplayStatus>(config ? { uid: 1, unrank: 1 } : {
             uid: 1, unrank: 1, startAt: 1, score: 1, accept: 1, time: 1, detail: 1,

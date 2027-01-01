@@ -96,7 +96,7 @@ function formBody(type: TeachType, raw: unknown, current: PaperState): URLSearch
 
 async function savePaperPoints(path: string, paper: PaperState): Promise<number> {
   if (paper.revision === undefined) throw new Error('请刷新组卷页后保存卷内分值。');
-  const syncRawMax = paper.items.filter((item) => item.syncRawMax).map((item) => item.docId);
+  const syncRawMax = paper.items.filter((item) => item.syncRawMax && !item.excluded).map((item) => item.docId);
   const edit = {
     revision: paper.revision, target: paper.target ?? null, points: paperScores(paper),
     ...(paper.draw ? { drawRounds: paper.drawRounds ?? 1 } : {}),

@@ -507,18 +507,23 @@ it('ignores non-finite addProgress while persisting finite incremental progress 
     assert.deepEqual(incCalls.slice(0, 3), [{}, {}, { progress: 50 }]);
 });
 
-it('persists validated judgeMaxScore and subtask maxScore while ignoring invalid values', { timeout: 2000 }, async (t) => {
+it('persists validated judgeMaxScore only on end, unsets stale judgeMaxScore when absent on end, and sanitizes subtasks safely', { timeout: 2000 }, async (t) => {
     t.mock.method(judge.JudgeResultCallbackContext, 'postJudge', async () => {});
-    const setCalls: Record<string, unknown>[] = [];
+    const updateCalls: Array<{ $set: Record<string, unknown>; $unset: Record<string, unknown> }> = [];
     t.mock.method(records, 'update', async (...args: Parameters<typeof records.update>) => {
-        const [, _id, fields] = args;
-        setCalls.push(fields as Record<string, unknown>);
+        const [, _id, fields, , unset] = args;
+        updateCalls.push({
+            $set: (fields ?? {}) as Record<string, unknown>,
+            $unset: (unset ?? {}) as Record<string, unknown>,
+        });
         return { _id, ...fields };
     });
-    const ctx = new judge.JudgeResultCallbackContext({ broadcast() {} } as any, job());
     const third = 100 / 3;
+
+    // 1. next() must NEVER write judgeMaxScore even when positive; end() with valid > 0 persists it and does NOT unset it
+    const ctx = new judge.JudgeResultCallbackContext({ broadcast() {} } as any, job());
     await ctx.next({
-        judgeMaxScore: -10,
+        judgeMaxScore: 20,
         subtasks: {
             1: { type: SubtaskType.sum, score: 10, maxScore: Number.NaN, status: STATUS.STATUS_WRONG_ANSWER },
         },
@@ -529,22 +534,51 @@ it('persists validated judgeMaxScore and subtask maxScore while ignoring invalid
             1: { type: SubtaskType.sum, score: third, maxScore: third, status: STATUS.STATUS_ACCEPTED },
         },
     });
+    const pollutedSubtasks = JSON.parse(
+        '{"__proto__":{"score":100,"maxScore":100,"status":1},"constructor":{"score":100,"status":1},"prototype":{"score":100,"status":1},"1":{"type":"sum","score":10,"maxScore":10,"status":1},"2":{"type":"sum","score":33.333333333333336,"maxScore":33.333333333333336,"status":1},"3":null,"4":[1,2,3],"5":"bad"}',
+    );
     await ctx.end({
         status: STATUS.STATUS_ACCEPTED,
         score: 25,
         judgeMaxScore: 25.000000000000004,
-        subtasks: {
-            1: { type: SubtaskType.sum, score: 10, maxScore: 10, status: STATUS.STATUS_ACCEPTED },
-            2: { type: SubtaskType.sum, score: third, maxScore: third, status: STATUS.STATUS_ACCEPTED },
-        },
+        subtasks: pollutedSubtasks,
     });
     await ctx;
-    assert.equal('judgeMaxScore' in setCalls[0], false);
-    assert.equal('maxScore' in (setCalls[0].subtasks as Record<number, Record<string, unknown>>)[1], false);
-    assert.equal('judgeMaxScore' in setCalls[1], false);
-    assert.equal((setCalls[1].subtasks as Record<number, { score: number; maxScore?: number }>)[1].maxScore, third);
-    assert.equal((setCalls[1].subtasks as Record<number, { score: number; maxScore?: number }>)[1].score, third);
-    assert.equal(setCalls[2].judgeMaxScore, 25);
-    assert.equal((setCalls[2].subtasks as Record<number, { maxScore?: number }>)[1].maxScore, 10);
-    assert.equal((setCalls[2].subtasks as Record<number, { maxScore?: number }>)[2].maxScore, third);
+    assert.equal('judgeMaxScore' in updateCalls[0].$set, false);
+    assert.equal('maxScore' in (updateCalls[0].$set.subtasks as Record<number, Record<string, unknown>>)[1], false);
+    assert.equal('judgeMaxScore' in updateCalls[1].$set, false);
+    assert.equal((updateCalls[1].$set.subtasks as Record<number, { score: number; maxScore?: number }>)[1].maxScore, third);
+    assert.equal((updateCalls[1].$set.subtasks as Record<number, { score: number; maxScore?: number }>)[1].score, third);
+    assert.equal(updateCalls[2].$set.judgeMaxScore, 25);
+    assert.equal('judgeMaxScore' in updateCalls[2].$unset, false);
+    const savedSubtasks = updateCalls[2].$set.subtasks as Record<string, { maxScore?: number }>;
+    assert.deepEqual(Object.keys(savedSubtasks).sort(), ['1', '2']);
+    assert.equal(Object.getPrototypeOf(savedSubtasks), Object.prototype);
+    assert.equal(savedSubtasks['1'].maxScore, 10);
+    assert.equal(savedSubtasks['2'].maxScore, third);
+
+    // 2. end() without valid judgeMaxScore (SE / vjudge stripped / failed hackRejudge) & static end() MUST $unset judgeMaxScore
+    const seCtx = new judge.JudgeResultCallbackContext({ broadcast() {} } as any, job());
+    await seCtx.end({ status: STATUS.STATUS_SYSTEM_ERROR, score: 0, subtasks: ['invalid'] as unknown as Record<number, any> });
+    await seCtx;
+    assert.equal('judgeMaxScore' in updateCalls[3].$set, false);
+    assert.equal('subtasks' in updateCalls[3].$set, false);
+    assert.equal(updateCalls[3].$unset.judgeMaxScore, '');
+
+    const prevApp = (global as any).app;
+    (global as any).app = { broadcast() {} };
+    try {
+        await judge.JudgeResultCallbackContext.end('system', new ObjectId(), { status: STATUS.STATUS_SYSTEM_ERROR, score: 0 });
+    } finally {
+        if (prevApp === undefined) delete (global as any).app;
+        else (global as any).app = prevApp;
+    }
+    assert.equal('judgeMaxScore' in updateCalls[4].$set, false);
+    assert.equal(updateCalls[4].$unset.judgeMaxScore, '');
+
+    // 3. Passing hackRejudge calls end(undefined) and MUST NOT write/unset existing record
+    const noopCtx = new judge.JudgeResultCallbackContext({ broadcast() {} } as any, { ...job(), meta: { hackRejudge: true } });
+    await noopCtx.end(undefined);
+    await noopCtx;
+    assert.equal(updateCalls.length, 5);
 });

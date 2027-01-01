@@ -1714,4 +1714,14 @@ describe('configured sets runtime integrations', () => {
         expect(shown.score).to.equal(20);
         expect(shown.judgeMaxScore).to.equal(20);
     });
+
+    it('writes setAcceptedAt into configured contest journal during contest.updateStatus (#857 P2-4)', async () => {
+        const round = addRound(1);
+        const exactAcceptedAt = new Date('2026-10-16T08:00:00.500Z');
+        const rdoc = addRecord(round._id, 100, exactAcceptedAt);
+        await contest.updateStatus('test', storedContest.docId, 7, rdoc._id, 1, rdoc);
+        const statusRow = (data.get('document.status') ?? []).find((row) => row.uid === 7);
+        const journalEntry = statusRow?.journal?.find((entry: { rid: ObjectId }) => entry.rid.equals(rdoc._id));
+        expect(journalEntry?.setAcceptedAt).to.deep.equal(exactAcceptedAt);
+    });
 });

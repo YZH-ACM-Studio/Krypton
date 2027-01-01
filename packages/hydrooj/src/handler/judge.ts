@@ -44,7 +44,29 @@ function parseCaseResult(body: TestCase): Required<TestCase> {
     };
 }
 
-function processPayload(body: Partial<JudgeResultBody>) {
+const FORBIDDEN_SUBTASK_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function sanitizeSubtasks(raw: unknown): Record<number, SubtaskResult> | undefined {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const normalizedSubtasks: Record<number, SubtaskResult> = {};
+    for (const [key, item] of Object.entries(raw)) {
+        if (FORBIDDEN_SUBTASK_KEYS.has(key)) continue;
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const entry = { ...(item as SubtaskResult) };
+        if ('maxScore' in entry && (typeof entry.maxScore !== 'number' || !Number.isFinite(entry.maxScore) || entry.maxScore < 0)) {
+            delete entry.maxScore;
+        }
+        Object.defineProperty(normalizedSubtasks, key, {
+            value: entry,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+        });
+    }
+    return normalizedSubtasks;
+}
+
+function processPayload(body: Partial<JudgeResultBody>, options: { includeJudgeMaxScore?: boolean } = {}) {
     const $set: Partial<RecordDoc> = {};
     const $push: any = {};
     const $unset: any = {};
@@ -63,29 +85,23 @@ function processPayload(body: Partial<JudgeResultBody>) {
         $push.compilerTexts = body.compilerText;
     }
     if (body.status) $set.status = body.status;
+    const normalizedSubtasks = sanitizeSubtasks(body.subtasks);
     if (Number.isFinite(body.score)) {
         // Paper scaling needs the same precision as the sum of the configured subtask maxima.
-        $set.score = body.subtasks && Object.keys(body.subtasks).length ? addJudgeScores(0, body.score) : truncateJudgeScore(body.score);
+        $set.score = normalizedSubtasks && Object.keys(normalizedSubtasks).length ? addJudgeScores(0, body.score) : truncateJudgeScore(body.score);
     }
-    if (typeof body.judgeMaxScore === 'number' && Number.isFinite(body.judgeMaxScore) && body.judgeMaxScore > 0) {
+    if (
+        options.includeJudgeMaxScore === true
+        && typeof body.judgeMaxScore === 'number'
+        && Number.isFinite(body.judgeMaxScore)
+        && body.judgeMaxScore > 0
+    ) {
         $set.judgeMaxScore = addJudgeScores(0, body.judgeMaxScore);
     }
     if (Number.isFinite(body.time)) $set.time = body.time;
     if (Number.isFinite(body.memory)) $set.memory = body.memory;
     if (body.progress !== undefined) $set.progress = body.progress;
-    if (body.subtasks) {
-        const normalizedSubtasks: Record<number, SubtaskResult> = {};
-        for (const [key, item] of Object.entries(body.subtasks)) {
-            if (!item || typeof item !== 'object') {
-                normalizedSubtasks[key as any] = item;
-                continue;
-            }
-            const entry = { ...item };
-            if ('maxScore' in entry && (typeof entry.maxScore !== 'number' || !Number.isFinite(entry.maxScore) || entry.maxScore < 0)) {
-                delete entry.maxScore;
-            }
-            normalizedSubtasks[key as any] = entry;
-        }
+    if (normalizedSubtasks !== undefined) {
         $set.subtasks = normalizedSubtasks;
     }
     if (Number.isFinite(body.addProgress)) $inc.progress = body.addProgress;
@@ -130,7 +146,7 @@ export class JudgeResultCallbackContext {
     }
 
     async _next(body: Partial<JudgeResultBody>) {
-        const { $set, $push, $unset, $inc } = processPayload(body);
+        const { $set, $push, $unset, $inc } = processPayload(body, { includeJudgeMaxScore: false });
         if (this.meta?.rejudge === 'controlled') {
             await record.collHistory.updateOne(
                 {
@@ -160,7 +176,7 @@ export class JudgeResultCallbackContext {
     }
 
     static async next(domainId: string, rid: ObjectId, body: Partial<JudgeResultBody>) {
-        const { $set, $push, $unset, $inc } = processPayload(body);
+        const { $set, $push, $unset, $inc } = processPayload(body, { includeJudgeMaxScore: false });
         body.key = 'next';
         const rdoc = await record.update(domainId, rid, $set, $push, $unset, $inc, { judgeRun: null });
         if (rdoc) app.broadcast('record/change', rdoc, $set, $push, body);
@@ -233,8 +249,8 @@ export class JudgeResultCallbackContext {
     }
 
     async _end(body: Partial<JudgeResultBody>, onlyIfUnjudged = false) {
-        const { $set, $push } = processPayload(body);
-        const $unset: any = { progress: '' };
+        const { $set, $push } = processPayload(body, { includeJudgeMaxScore: true });
+        const $unset: any = { progress: '', ...($set.judgeMaxScore === undefined ? { judgeMaxScore: '' } : {}) };
         $set.judgeAt = new Date();
         $set.judger = body.judger ?? 1;
 
@@ -268,8 +284,8 @@ export class JudgeResultCallbackContext {
     }
 
     static async end(domainId: string, rid: ObjectId, body: Partial<JudgeResultBody>) {
-        const { $set, $push } = processPayload(body);
-        const $unset: any = { progress: '' };
+        const { $set, $push } = processPayload(body, { includeJudgeMaxScore: true });
+        const $unset: any = { progress: '', ...($set.judgeMaxScore === undefined ? { judgeMaxScore: '' } : {}) };
         $set.judgeAt = new Date();
         $set.judger = body.judger ?? 1;
         const rdoc = await record.update(domainId, rid, $set, $push, $unset, undefined, { judgeRun: null });

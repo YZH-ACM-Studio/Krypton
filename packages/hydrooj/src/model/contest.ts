@@ -2015,6 +2015,7 @@ export async function updateStatus(domainId: string, tid: ObjectId, uid: number,
                 const tsdoc = await document.revPushStatus(domainId, document.TYPE_CONTEST, tid, uid, 'journal', {
                     rid, pid, status: currentRecord.status, score: currentRecord.score,
                     subtasks: currentRecord.subtasks, lang: currentRecord.lang,
+                    ...(currentRecord.setAcceptedAt ? { setAcceptedAt: currentRecord.setAcceptedAt } : {}),
                     ...(manual === true ? { manual: true as const } : {}),
                 }, 'rid');
                 const projected = await projectParticipantStatus(domainId, tid, uid, undefined, currentRecord.setRoundId);
@@ -2804,8 +2805,11 @@ export async function getScoreboardStudentNames(tdoc: Tdoc, uids: number[]): Pro
     return Object.fromEntries(Object.entries(students).map(([uid, student]) => [uid, student.realName]));
 }
 
-export async function hasStartedSetRounds(domainId: string, tid: ObjectId): Promise<boolean> {
-    return Boolean(await db.collection('contest.rounds').findOne({ domainId, tid }, { projection: { _id: 1 } }));
+export async function listUnlockedSetRoundIds(domainId: string, tid: ObjectId): Promise<ObjectId[]> {
+    const rows = await db.collection('contest.rounds')
+        .find({ domainId, tid, 'legacy.scoreLocked': { $ne: true } }, { projection: { _id: 1 } })
+        .toArray();
+    return rows.map((row) => row._id).filter((id): id is ObjectId => id instanceof ObjectId);
 }
 
 export async function getScoreboard(
@@ -3297,7 +3301,7 @@ global.Hydro.model.contest = {
     getAcmGradeRows,
     getTeachGradeBoard,
     getScoreboard,
-    hasStartedSetRounds,
+    listUnlockedSetRoundIds,
     getScoreboardStudentNames,
     getTeamScoreboardEntries,
     addClarification,

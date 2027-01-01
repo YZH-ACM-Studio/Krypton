@@ -259,7 +259,7 @@ export async function scoreWorkspaceProblems(
         const entry = tdoc.setPoints && paperPointEntry(tdoc.setPoints, problem.pid);
         const rawMax = entry?.rawMax ?? judgePointMaximum(problem.kind, configs?.[problem.pid]?.config);
         return { ...problem, score: entry?.excluded ? 0 : paperProblemMaximum(tdoc, problem.pid, rawMax),
-            ...(tdoc.setConfig || entry ? { rawMax } : {}), ...(entry?.excluded ? { excluded: true } : {}) };
+            ...(tdoc.setConfig || entry || rawMax > 0 ? { rawMax } : {}), ...(entry?.excluded ? { excluded: true } : {}) };
     });
 }
 

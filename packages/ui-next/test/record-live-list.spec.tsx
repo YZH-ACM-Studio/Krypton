@@ -262,4 +262,36 @@ describe('record list filters, exam mode isolation & cross-domain allDomain rout
     expect(score25.className).toContain('text-success-fg');
     expect(score25.parentElement?.textContent).toBe('25/25');
   });
+
+  it('clears stale judgeMaxScore when a cancel score-action HTTP response omits it (P1-1)', async () => {
+    const user = userEvent.setup();
+    const rid = '68a0000000000000000000c1';
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({
+      rdoc: { _id: rid, pid: 1001, uid: 7, lang: 'c', status: 9, score: 0 },
+      recordScoreAction: null,
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap({
+          page: 1,
+          pageSize: 20,
+          rdocs: [{ _id: rid, pid: 1001, uid: 7, lang: 'c', score: 20, judgeMaxScore: 20, status: 1 }],
+          pdict: { 1001: { title: '测试题' } },
+          recordScoreActions: {
+            [rid]: { kind: 'cancel', expectedStatus: 1, expectedJudgeAt: '2026-12-01T00:00:00.000Z' },
+          },
+        })}
+      >
+        <RecordsPage />
+      </BootstrapProvider>,
+    );
+
+    expect(screen.getByText('/20')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '取消成绩' }));
+    await user.click(await screen.findByRole('button', { name: '确认取消成绩' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText('/20')).toBeNull();
+    expect(screen.getByText('0')).toBeVisible();
+  });
 });

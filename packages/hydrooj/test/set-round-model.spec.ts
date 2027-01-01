@@ -987,4 +987,25 @@ it('persists judgeMaxScore on contest.answers in saveOfficialKind so stale rawMa
         { 1: { rawMax: 100, points: 20 } },
     );
     assert.equal(scored.total, 20);
+
+    // Updating existing answer to a 0-point objective config MUST $unset stale judgeMaxScore in contest.answers
+    problems.set(1, {
+        problemKind: 'blank',
+        config: {
+            type: 'objective',
+            answers: {
+                q1: ['foo', 0, { kind: 'blank' }],
+                q2: ['bar', 0, { kind: 'blank' }],
+            },
+        },
+    });
+    await model.saveOfficialKind({
+        ...save(opened, 'obj-zero', new Date(+baseTime + 1000)),
+        kind: 'blank',
+        items: [{ pid: 1, body: { q1: 'foo', q2: 'baz' }, baseVersion: 1 }],
+    });
+    const cleared = coll('contest.answers').docs.find((doc) => doc.pid === 1);
+    assert.ok(cleared);
+    assert.equal(cleared.version, 2);
+    assert.equal('judgeMaxScore' in cleared, false);
 });

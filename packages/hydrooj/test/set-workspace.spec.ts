@@ -5,6 +5,7 @@ import { createDraftConfig, EXAM_PAPER_FINALIZE_GRACE_MS, EXAM_PAPER_HOUR_MS, SE
 import type { Tdoc } from '../src/interface';
 import {
     buildSetWorkspace,
+    scoreWorkspaceProblems,
     workspaceInfo,
     workspacePhase,
     type DraftFacts,
@@ -1765,5 +1766,39 @@ describe('configured problem-set workspace', () => {
             expect(other.phase, kind).to.equal('ended');
             expect(other.action.canSubmit, kind).to.equal(false);
         }
+    });
+
+    it('forwards rawMax > 0 in scoreWorkspaceProblems for legacy non-configured sets so 20x100% and 100x25% stay distinct (#872)', async () => {
+        const legacyHomework = {
+            score: { 1: 100, 2: 25, 3: 100 },
+        };
+        const model = {
+            async getList() {
+                return {
+                    1: { docId: 1, config: { type: 'default', maxScore: 20 } },
+                    2: { docId: 2, config: { type: 'default', maxScore: 100 } },
+                    3: { docId: 3, config: { type: 'default', maxScore: 0 } },
+                };
+            },
+        };
+        const scored = await scoreWorkspaceProblems(model as never, 'system', legacyHomework, [
+            { pid: 1, title: 'PAT20', kind: 'programming', judged: true },
+            { pid: 2, title: 'Weighted25', kind: 'programming', judged: true },
+            { pid: 3, title: 'ZeroMax', kind: 'programming', judged: true },
+        ]);
+        expect(scored[0]).to.include({ pid: 1, score: 20, rawMax: 20 });
+        expect(scored[1]).to.include({ pid: 2, score: 25, rawMax: 100 });
+        expect(scored[2].score).to.equal(0);
+        expect(Object.hasOwn(scored[2], 'rawMax')).to.equal(false);
+
+        const ws = buildSetWorkspace(input({
+            tdoc: contestDoc(openHomework),
+            tsdoc: statusOf({ attend: 1 }),
+            problems: scored,
+        }));
+        const items = ws.groups.flatMap((group) => group.items);
+        expect(items.find((item) => item.pid === 1)?.rawMax).to.equal(20);
+        expect(items.find((item) => item.pid === 2)?.rawMax).to.equal(100);
+        expect(items.find((item) => item.pid === 3)?.rawMax).to.equal(undefined);
     });
 });

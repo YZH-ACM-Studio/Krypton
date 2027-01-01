@@ -1325,7 +1325,7 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
         const allRev = await record.collHistory.find({ rid }).project({ _id: 1, judgeAt: 1 }).sort({ _id: -1 }).toArray();
         const allRevs: Record<string, Date> = Object.fromEntries(allRev.map((i) => [i._id.toString(), i.judgeAt]));
         if (rev && allRevs[rev.toString()]) {
-            rdoc = { ...rdoc, ...omit(await record.collHistory.findOne({ _id: rev }), ['_id']), progress: null };
+            rdoc = { ...omit(rdoc, ['judgeMaxScore']), ...omit(await record.collHistory.findOne({ _id: rev }), ['_id']), progress: null };
         }
         let detailContestAccess: ResolvedTeachAccess | null = null;
         const detailNow = new Date();

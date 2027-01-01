@@ -133,7 +133,20 @@ export function composeReducer(state: ComposeState, action: ComposeAction): Comp
     case 'setTarget':
       return { ...state, current: { ...state.current, target: action.target } };
     case 'toggleExcluded':
-      return { ...state, current: { ...state.current, items: state.current.items.map((item) => item.docId === action.docId ? { ...item, excluded: !item.excluded } : item) } };
+      return {
+        ...state,
+        current: {
+          ...state.current,
+          items: state.current.items.map((item) => {
+            if (item.docId !== action.docId) return item;
+            const nextExcluded = !item.excluded;
+            if (!nextExcluded) return { ...item, excluded: false };
+            const nextItem: PaperItem = { ...item, excluded: true };
+            delete nextItem.syncRawMax;
+            return nextItem;
+          }),
+        },
+      };
     case 'setItemScore':
       return applyPaper(state, (paper) => setItemScore(paper, action.docId, action.score));
     case 'setPaperHint':

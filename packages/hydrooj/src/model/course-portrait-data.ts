@@ -3,6 +3,7 @@ import {
     effectiveJudgeMax,
     paperProblemMaximum,
     readStoredSetConfig,
+    roundEffectiveEnd,
     scoreboardRoundMaximum,
     selectRound,
     STATUS,
@@ -727,12 +728,20 @@ export async function collectCoursePortraitData(params: {
             const byUid = new Map<number, StoredRoundLite[]>();
             for (const r of allRounds) {
                 const uid = Number(r.participantKey.slice(2));
+                const effective = r.state === 'open' && r.startedAt instanceof Date && cdoc.endAt instanceof Date
+                    ? (() => {
+                        const deadline = roundEffectiveEnd(cfg.settings, cdoc.endAt, r);
+                        return now.getTime() >= deadline.getTime()
+                            ? { ...r, state: 'closed' as const, closedAt: deadline }
+                            : r;
+                    })()
+                    : r;
                 let arr = byUid.get(uid);
                 if (!arr) {
                     arr = [];
                     byUid.set(uid, arr);
                 }
-                arr.push(r);
+                arr.push(effective);
             }
             const staleKeys: string[] = [];
             for (const [uid, userRounds] of byUid) {
@@ -758,11 +767,13 @@ export async function collectCoursePortraitData(params: {
                 if (!hasActivity) continue;
                 participatedUids.add(uid);
                 if (cfg.settings.codePolicy === 'acm') {
-                    const maxAccept = Math.max(1, (chosen.paperPids?.length || cdoc.pids?.length || 1));
+                    const activeRound = live?.setRoundId
+                        ? userRounds.find((r) => r._id.equals(live.setRoundId!)) ?? chosen
+                        : chosen;
+                    const maxAccept = Math.max(1, (activeRound.paperPids?.length || cdoc.pids?.length || 1));
                     scoresByUid.set(uid, Math.max(0, Math.min(1, (accept || 0) / maxAccept)));
                 } else {
-                    const liveMaxPts = live?.maxPoints;
-                    const maxPts = liveMaxPts !== undefined ? liveMaxPts : scoreboardRoundMaximum(cdoc, chosen, rawMaximum);
+                    const maxPts = live !== undefined ? live.maxPoints : scoreboardRoundMaximum(cdoc, chosen, rawMaximum);
                     scoresByUid.set(uid, maxPts ? Math.max(0, Math.min(1, total / maxPts)) : null);
                 }
             }

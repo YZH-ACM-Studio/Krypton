@@ -66,19 +66,28 @@ const genericRelativeStub = new Proxy(
     },
 );
 
+const syncRawMaxCalls: Array<{ domainId: string; pid: number }> = [];
 const problemPath = require.resolve('../src/model/problem.ts');
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
     if (parent?.filename === problemPath) {
         if (request === '../service/bus') return originalLoad.call(this, request, parent, isMain);
         if (request === '../lib/problem-testdata-files') return originalLoad.call(this, request, parent, isMain);
+        if (request === '../lib/set-points-sync') {
+            return {
+                syncUnstartedSetRawMaxForProblem: async (domainId: string, pid: number) => {
+                    syncRawMaxCalls.push({ domainId, pid });
+                    return { updatedSets: [], driftedActiveSets: [], skippedZeroSets: [] };
+                },
+            };
+        }
         if (request === './document') return documentStub;
         if (request === './storage') return storageStub;
         if (request === '../lib/problem-testdata-upload') {
             return { normalizeProblemTestdataUpload: async (_name: string, value: unknown) => value };
         }
         if (request === '../lib/problem-config') {
-            return { isProblemConfigFilename: () => false, parseProblemConfigObject: () => null };
+            return { isProblemConfigFilename: (name: string) => /^config\.ya?ml$/i.test(String(name)), parseProblemConfigObject: () => null };
         }
         if (request === '../error') {
             return new Proxy(
@@ -92,9 +101,12 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
 };
 
 let ProblemModel: any;
+let applyProblemModel: (ctx: any) => Promise<void>;
 try {
     delete require.cache[problemPath];
-    ProblemModel = require(problemPath).default;
+    const mod = require(problemPath);
+    ProblemModel = mod.default;
+    applyProblemModel = mod.apply;
 } finally {
     Module._load = originalLoad;
 }
@@ -204,4 +216,22 @@ describe('problem testdata observer completion contract', () => {
             expect(slowObserverFinished).to.equal(true);
         });
     }
+
+    it('triggers syncUnstartedSetRawMaxForProblem on non-config testdata add/del/rename events (#855 P2-3)', async () => {
+        syncRawMaxCalls.length = 0;
+        const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
+        await applyProblemModel({
+            on(event: string, fn: (...args: unknown[]) => Promise<unknown>) {
+                handlers.set(event, fn);
+            },
+        });
+        await handlers.get('problem/addTestdata')!('system', 7, '2-1.in', {});
+        await handlers.get('problem/delTestdata')!('system', 7, ['2-1.in']);
+        await handlers.get('problem/renameTestdata')!('system', 7, '1-1.in', '2-1.in');
+        expect(syncRawMaxCalls).to.deep.equal([
+            { domainId: 'system', pid: 7 },
+            { domainId: 'system', pid: 7 },
+            { domainId: 'system', pid: 7 },
+        ]);
+    });
 });

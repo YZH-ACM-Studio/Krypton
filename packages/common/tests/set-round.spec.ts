@@ -435,6 +435,11 @@ describe('judgeMaxScore snapshot scaling and mixed-denominator policies', () => 
         expect(paperAwardForAttempt(entry, -5, 25)).to.equal(0);
         expect(paperAwardForAttempt({ points: 0, rawMax: 0 }, 0, undefined)).to.equal(0);
         expect(paperAwardForAttempt({ ...entry, excluded: true }, 25, 25)).to.equal(0);
+        expect(paperAwardForAttempt({ ...entry, excluded: true }, Number.NEGATIVE_INFINITY, 25)).to.equal(0);
+        // Non-finite raw values (-Infinity / +Infinity / NaN) fail fast identically to paperAward.
+        for (const bad of [Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY, Number.NaN]) {
+            expect(() => paperAwardForAttempt(entry, bad, 25)).to.throw(TypeError, 'set_points_invalid');
+        }
         // Existing paperAward signature and behavior stay untouched.
         expect(paperAward(entry, 25)).to.equal(6.25);
     });
@@ -580,6 +585,47 @@ describe('judgeMaxScore snapshot scaling and mixed-denominator policies', () => 
         expect(lateMixedBreakdown.scores.get('lm1')).to.equal(20);
         expect(lateMixedBreakdown.scores.get('lm2')).to.equal(11.88);
         expect(codeScoreForProblem(lateRetry, lateMixed, entry25)).to.include({ recordId: 'lm1', score: 20 });
+
+        // CE/FE/SE with a different denominator (or fallback rawMax) must never flip useLegacyRetryRound
+        // and retroactively reduce an existing 100-scale submission's rounded retry_decay score.
+        const ceAfter100: CodeAttempt[] = [
+            { pid: 1, acceptedAt: t1, score: 10, judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'c1' },
+            { pid: 1, acceptedAt: t2, score: 89, judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'c2' },
+            { pid: 1, acceptedAt: t3, score: 0, judgeMaxScore: 25, status: STATUS.STATUS_COMPILE_ERROR, recordId: 'c3-ce' },
+            { pid: 1, acceptedAt: new Date(+begin + 240_000), score: 0, status: STATUS.STATUS_FORMAT_ERROR, recordId: 'c4-fe' },
+        ];
+        expect(codeScoreForProblem(retry, ceAfter100, { points: 20, rawMax: 25 })).to.include({ recordId: 'c2', score: 17 });
+        expect(codeScoreBreakdown(retry, ceAfter100, undefined, { points: 20, rawMax: 25 }).scores.get('c2')).to.equal(17);
+
+        const seBefore100: CodeAttempt[] = [
+            { pid: 1, acceptedAt: t1, score: 0, status: STATUS.STATUS_SYSTEM_ERROR, recordId: 'se1' },
+            { pid: 1, acceptedAt: t2, score: 70, judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'w2' },
+        ];
+        expect(codeScoreForProblem(retry, seBefore100, { points: 20, rawMax: 20 })).to.include({ recordId: 'w2', score: 13.4 });
+        expect(codeScoreBreakdown(retry, seBefore100, undefined, { points: 20, rawMax: 20 }).scores.get('w2')).to.equal(13.4);
+
+        // Only 0-score CE/FE/SE attempts stay 0 without throwing.
+        const onlyInvalid: CodeAttempt[] = [
+            { pid: 1, acceptedAt: t1, score: 0, judgeMaxScore: 25, status: STATUS.STATUS_COMPILE_ERROR, recordId: 'only-ce' },
+            { pid: 1, acceptedAt: t2, score: 0, status: STATUS.STATUS_SYSTEM_ERROR, recordId: 'only-se' },
+        ];
+        expect(codeScoreForProblem(retry, onlyInvalid, { points: 20, rawMax: 25 })).to.include({ recordId: 'only-ce', score: 0 });
+
+        // Positive-score SE (e.g. earlier subtasks passed before a checker SE) must participate in denominator check
+        // so non-100 partial SE credit is scaled by its real denominator (25) rather than hardcoded 100.
+        const positiveSe: CodeAttempt[] = [
+            { pid: 1, acceptedAt: t1, score: 20, judgeMaxScore: 25, status: STATUS.STATUS_SYSTEM_ERROR, recordId: 'se-partial' },
+        ];
+        expect(codeScoreForProblem(retry, positiveSe, entry25)).to.include({ recordId: 'se-partial', score: 20 });
+        expect(codeScoreBreakdown(retry, positiveSe, undefined, entry25).scores.get('se-partial')).to.equal(20);
+
+        // Positive-score non-100 SE mixed with a 100-scale WA uses continuous mixed-denominator ratio (0.95 * 20/25 * 25 = 19).
+        const mixedPositiveSe: CodeAttempt[] = [
+            { pid: 1, acceptedAt: t1, score: 50, judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'wa-100' },
+            { pid: 1, acceptedAt: t2, score: 20, judgeMaxScore: 25, status: STATUS.STATUS_SYSTEM_ERROR, recordId: 'se-25' },
+        ];
+        expect(codeScoreForProblem(retry, mixedPositiveSe, entry25)).to.include({ recordId: 'se-25', score: 19 });
+        expect(codeScoreBreakdown(retry, mixedPositiveSe, undefined, entry25).scores.get('se-25')).to.equal(19);
     });
 
     it('handles single-denom precision, mixed-denom proportional scaling, overflow clamping, and lateness in subtask_best', () => {
@@ -673,5 +719,29 @@ describe('judgeMaxScore snapshot scaling and mixed-denominator policies', () => 
         const lateBreakdown = codeScoreBreakdown(lateSubBest, lateMixedAttempts, undefined, entry25Stale);
         expect(lateBreakdown.subtasks.get('1')?.recordId).to.equal('lt1');
         expect(lateBreakdown.subtasks.get('2')?.recordId).to.equal('lt3');
+
+        // 5. Tiny positive subtask contributions (each < 0.005 paper points, summing to 0.01) must remain > 0
+        // in codeScoreBreakdown.subtasks so paper exports do not drop genuine contributing submissions.
+        const tinyLate = settings({
+            codePolicy: 'subtask_best',
+            late: { enabled: true, onTimeAt: begin, rules: { 0: 0.4 } },
+        });
+        const tinyEntry: SetProblemPoints = { points: 1, rawMax: 100 };
+        const tinyAttempts: CodeAttempt[] = [
+            {
+                pid: 1, acceptedAt: t1, score: 1, judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'tiny-a',
+                subtasks: { 1: { score: 1, status: STATUS.STATUS_ACCEPTED }, 2: { score: 0, status: STATUS.STATUS_WRONG_ANSWER } },
+            },
+            {
+                pid: 1, acceptedAt: t2, score: 1, judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'tiny-b',
+                subtasks: { 1: { score: 0, status: STATUS.STATUS_WRONG_ANSWER }, 2: { score: 1, status: STATUS.STATUS_ACCEPTED } },
+            },
+        ];
+        expect(codeScoreForProblem(tinyLate, tinyAttempts, tinyEntry)?.score).to.equal(0.01);
+        const tinyBreakdown = codeScoreBreakdown(tinyLate, tinyAttempts, undefined, tinyEntry);
+        expect(tinyBreakdown.subtasks.get('1')?.recordId).to.equal('tiny-a');
+        expect(tinyBreakdown.subtasks.get('1')?.score).to.be.closeTo(0.004, 1e-12);
+        expect(tinyBreakdown.subtasks.get('2')?.recordId).to.equal('tiny-b');
+        expect(tinyBreakdown.subtasks.get('2')?.score).to.be.closeTo(0.004, 1e-12);
     });
 });

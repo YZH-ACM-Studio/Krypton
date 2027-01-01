@@ -315,4 +315,23 @@ describe('compose draft', () => {
     expect(synced.current.hintEditor?.revision).toBe(3);
     expect(synced.locked).toBe(true);
   });
+
+  it('clears syncRawMax when an item is excluded so no ghost resync survives (P2-6)', () => {
+    const drifted = {
+      ...problem(1, 'programming', 20),
+      rawMax: 100,
+      currentRawMax: 20,
+      legacyRawMaxDrift: true,
+    };
+    const running = initialComposeState(
+      { ...makePaper('exam', 'exam', [drifted]), setCodePolicy: 'highest' },
+      'running',
+    );
+    const synced = composeReducer(running, { type: 'syncRawMax', docId: 1, sync: true });
+    expect(synced.current.items[0]?.syncRawMax).toBe(true);
+
+    const excluded = composeReducer(synced, { type: 'toggleExcluded', docId: 1 });
+    expect(excluded.current.items[0]?.excluded).toBe(true);
+    expect(excluded.current.items[0]?.syncRawMax).toBeUndefined();
+  });
 });

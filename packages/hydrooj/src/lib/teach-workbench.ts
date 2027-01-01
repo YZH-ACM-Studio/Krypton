@@ -597,13 +597,13 @@ async function paperProblems(
         return deletedProblem(docId, scoredDoc ? scoredDoc.setPoints?.[docId]?.points ?? null : weight);
     });
     if (scoredDoc && driftedPids.length > 0) {
-        const hasStartedRounds = await contest.hasStartedSetRounds(scoredDoc.domainId, scoredDoc.docId);
-        if (hasStartedRounds) {
+        const unlockedRoundIds = await contest.listUnlockedSetRoundIds(scoredDoc.domainId, scoredDoc.docId);
+        if (unlockedRoundIds.length > 0) {
             const legacyPids = await record.coll.distinct('pid', {
                 domainId: scoredDoc.domainId,
                 contest: scoredDoc.docId,
                 pid: { $in: driftedPids },
-                setRoundId: { $exists: true },
+                setRoundId: { $in: unlockedRoundIds },
                 setAnswerVersion: { $exists: false },
                 hackTarget: { $exists: false },
                 input: { $exists: false },
@@ -611,8 +611,9 @@ async function paperProblems(
                 setPractice: { $exists: false },
                 setPracticePretest: { $exists: false },
                 judgeAt: { $type: 'date' },
+                score: { $gt: 0 },
                 judgeMaxScore: { $not: { $gt: 0 } },
-                status: { $nin: [STATUS.STATUS_CANCELED, STATUS.STATUS_IGNORED] },
+                status: { $nin: [STATUS.STATUS_CANCELED, STATUS.STATUS_IGNORED, STATUS.STATUS_SYSTEM_ERROR] },
                 scoreCancellation: { $exists: false },
             });
             const legacySet = new Set(legacyPids.filter((pid): pid is number => typeof pid === 'number'));

@@ -40,7 +40,7 @@ interface StatusRow {
     enroll?: number;
     startAt?: Date | null;
     paperFinalizedAt?: Date | null;
-    journal?: Array<{ rid: ObjectId; pid?: number }>;
+    journal?: Array<{ rid: ObjectId; pid?: number; setAcceptedAt?: Date }>;
 }
 
 interface Participant {
@@ -455,6 +455,9 @@ function wrapUtils(real: unknown): unknown {
 moduleNamespace._load = function load(this: unknown, request: string, parent: NodeModule | null | undefined, isMain: boolean) {
     if (isParticipants(parent?.filename) && (request === '../service/server' || request === '../service/server.ts')) {
         return serverStub();
+    }
+    if (isParticipants(parent?.filename) && request === '../model/record') {
+        return { __esModule: true, default: { coll: { distinct: async () => [] } } };
     }
     if (isParticipants(parent?.filename) && (request === '../logger' || request === '../logger.ts')) return loggerFacade;
     if (isParticipants(parent?.filename) && isUtilsRequest(request)) {
@@ -1385,24 +1388,39 @@ describe('teach participants', () => {
         expect(Object.hasOwn(recordedStatusProjections[0], 'journal')).to.equal(false);
     });
 
-    it('computes late submissions for configured sets using setConfig.settings.late.onTimeAt rather than legacy penaltySince', async () => {
+    it('computes late submissions for configured sets using lateCoefficient (including late.history and exact-second setAcceptedAt boundary)', async () => {
         const id = new ObjectId();
         const onTimeAt = new Date('2026-10-16T08:00:00.000Z');
+        const historyUntil = new Date('2026-10-17T00:00:00.000Z');
         const lateSec = Math.floor(onTimeAt.getTime() / 1000);
         const onTimeRid = ObjectId.createFromTime(lateSec - 60);
-        const lateRid = ObjectId.createFromTime(lateSec + 120);
+        const sameSecondRid = ObjectId.createFromTime(lateSec);
+        const lateRid = ObjectId.createFromTime(lateSec + 7200);
         const setConfig = createDraftConfig('homework');
         setConfig.publication = 'published';
-        setConfig.settings.late = { enabled: true, onTimeAt, rules: { 0: 0.8 } };
+        // Teacher switched from late penalty to post-deadline practice: late.enabled is now false,
+        // while late.history preserves the prior penalty window.
+        setConfig.settings.late = {
+            enabled: false,
+            practice: true,
+            history: [{ until: historyUntil, endAt: historyUntil, revision: 1, terms: { enabled: true, onTimeAt, rules: { 0: 0.8 } } }],
+        };
         useContest(contestDocument(id, 'homework', { setConfig }));
-        attend(id, 31, { journal: [{ rid: lateRid, pid: 1 }] });
-        attend(id, 32, { journal: [{ rid: onTimeRid, pid: 1 }] });
+        attend(id, 31, { journal: [{ rid: lateRid, pid: 1, setAcceptedAt: new Date('2026-10-16T10:00:00.000Z') }] });
+        attend(id, 32, { journal: [{ rid: onTimeRid, pid: 1, setAcceptedAt: new Date('2026-10-16T07:59:00.000Z') }] });
+        // Same-second boundary: onTimeAt = 08:00:00.000Z, setAcceptedAt = 08:00:00.500Z -> lateCoefficient < 1 -> late: true
+        attend(id, 33, { journal: [{ rid: sameSecondRid, pid: 1, setAcceptedAt: new Date('2026-10-16T08:00:00.500Z') }] });
         directory = new RecordingDirectory({
-            students: [boundStudent(31, 'S031', '迟交配置', []), boundStudent(32, 'S032', '准时配置', [])],
+            students: [
+                boundStudent(31, 'S031', '迟交历史窗口', []),
+                boundStudent(32, 'S032', '准时配置', []),
+                boundStudent(33, 'S033', '同秒迟交边界', []),
+            ],
             groups: [],
         });
         const payload = await readParticipants(manager('homework'), 'homework', id);
         expect(byUid(payload, 31).late).to.equal(true);
         expect(byUid(payload, 32).late).to.equal(false);
+        expect(byUid(payload, 33).late).to.equal(true);
     });
 });

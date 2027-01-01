@@ -568,4 +568,427 @@ describe('Record.judgeMaxScore & cross-view consistency regressions', () => {
         assert.equal('score' in oiProjected, false);
         assert.equal('judgeMaxScore' in oiProjected, false);
     });
+
+    it('writes penaltyScore in virtualSetStats for retry_decay/ledo and annotates problem scorePercentage on configured VP scoreboard (#857 P1-3)', async () => {
+        const contestModel = require('../src/model/contest') as typeof import('../src/model/contest');
+        const { annotateScoreboardPercentages } = require('../src/lib/scoreboard-score-percentage') as typeof import('../src/lib/scoreboard-score-percentage');
+        const { syntheticVirtualContestDoc } = require('../src/lib/virtual-contest') as typeof import('../src/lib/virtual-contest');
+
+        const startAt = at(20_000);
+        const endAt = at(23_600);
+        const ledoSnapshot = {
+            rule: 'ledo' as const,
+            title: 'Retry Decay VP',
+            langs: ['cc'],
+            pids: [101],
+            score: { 101: 100 }, // rawMax=20, points=20 => weight=100
+            setPoints: { 101: { rawMax: 20, points: 20 } },
+            judgedPids: [101],
+            setCodePolicy: 'retry_decay' as const,
+            setLate: { enabled: false as const },
+            sourceBeginAt: at(1000),
+            sourceEndAt: at(4600),
+            durationMs: 3_600_000,
+            lockOffsetMs: null,
+        };
+        const journal = [{ rid: ridAt(20_100), pid: 101, status: STATUS.STATUS_ACCEPTED, score: 20, judgeMaxScore: 20 }];
+        const stats = virtualSetStats(ledoSnapshot, startAt, journal, endAt);
+        assert.equal(stats.score, 20);
+        assert.equal((stats.detail[101] as { penaltyScore?: number }).penaltyScore, 20);
+
+        const boardDoc = syntheticVirtualContestDoc({
+            domainId: 'test',
+            sourceContestId: new ObjectId(),
+            snapshot: ledoSnapshot,
+            startAt,
+            endAt,
+            unlocked: true,
+        });
+        const pdict = { 101: { docId: 101, title: 'P101', nSubmit: 0, nAccept: 0, config: { maxScore: 20 } } };
+        const header = await contestModel.RULES.ledo.scoreboardHeader(
+            { isExport: false, showDisplayName: false },
+            (text: string) => text,
+            boardDoc,
+            pdict as never,
+        );
+        const row = await contestModel.RULES.ledo.scoreboardRow(
+            { isExport: false, showDisplayName: false },
+            (text: string) => text,
+            boardDoc,
+            pdict as never,
+            { _id: 7, uname: 'u7', mail: '', avatar: '' } as never,
+            1,
+            { uid: 7, score: stats.score, accept: stats.accept, time: stats.time, detail: stats.detail, journal } as never,
+        );
+        const total = row.find((cell) => cell.type === 'total_score')!;
+        total.score = 20;
+        total.value = '20/20';
+        total.scorePercentage = 100;
+        const rows = [header, row];
+        annotateScoreboardPercentages(boardDoc, rows, pdict);
+        const problemCell = rows[1].find((cell) => cell.type === 'record')!;
+        assert.equal(problemCell.value, '20');
+        assert.equal(problemCell.scorePercentage, 100);
+        assert.equal(total.scorePercentage, 100);
+    });
+
+    it('VirtualContestScoreboardHandler annotates scorePercentage for configured non-100 rawMax sets without clobbering total_score (#857 P1-3)', async () => {
+        const Module = require('node:module');
+        const originalLoad = Module._load;
+        const handlerPath = require.resolve('../src/handler/virtual-contest.ts');
+        const prevCache = require.cache[handlerPath];
+        const tid = new ObjectId();
+        const startAt = at(20_000);
+        const endAt = at(23_600);
+        const snapshot = {
+            rule: 'ioi' as const,
+            title: 'Configured VP',
+            langs: ['cc'],
+            pids: [101],
+            score: { 101: 100 },
+            setPoints: { 101: { rawMax: 20, points: 20 } },
+            judgedPids: [101],
+            setCodePolicy: 'highest' as const,
+            setLate: { enabled: false as const },
+            sourceBeginAt: at(1000),
+            sourceEndAt: at(4600),
+            durationMs: 3_600_000,
+            lockOffsetMs: null,
+        };
+        const attempt = {
+            _id: new ObjectId(),
+            domainId: 'test',
+            sourceContestId: tid,
+            uid: 7,
+            status: 'ended' as const,
+            startAt,
+            endAt,
+            endedAt: at(21_000),
+            cancelledAt: null,
+            voidedAt: null,
+            firstRecordAt: at(20_100),
+            snapshot,
+            journal: [{ rid: ridAt(20_100), pid: 101, status: STATUS.STATUS_ACCEPTED, score: 20, judgeMaxScore: 20 }],
+            score: 20,
+            maxPoints: 20,
+            accept: 1,
+            time: 100,
+            detail: { 101: { pid: 101, score: 20, rid: ridAt(20_100), status: STATUS.STATUS_ACCEPTED } },
+            rev: 1,
+            createdAt: startAt,
+        };
+        const contestModel = require('../src/model/contest') as typeof import('../src/model/contest');
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === handlerPath) {
+                if (request === '../service/server') {
+                    return { param: () => () => {}, Types: {} };
+                }
+                if (request === './contest') {
+                    return { ContestDetailBaseHandler: class {}, requireContestViewUnlessEditor: () => {} };
+                }
+                if (request === '../model/contest') return contestModel;
+                if (request === '../model/virtual-contest') {
+                    return {
+                        canManageVirtualContest: () => true,
+                        virtualContestService: {
+                            getOfficialAttempt: async () => attempt,
+                            listByContest: async () => [attempt],
+                            boardAttempts: (rows: unknown[]) => rows,
+                        },
+                    };
+                }
+                if (request === '../model/problem') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            PROJECTION_CONTEST_LIST: [],
+                            getList: async () => ({ 101: { docId: 101, title: 'P101', nSubmit: 0, nAccept: 0, config: { maxScore: 20 } } }),
+                        },
+                    };
+                }
+                if (request === '../model/user') {
+                    return {
+                        __esModule: true,
+                        default: { getListForRender: async () => ({ 7: { _id: 7, uname: 'u7', mail: '', avatar: '' } }) },
+                    };
+                }
+                if (request === '../lib/set-problem-access') {
+                    return { projectCurrentSetTdoc: async (doc: unknown) => doc };
+                }
+                if (request === '../model/virtual-contest-replay') return { readContestReplay: async () => ({}) };
+                if (request === '../model/record') return { __esModule: true, default: {} };
+                if (request === '../model/oplog') return { log: async () => {} };
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        try {
+            delete require.cache[handlerPath];
+            const { VirtualContestScoreboardHandler } = require(handlerPath) as typeof import('../src/handler/virtual-contest');
+            const cfg = createDraftConfig('contest');
+            cfg.publication = 'published';
+            const handler = Object.assign(Object.create(VirtualContestScoreboardHandler.prototype), {
+                domain: { _id: 'test' },
+                user: { _id: 7, hasPerm: () => true, hasPriv: () => true, own: () => true },
+                tdoc: {
+                    domainId: 'test',
+                    docId: tid,
+                    rule: 'ioi',
+                    pids: [101],
+                    score: { 101: 100 },
+                    beginAt: at(1000),
+                    endAt: at(4600),
+                    setConfig: cfg,
+                    setPoints: { 101: { rawMax: 20, points: 20 } },
+                },
+                response: { addHeader() {}, body: null as Record<string, unknown> | null, template: '' },
+                checkPriv() {},
+                authoritativeDomainId: () => 'test',
+                translate: (text: string) => text,
+            });
+            await handler.get('test', tid);
+            const rows = (handler.response.body as { rows: Array<Array<{ type: string; value?: unknown; scorePercentage?: number }>> }).rows;
+            const totalCell = rows[1].find((cell) => cell.type === 'total_score')!;
+            const problemCell = rows[1].find((cell) => cell.type === 'record')!;
+            assert.equal(totalCell.value, '20/20');
+            assert.equal(totalCell.scorePercentage, 100);
+            assert.equal(problemCell.value, '20');
+            assert.equal(problemCell.scorePercentage, 100);
+        } finally {
+            Module._load = originalLoad;
+            if (prevCache) require.cache[handlerPath] = prevCache;
+            else delete require.cache[handlerPath];
+        }
+    });
+
+    it('filters virtual-contest-replay loadSource to { uid: { $gt: 1 }, attend: 1 } for configured sets while keeping legacy query unchanged (#857 P2-5)', async () => {
+        const Module = require('node:module');
+        const originalLoad = Module._load;
+        const replayPath = require.resolve('../src/model/virtual-contest-replay.ts');
+        const prevCache = require.cache[replayPath];
+        const statusQueries: Record<string, unknown>[] = [];
+        const tid = new ObjectId();
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === replayPath) {
+                if (request === './contest') {
+                    return {
+                        RULES: {
+                            ioi: {
+                                stat: () => ({ score: 0, accept: 0, time: 0, detail: {} }),
+                                scoreboardHeader: () => [],
+                                scoreboardRow: () => [],
+                            },
+                        },
+                        isLocked: () => false,
+                        getScoreboardStudentNames: async () => ({}),
+                        getMultiStatus: (_domainId: string, query: Record<string, unknown>) => {
+                            statusQueries.push(query);
+                            return { project: () => ({ toArray: async () => [] }) };
+                        },
+                    };
+                }
+                if (request === './set-round') return { loadReplayRounds: async () => new Map() };
+                if (request === '../lib/set-paper-facts') return { judgedProblemIds: () => new Set([1]), loadPaperProblemFacts: async () => new Map([[1, { kind: 'programming', judged: true, rawMax: 100 }]]) };
+                if (request === '../lib/set-permissions') return { canUseSetCapability: async () => true };
+                if (request === './problem') return { __esModule: true, default: { getMulti: () => ({ toArray: async () => [{ docId: 1, problemKind: 'programming' }] }) } };
+                if (request === './user') return { __esModule: true, default: { getListForRender: async () => ({}) } };
+                if (request === './virtual-contest') return { virtualContestService: { listReplayOpponents: async () => [] } };
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        try {
+            delete require.cache[replayPath];
+            const { readContestReplay } = require(replayPath) as typeof import('../src/model/virtual-contest-replay');
+            const { buildVirtualContestSnapshot } = require('../src/lib/virtual-contest') as typeof import('../src/lib/virtual-contest');
+            const cfg = createDraftConfig('contest');
+            cfg.publication = 'published';
+            const configuredTdoc = {
+                domainId: 'test', docId: tid, rule: 'ioi', title: 'S', pids: [1], score: { 1: 100 },
+                beginAt: at(1000), endAt: at(4600), setConfig: cfg, setPoints: { 1: { rawMax: 100, points: 100 } },
+            } as unknown as Tdoc;
+            const cfgSnap = buildVirtualContestSnapshot(configuredTdoc);
+            const makeMine = (snapshot: typeof cfgSnap) => ({
+                _id: new ObjectId(), domainId: 'test', sourceContestId: tid, uid: 7, status: 'ended' as const,
+                startAt: at(10_000), endAt: at(13_600), endedAt: at(12_000), cancelledAt: null, voidedAt: null,
+                firstRecordAt: null, snapshot, journal: [], rev: 1, createdAt: at(10_000),
+            });
+            await readContestReplay(configuredTdoc, makeMine(cfgSnap), { _id: 7 } as never, 1000, at(15_000));
+            assert.deepEqual(statusQueries[0], { docId: tid, uid: { $gt: 1 }, attend: 1 });
+
+            const legacyTid = new ObjectId();
+            const legacyTdoc = {
+                domainId: 'test', docId: legacyTid, rule: 'ioi', title: 'L', pids: [1], score: { 1: 100 },
+                beginAt: at(1000), endAt: at(4600),
+            } as unknown as Tdoc;
+            const legacySnap = buildVirtualContestSnapshot(legacyTdoc);
+            await readContestReplay(legacyTdoc, makeMine(legacySnap), { _id: 7 } as never, 1000, at(15_000));
+            assert.deepEqual(statusQueries[1], { docId: legacyTid });
+        } finally {
+            Module._load = originalLoad;
+            if (prevCache) require.cache[replayPath] = prevCache;
+            else delete require.cache[replayPath];
+        }
+    });
+
+    it('settles expired open rounds and honors live.maxPoints/setRoundId in course-portrait-data (#857 P1-1 & P1-2)', async () => {
+        const Module = require('node:module');
+        const originalLoad = Module._load;
+        const portraitDataPath = require.resolve('../src/model/course-portrait-data.ts');
+        const prevCache = require.cache[portraitDataPath];
+        const tid1 = new ObjectId();
+        const tid2 = new ObjectId();
+        const tidAcm = new ObjectId();
+        const r1Id = new ObjectId();
+        const r2Id = new ObjectId();
+        const lockedId = new ObjectId();
+        const dirtyId = new ObjectId();
+        const acmR1Id = new ObjectId();
+        const acmR2Id = new ObjectId();
+        const now = Date.now();
+        const pastBegin = new Date(now - 7_200_000);
+        const pastEnd = new Date(now - 3_600_000);
+        const mkCfg = (pick: 'last_round' | 'highest_total', codePolicy: 'highest' | 'acm' = 'highest') => {
+            const cfg = createDraftConfig('homework');
+            cfg.publication = 'published';
+            cfg.settings.codePolicy = codePolicy;
+            cfg.settings.retake = { ...cfg.settings.retake, extra: 1, pick };
+            return cfg;
+        };
+        const cdocExpiredOpen = {
+            domainId: 'test', docId: tid1, docType: 30, rule: 'homework', title: 'Expired Open',
+            pids: [1], setPoints: { 1: { rawMax: 100, points: 100 } },
+            beginAt: pastBegin, endAt: pastEnd, setConfig: mkCfg('last_round'),
+        };
+        const cdocUnboundedLive = {
+            domainId: 'test', docId: tid2, docType: 30, rule: 'homework', title: 'Unbounded Locked',
+            pids: [1], setPoints: { 1: { rawMax: 20, points: 20 } },
+            beginAt: pastBegin, endAt: pastEnd, setConfig: mkCfg('highest_total'),
+        };
+        const cdocAcm = {
+            domainId: 'test', docId: tidAcm, docType: 30, rule: 'contest', title: 'ACM Live Round',
+            pids: [1, 2, 3, 4], beginAt: pastBegin, endAt: pastEnd, setConfig: mkCfg('highest_total', 'acm'),
+        };
+        const allRounds = [
+            // P1-1: R1 closed (40) vs R2 open-but-expired (100) -> last_round must pick R2 = 100/100 = 1.0
+            { _id: r1Id, domainId: 'test', tid: tid1, participantKey: 'u:10', roundNo: 1, state: 'closed', startedAt: pastBegin, closedAt: pastEnd, paperPids: [1], total: 40, accept: 0, scoreRevision: 1 },
+            { _id: r2Id, domainId: 'test', tid: tid1, participantKey: 'u:10', roundNo: 2, state: 'open', startedAt: pastBegin, closedAt: null, paperPids: [1], total: 100, accept: 1, scoreRevision: 1 },
+            // P1-2A: R1 locked (total 80, unbounded) vs R2 dirty (stale total 90, maxPoints 20) -> live selects R1 with maxPoints=undefined -> must yield null, NOT 80/20=1.0
+            { _id: lockedId, domainId: 'test', tid: tid2, participantKey: 'u:10', roundNo: 1, state: 'closed', startedAt: pastBegin, closedAt: pastEnd, paperPids: [1], total: 80, accept: 0, legacy: { scoreLocked: true } },
+            { _id: dirtyId, domainId: 'test', tid: tid2, participantKey: 'u:10', roundNo: 2, state: 'closed', startedAt: pastBegin, closedAt: pastEnd, paperPids: [1], total: 90, accept: 0, scoreDirty: true, scoreRevision: 1 },
+            // P1-2B: ACM R1 (2 pids, stale accept 1) vs R2 (4 pids, dirty) -> live selects R2 (accept 2 of 4 -> 0.5, NOT 2/2 = 1.0!)
+            { _id: acmR1Id, domainId: 'test', tid: tidAcm, participantKey: 'u:10', roundNo: 1, state: 'closed', startedAt: pastBegin, closedAt: pastEnd, paperPids: [1, 2], total: 0, accept: 1, scoreRevision: 1 },
+            { _id: acmR2Id, domainId: 'test', tid: tidAcm, participantKey: 'u:10', roundNo: 2, state: 'closed', startedAt: pastBegin, closedAt: pastEnd, paperPids: [1, 2, 3, 4], total: 0, accept: 0, scoreDirty: true, scoreRevision: 1 },
+        ];
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === portraitDataPath) {
+                if (request === '../service/db') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            collection: (name: string) => ({
+                                find: () => ({
+                                    sort: () => ({ toArray: async () => (name === 'contest.rounds' ? allRounds : []) }),
+                                    toArray: async () => [],
+                                }),
+                                aggregate: () => ({ toArray: async () => [] }),
+                            }),
+                        },
+                    };
+                }
+                if (request === './set-round') {
+                    return {
+                        readSetScoreboardParticipants: async (cdoc: { docId: ObjectId }) => {
+                            if (cdoc.docId.equals(tid2)) {
+                                return new Map([['u:10', { score: 80, accept: 0, maxPoints: undefined, setRoundId: lockedId }]]);
+                            }
+                            if (cdoc.docId.equals(tidAcm)) {
+                                return new Map([['u:10', { score: 0, accept: 2, setRoundId: acmR2Id }]]);
+                            }
+                            return new Map();
+                        },
+                    };
+                }
+                if (request === './contest') {
+                    return {
+                        getMulti: () => ({ toArray: async () => [cdocExpiredOpen, cdocUnboundedLive, cdocAcm] }),
+                    };
+                }
+                if (request === './document') return { TYPE_CONTEST: 30, getMultiStatus: () => ({ project: () => ({ toArray: async () => [] }) }) };
+                if (request === './record') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            coll: {
+                                aggregate: () => ({ toArray: async () => [] }),
+                                find: () => ({ project: () => ({ toArray: async () => [] }), toArray: async () => [] }),
+                            },
+                        },
+                    };
+                }
+                if (request === './problem') return { __esModule: true, default: {} };
+                if (request === './user') return { __esModule: true, default: { getListForRender: async () => ({ 10: { uname: 's10' } }) } };
+                if (request === '../service/student-directory') {
+                    return {
+                        StudentDirectoryUnavailableError: class extends Error {},
+                        studentDirectory: () => ({
+                            findBoundStudentsByGroupIds: async () => [{ boundUserId: 10, studentId: 'S10', realName: 'Student10' }],
+                            findStudentsByUserIds: async () => ({ 10: { studentId: 'S10', realName: 'Student10' } }),
+                        }),
+                    };
+                }
+                if (request === '../lib/container-visibility') {
+                    return { loadTeacherContainerScope: async () => ({}), teacherSeesContest: () => true };
+                }
+                if (request === '../lib/set-paper-facts') {
+                    return { loadPaperProblemFacts: async () => new Map([[1, { kind: 'programming', judged: true, rawMax: 100 }]]) };
+                }
+                if (request === '../lib/teach-permissions') return { canManageTeachContainer: async () => true };
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        try {
+            delete require.cache[portraitDataPath];
+            const { collectCoursePortraitData } = require(portraitDataPath) as typeof import('../src/model/course-portrait-data');
+            const data = await collectCoursePortraitData({
+                domainId: 'test',
+                course: { domainId: 'test', docId: new ObjectId(), owner: 1, maintainer: [], courseGroupIds: [new ObjectId()] } as never,
+                sources: [
+                    { tid: tid1.toHexString(), optional: false },
+                    { tid: tid2.toHexString(), optional: false },
+                    { tid: tidAcm.toHexString(), optional: false },
+                ],
+                now: new Date(now),
+            });
+            const byTid = new Map(data.engineSources.map((src) => [src.tid, src]));
+            // P1-1: expired open R2 (100) wins over R1 (40)
+            assert.equal(byTid.get(tid1.toHexString())?.scoresByUid.get(10), 1);
+            // P1-2A: live.maxPoints === undefined -> score ratio MUST be null (never fallback to stale R2 maxPoints=20)
+            assert.equal(byTid.get(tid2.toHexString())?.scoresByUid.get(10), null);
+            // P1-2B: ACM uses live.setRoundId (R2 with 4 pids) -> 2/4 = 0.5 (NOT R1 2/2 = 1.0)
+            assert.equal(byTid.get(tidAcm.toHexString())?.scoresByUid.get(10), 0.5);
+        } finally {
+            Module._load = originalLoad;
+            if (prevCache) require.cache[portraitDataPath] = prevCache;
+            else delete require.cache[portraitDataPath];
+        }
+    });
+
+    it('RecordDetailHandler?rev=<historyId> omits current rdoc.judgeMaxScore when merging historical revision (#854 P1-3)', async () => {
+        const fs = require('node:fs') as typeof import('node:fs');
+        const path = require('node:path') as typeof import('node:path');
+        const { omit } = require('lodash') as typeof import('lodash');
+        // Verify exact source expression in handler/record.ts AND verify merge semantics directly
+        const source = fs.readFileSync(path.resolve(__dirname, '../src/handler/record.ts'), 'utf8');
+        assert.match(source, /omit\(rdoc,\s*\['judgeMaxScore'\]\),\s*\.\.\.omit\(await record\.collHistory\.findOne\(\{\s*_id:\s*rev\s*\}\),\s*\['_id'\]\)/);
+
+        const currentDoc = { _id: new ObjectId(), score: 20, judgeMaxScore: 20, status: STATUS.STATUS_ACCEPTED };
+        const legacyHistoryDoc = { _id: new ObjectId(), score: 80, status: STATUS.STATUS_WRONG_ANSWER };
+        const mergedLegacy = { ...omit(currentDoc, ['judgeMaxScore']), ...omit(legacyHistoryDoc, ['_id']), progress: null };
+        assert.equal(mergedLegacy.score, 80);
+        assert.equal('judgeMaxScore' in mergedLegacy, false);
+
+        const newHistoryDoc = { _id: new ObjectId(), score: 25, judgeMaxScore: 25, status: STATUS.STATUS_ACCEPTED };
+        const mergedNew = { ...omit(currentDoc, ['judgeMaxScore']), ...omit(newHistoryDoc, ['_id']), progress: null };
+        assert.equal(mergedNew.score, 25);
+        assert.equal(mergedNew.judgeMaxScore, 25);
+    });
 });

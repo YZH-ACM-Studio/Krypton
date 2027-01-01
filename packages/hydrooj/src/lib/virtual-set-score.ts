@@ -58,11 +58,15 @@ export function virtualSetStats(snapshot: VirtualContestSnapshot, startAt: Date,
     stopAt: Date, lockAt?: Date) {
     const full = virtualSetTotal(snapshot, startAt, journal, +stopAt);
     const shown = lockAt ? virtualSetTotal(snapshot, startAt, journal, Math.min(+lockAt, +stopAt)) : full;
+    const retryDecay = snapshot.setCodePolicy === 'retry_decay' || snapshot.rule === 'ledo';
     const cells = (result: typeof full) => Object.fromEntries(Object.values(setRoundDetail(result)).filter((cell) => cell.rid).map((cell) => {
         const weight = (snapshot.score[cell.pid] ?? 100) / 100;
+        const unweighted = weight ? cell.score / weight : 0;
         return [cell.pid, snapshot.rule === 'acm'
             ? { ...cell, score: cell.score * 100, time: (cell.real ?? 0) + (cell.penalty ?? 0) }
-            : { ...cell, score: weight ? cell.score / weight : 0 }];
+            : retryDecay
+                ? { ...cell, score: unweighted, penaltyScore: unweighted }
+                : { ...cell, score: unweighted }];
     }));
     const detail = cells(full);
     return { ...(snapshot.setPoints ? { maxPoints: paperMaximum(snapshot.setPoints, snapshot.pids) } : {}), score: shown.total, accept: shown.accept, time: shown.penaltySeconds, detail, display: shown === full ? detail : cells(shown) };

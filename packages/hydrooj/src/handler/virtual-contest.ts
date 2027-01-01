@@ -2,6 +2,7 @@ import { ObjectId } from 'mongodb';
 import { Logger } from '@hydrooj/utils';
 import { ContestNotFoundError, ContestScoreboardHiddenError, localizedErrorText, ForbiddenError, PermissionError, ValidationError } from '../error';
 import { ioiVirtualBoardStatus, rankIoiVirtualAttempts } from '../lib/contest-ioi-standing';
+import { annotateScoreboardPercentages } from '../lib/scoreboard-score-percentage';
 import { projectCurrentSetTdoc } from '../lib/set-problem-access';
 import { buildVirtualContestSnapshot, rankVirtualAttempts, syntheticVirtualContestDoc, virtualContestRule } from '../lib/virtual-contest';
 import { sameReplaySnapshot, supportsContestReplay } from '../lib/virtual-contest-replay';
@@ -279,6 +280,9 @@ export class VirtualContestScoreboardHandler extends ContestDetailBaseHandler {
                 }),
             )),
         ];
+        if (boardSource?.snapshot.setPoints && boardRuleName !== 'acm') {
+            annotateScoreboardPercentages(boardDoc, rows, pdict);
+        }
         this.response.template = 'contest_virtual_scoreboard.html';
         this.response.body = {
             tdoc: boardSource?.snapshot.drawSignature ? boardDoc : await projectCurrentSetTdoc(this.tdoc, this.user._id, canManage, this.tsdoc),

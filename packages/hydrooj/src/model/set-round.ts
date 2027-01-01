@@ -494,7 +494,10 @@ async function finishOperation(operation: AnswerOperationDoc): Promise<OfficialS
             && stableAnswerBody(current.body) === stableAnswerBody(answer.body)) continue;
         if ((current?.version ?? 0) !== answer.version - 1) deny('set_round_conflict');
         if (current) {
-            const written = await answers.updateOne({ ...filter, version: current.version }, { $set: answer });
+            const update = answer.judgeMaxScore === undefined
+                ? { $set: answer, $unset: { judgeMaxScore: '' as const } }
+                : { $set: answer };
+            const written = await answers.updateOne({ ...filter, version: current.version }, update);
             if (written.matchedCount !== 1) deny('set_round_conflict');
         } else {
             try {

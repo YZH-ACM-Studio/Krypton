@@ -73,8 +73,8 @@ function matrixStat(rows: readonly GradeRow[], key: string, full: number | null)
   for (const row of rows) {
     const text = row.cells[key];
     if (typeof text !== 'string') throw new TypeError(`成绩单元格缺失：${key}`);
-    if (row.practiceSummary?.practiceOnly) continue;
-    if (row.practice?.[key]?.onPaper === false) continue;
+    if (row.practiceSummary?.practiceOnly && row.inRoster !== true) continue;
+    if (row.practice?.[key]?.excludedFromPaper === true) continue;
     total += 1;
     const value = numericCell(text);
     sum += value ?? 0;

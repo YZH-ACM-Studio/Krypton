@@ -555,7 +555,7 @@ describe('program problem page', () => {
     { score: true, verdict: false, details: false },
     { score: true, verdict: true, details: true },
   ])('keeps the confirmed manual feedback when an older deadline receipt arrives with $score/$verdict/$details', async (feedback) => {
-    const current = item(1001, { feedback });
+    const current = item(1001, { feedback, rawMax: 100 });
     const ws = deadlinePaper(current);
     const automatic = '656f10000000000000000002';
     const manual = '656f10000000000000000001';
@@ -621,7 +621,7 @@ describe('program problem page', () => {
   });
 
   it('restores the later accepted score-only compiled fill after a delayed deadline receipt and on reopening', async () => {
-    const current = item(1001, { kind: 'program_fill', feedback: { score: true, verdict: false, details: false } });
+    const current = item(1001, { kind: 'program_fill', rawMax: 100, feedback: { score: true, verdict: false, details: false } });
     const ws = { ...deadlinePaper(current), groups: [groupOf('program_fill', '程序填空题', [current], 5)] };
     const problem = problemOf(1001, '填空', { type: 'program_fill', mode: 'compile', template: {
       lang: 'py.py3', surface: [{ type: 'region', id: 'expr', title: '表达式' }],
@@ -662,7 +662,7 @@ describe('program problem page', () => {
 
   it('refreshes score-only history when the server opens verdicts without changing the round', async () => {
     const scoreOnly = { score: true, verdict: false, details: false };
-    const current = item(1001, { submits: 1, state: 'submitted', feedback: scoreOnly, feedbackOnRelease: true });
+    const current = item(1001, { submits: 1, state: 'submitted', rawMax: 100, feedback: scoreOnly, feedbackOnRelease: true });
     const ws = deadlinePaper(current);
     ws.urls.draftList = `/paper/${TID}/round/answers`;
     const record = { _id: '656f10000000000000000001', contest: TID, setRoundId: 'round-2', pid: current.pid, score: 80 };
@@ -935,7 +935,7 @@ describe('program problem page', () => {
   });
 
   it('shows score-only feedback without requiring or displaying a verdict', async () => {
-      const current = item(1001, { feedback: { score: true, verdict: false, details: false } });
+      const current = item(1001, { rawMax: 100, feedback: { score: true, verdict: false, details: false } });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
     transport.getJson.mockImplementation(async (url) => url.includes('/record?') ? { rdocs: [] } : { rdoc: { score: 80, judging: false } });
     seedCode(ws, 1001);
@@ -947,7 +947,7 @@ describe('program problem page', () => {
   });
 
   it('shows allowed score-only compiled-fill feedback in an ACM set without inventing an error verdict', async () => {
-      const current = item(1001, { kind: 'program_fill', label: '5-1', feedback: { score: true, verdict: false, details: false } });
+      const current = item(1001, { kind: 'program_fill', label: '5-1', rawMax: 100, feedback: { score: true, verdict: false, details: false } });
     const ws = workspace({
       kind: 'contest', flavor: 'acm', officialRound: { id: 'round-1', roundNo: 1, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
       groups: [groupOf('program_fill', '程序填空题', [current], 5)], urls: { submitCode: `/paper/${TID}/submit-code/__PID__` },
@@ -1807,7 +1807,7 @@ describe('program problem page', () => {
 
   it('scales a perfect record onto a 25-point problem', async () => {
       vi.useFakeTimers();
-    const current = item(1001, { label: '7-1', title: '括号匹配', score: 25 });
+    const current = item(1001, { label: '7-1', title: '括号匹配', score: 25, rawMax: 100 });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
     seedCode(ws, 1001);
     transport.getJson.mockResolvedValue(recordBody(1, 100));
@@ -1821,7 +1821,7 @@ describe('program problem page', () => {
 
   it('scales an 80-point record onto a 100-point problem', async () => {
       vi.useFakeTimers();
-    const current = item(1001, { label: '7-1', title: '括号匹配', score: 100 });
+    const current = item(1001, { label: '7-1', title: '括号匹配', score: 100, rawMax: 100 });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
     seedCode(ws, 1001);
     transport.getJson.mockResolvedValue(recordBody(1, 80));
@@ -2103,7 +2103,7 @@ describe('program problem page', () => {
 
   it('suppresses ACM header and attempt formatting when codePolicy is acm in practice mode', async () => {
       vi.useFakeTimers();
-    const current = item(1001, { label: 'A', title: '最短路计数', score: 100, submits: 2 });
+    const current = item(1001, { label: 'A', title: '最短路计数', score: 100, rawMax: 100, submits: 2 });
     const ws = workspace({
       kind: 'contest',
       flavor: 'acm',
@@ -2403,5 +2403,169 @@ describe('program problem page', () => {
     expect(practiceRow).not.toHaveTextContent('4 / 20');
     expect(practiceRow?.querySelector('[title^="评测原始分"]')).toBeNull();
     practiceView.unmount();
+  });
+
+  it('never forges /item.score when denominator is unknown and scales accurately with rawMax or judgeMaxScore (P1-2)', async () => {
+    // Counterexample A (#870): legacy weighted problem missing both item.rawMax and record.judgeMaxScore.
+    // A 20-point WA on a 25-point item must display raw "得分 20" and NEVER forge "得分 20 / 25" or divide by 100.
+    const unknownDenomItem = item(1001, { label: '7-1', title: '无分母旧加权题', score: 25 });
+    const unknownDenomWs = workspace({
+      kind: 'homework',
+      flavor: 'homework',
+      groups: [groupOf('programming', '编程题', [unknownDenomItem], 7)],
+    });
+    const unknownRid = '656f100000000000000000b1';
+    seedCode(unknownDenomWs, 1001);
+    transport.postJson.mockResolvedValue({ rid: unknownRid });
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('/record?')) {
+        return {
+          rdocs: [{ _id: unknownRid, contest: TID, pid: 1001, status: 2, lang: 'cc.cc17', score: 20, time: 10, memory: 1024 }],
+        };
+      }
+      return { rdoc: { status: 2, score: 20, time: 10 } };
+    });
+
+    const unknownView = mount(unknownDenomWs, unknownDenomItem, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    clickSubmit();
+    expect(await screen.findByText('得分 20')).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent('得分 20 / 25');
+    expect(document.body).not.toHaveTextContent('得分 5 / 25');
+    const unknownRow = (await screen.findByRole('link', { name: '详情' })).closest('tr');
+    expect(unknownRow).toHaveTextContent('20');
+    expect(unknownRow).not.toHaveTextContent('20 / 25');
+    expect(unknownRow).not.toHaveTextContent('5 / 25');
+    expect(unknownRow?.querySelector('[title^="评测原始分"]')).toBeNull();
+    unknownView.unmount();
+
+    // Backend-provided rawMax: 20 on a 20-point legacy PAT problem renders 20 / 20 (never 4 / 20)
+    const patItem = item(1001, { label: '7-1', title: '旧 PAT 编程题', score: 20, rawMax: 20 });
+    const patWs = workspace({
+      kind: 'homework',
+      flavor: 'homework',
+      groups: [groupOf('programming', '编程题', [patItem], 7)],
+    });
+    const patRid = '656f100000000000000000b2';
+    seedCode(patWs, 1001);
+    transport.postJson.mockResolvedValue({ rid: patRid });
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('/record?')) {
+        return {
+          rdocs: [{ _id: patRid, contest: TID, pid: 1001, status: 1, lang: 'cc.cc17', score: 20, time: 10, memory: 1024 }],
+        };
+      }
+      return { rdoc: { status: 1, score: 20, time: 10 } };
+    });
+    const patView = mount(patWs, patItem, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    clickSubmit();
+    expect(await screen.findByText('得分 20 / 20')).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent('得分 4 / 20');
+    const patRow = (await screen.findByRole('link', { name: '详情' })).closest('tr');
+    expect(patRow).toHaveTextContent('20 / 20');
+    expect(patRow?.querySelector('[title="评测原始分 20/20"]')).toBeInTheDocument();
+    patView.unmount();
+
+    // Counterexample B (#870): backend-provided rawMax: 100 on a 25-point legacy weighted problem
+    // scales both historical WA (20 -> 5 / 25) and AC (100 -> 25 / 25) accurately without judgeMaxScore
+    const weightedRawItem = item(1001, { label: '7-1', title: '旧 100 分加权题', score: 25, rawMax: 100 });
+    const weightedRawWs = workspace({
+      kind: 'contest',
+      flavor: 'ioi',
+      groups: [groupOf('programming', '编程题', [weightedRawItem], 7)],
+    });
+    const waRid = '656f100000000000000000b3';
+    const acRid = '656f100000000000000000b4';
+    seedCode(weightedRawWs, 1001);
+    transport.postJson.mockResolvedValue({ rid: waRid });
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('/record?')) {
+        return {
+          rdocs: [
+            { _id: acRid, contest: TID, pid: 1001, status: 1, lang: 'cc.cc17', score: 100, time: 10, memory: 1024 },
+            { _id: waRid, contest: TID, pid: 1001, status: 2, lang: 'cc.cc17', score: 20, time: 10, memory: 1024 },
+          ],
+        };
+      }
+      return { rdoc: { status: 2, score: 20, time: 10 } };
+    });
+    const waView = mount(weightedRawWs, weightedRawItem, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    clickSubmit();
+    expect(await screen.findByText('得分 5 / 25')).toBeInTheDocument();
+    const weightedLinks = await screen.findAllByRole('link', { name: '详情' });
+    const acHistoryRow = weightedLinks.find((link) => link.getAttribute('href')?.includes(acRid))?.closest('tr');
+    const waHistoryRow = weightedLinks.find((link) => link.getAttribute('href')?.includes(waRid))?.closest('tr');
+    expect(acHistoryRow).toHaveTextContent('25 / 25');
+    expect(acHistoryRow?.querySelector('[title="评测原始分 100/100"]')).toBeInTheDocument();
+    expect(waHistoryRow).toHaveTextContent('5 / 25');
+    expect(waHistoryRow?.querySelector('[title="评测原始分 20/100"]')).toBeInTheDocument();
+    waView.unmount();
+
+    transport.postJson.mockResolvedValue({ rid: acRid });
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('/record?')) return { rdocs: [] };
+      return { rdoc: { status: 1, score: 100, time: 10 } };
+    });
+    const acView = mount(weightedRawWs, weightedRawItem, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    clickSubmit();
+    expect(await screen.findByText('得分 25 / 25')).toBeInTheDocument();
+    acView.unmount();
+
+    // Missing item.rawMax with a NEW record carrying judgeMaxScore: 100 scales properly
+    const weightedJudgeItem = item(1001, { label: '7-1', title: '旧加权新提交', score: 25 });
+    const weightedJudgeWs = workspace({
+      kind: 'contest',
+      flavor: 'ioi',
+      groups: [groupOf('programming', '编程题', [weightedJudgeItem], 7)],
+    });
+    const newRid = '656f100000000000000000b5';
+    seedCode(weightedJudgeWs, 1001);
+    transport.postJson.mockResolvedValue({ rid: newRid });
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('/record?')) {
+        return {
+          rdocs: [{ _id: newRid, contest: TID, pid: 1001, status: 1, lang: 'cc.cc17', score: 80, judgeMaxScore: 100, time: 10, memory: 1024 }],
+        };
+      }
+      return { rdoc: { status: 1, score: 80, judgeMaxScore: 100, time: 10 } };
+    });
+    const weightedJudgeView = mount(weightedJudgeWs, weightedJudgeItem, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    clickSubmit();
+    expect(await screen.findByText('得分 20 / 25')).toBeInTheDocument();
+    const weightedJudgeRow = (await screen.findByRole('link', { name: '详情' })).closest('tr');
+    expect(weightedJudgeRow).toHaveTextContent('20 / 25');
+    expect(weightedJudgeRow?.querySelector('[title="评测原始分 80/100"]')).toBeInTheDocument();
+    weightedJudgeView.unmount();
+  });
+
+  it('omits status-bar score for excluded problems and avoids NaN crash when rawMax is 0 (P1-3)', async () => {
+    const excludedItem = item(1001, {
+      label: '7-1',
+      title: '已剔除编程题',
+      score: 0,
+      rawMax: 0,
+      excluded: true,
+      submits: 1,
+      state: 'correct',
+    });
+    const ws = workspace({
+      codePolicy: 'highest',
+      groups: [groupOf('programming', '编程题', [excludedItem], 7)],
+    });
+    const rid = '656f100000000000000000c1';
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('/record?')) {
+        return {
+          rdocs: [{ _id: rid, contest: TID, pid: 1001, status: 1, lang: 'cc.cc17', score: 100, time: 10, memory: 1024 }],
+        };
+      }
+      return { rdoc: { status: 1, score: 100, time: 10 } };
+    });
+
+    const view = mount(ws, excludedItem, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    expect(screen.getByText('已剔除')).toBeInTheDocument();
+    const detailLink = await screen.findByRole('link', { name: '详情' });
+    expect(document.body).not.toHaveTextContent('得分 0 / 0');
+    expect(detailLink.closest('tr')).toHaveTextContent('100');
+    view.unmount();
   });
 });

@@ -599,6 +599,32 @@ describe('compose save', () => {
     expect(secondEdit.reason).toBe('同步题库测试点满分');
   });
 
+  it('omits excluded items from syncRawMax payload and confirmation message (P2-6)', async () => {
+    const current: PaperState = {
+      ...paperState('oi', 'oi', [
+        { ...item(3661, 'programming', 20), rawMax: 25, currentRawMax: 20, excluded: true, syncRawMax: true },
+        { ...item(3664, 'programming', 25), rawMax: 25, currentRawMax: 25 },
+      ]),
+      setCodePolicy: 'highest',
+      revision: 9,
+      target: 25,
+    };
+    transport.postForm
+      .mockResolvedValueOnce({
+        confirmation: { fingerprint: 'fp-excl-1', participants: 12, changes: [], locked: 0, passScore: null },
+      })
+      .mockResolvedValueOnce({ revision: 10 });
+    transport.reason.mockResolvedValueOnce('剔除错题');
+
+    await saveComposition({ type: 'oi', id: ROUTE_ID, current });
+
+    const first = callAt(transport.postForm.mock.calls, 0);
+    if (!(first[1] instanceof URLSearchParams)) throw new TypeError('expected URLSearchParams');
+    const firstEdit = JSON.parse(requiredParam(first[1], 'paperEdit')) as Record<string, unknown>;
+    expect(firstEdit.syncRawMax).toBeUndefined();
+    expect(String(transport.reason.mock.calls[0]?.[0])).not.toContain('历史评测满分基数');
+  });
+
   it('generates Chrome-86-safe UUID batch IDs without crypto.randomUUID and parses mid-exam append requests/responses (ADD.1)', async () => {
     const originalRandomUUID = Object.getOwnPropertyDescriptor(globalThis.crypto, 'randomUUID');
     Object.defineProperty(globalThis.crypto, 'randomUUID', { configurable: true, value: undefined });

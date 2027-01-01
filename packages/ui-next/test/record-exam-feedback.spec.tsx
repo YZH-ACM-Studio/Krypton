@@ -475,7 +475,7 @@ describe('exam record feedback projection', () => {
     expect(screen.getByText('这场考试不显示对错')).toBeVisible();
   });
 
-  it('labels contest record detail with 评测原始分 and colors per-case rows by case status rather than whole-problem full score', () => {
+  it('labels contest record detail with 评测原始分 and colors per-case rows by case status without painting skipped/pending 0-point cases red', () => {
     const initial = makeExamBootstrap({});
     initial.page.data = {
       tdoc: { docId: 'set-1' },
@@ -491,6 +491,11 @@ describe('exam record feedback projection', () => {
         testCases: [
           { id: 1, subtaskId: 1, status: 1, score: 10, time: 10, memory: 1024 },
           { id: 2, subtaskId: 1, status: 2, score: 0, time: 12, memory: 1024 },
+          { id: 3, subtaskId: 1, status: 2, score: 5, time: 11, memory: 1024 },
+          { id: 4, subtaskId: 1, status: 9, score: 0, time: 0, memory: 0 },
+          { id: 5, subtaskId: 1, status: 0, score: 0, time: 0, memory: 0 },
+          { id: 6, subtaskId: 1, status: 20, score: 0, time: 0, memory: 0 },
+          { id: 7, subtaskId: 1, status: 30, score: 0, time: 0, memory: 0 },
         ],
       },
     };
@@ -499,12 +504,49 @@ describe('exam record feedback projection', () => {
     expect(screen.getByText('评测原始分')).toBeVisible();
     expect(screen.getByText('20').className).toContain('text-success-fg');
     expect(screen.getByText('/ 20')).toBeVisible();
-    // Single accepted test case (10 pts out of 20) must be green, failed 0-point case must be red
     const caseTable = document.querySelector('table');
     if (!(caseTable instanceof HTMLTableElement)) throw new TypeError('missing cases table');
     const caseRows = Array.from(caseTable.querySelectorAll('tbody tr'));
-    expect(caseRows).toHaveLength(2);
+    expect(caseRows).toHaveLength(7);
+    // Accepted -> green; WA 0 -> red; WA partial 5 -> warning; Canceled/Waiting/Judging/Ignored 0 -> neutral
     expect(caseRows[0]!.querySelectorAll('td')[2]?.querySelector('.text-success-fg')?.textContent).toBe('10');
     expect(caseRows[1]!.querySelectorAll('td')[2]?.querySelector('.text-danger-fg')?.textContent).toBe('0');
+    expect(caseRows[2]!.querySelectorAll('td')[2]?.querySelector('.text-warning-fg')?.textContent).toBe('5');
+    for (const neutralIdx of [3, 4, 5, 6]) {
+      const scoreSpan = caseRows[neutralIdx]!.querySelectorAll('td')[2]?.querySelector('span');
+      expect(scoreSpan?.textContent).toBe('0');
+      expect(scoreSpan?.className).not.toContain('text-danger-fg');
+      expect(scoreSpan?.className).not.toContain('text-warning-fg');
+      expect(scoreSpan?.className).not.toContain('text-success-fg');
+    }
+  });
+
+  it('clears stale judgeMaxScore and progress on RecordDetailPage cancel HTTP response without WebSocket updates (P1-1)', async () => {
+    vi.useRealTimers();
+    const user = (await import('@testing-library/user-event')).default.setup();
+    vi.stubGlobal('WebSocket', class ClosedSocket {
+      close() {}
+    });
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+      rdoc: { _id: RID, pid: 1001, uid: 7, lang: 'cc.cc17', status: 9, score: 0 },
+      recordScoreAction: null,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+
+    const initial = makeExamBootstrap({});
+    initial.page.data = {
+      pdoc: { title: '编程题', config: { type: 'default', maxScore: 20 } },
+      rdoc: { _id: RID, pid: 1001, uid: 7, lang: 'cc.cc17', status: 1, score: 20, judgeMaxScore: 20, progress: 100 },
+      udoc: { _id: 7, uname: 'student' },
+      recordScoreAction: { kind: 'cancel', expectedStatus: 1, expectedJudgeAt: '2026-11-10T00:00:00.000Z' },
+    };
+    render(<BootstrapProvider bootstrap={initial}><RecordDetailPage /></BootstrapProvider>);
+    expect(screen.getByText('/ 20')).toBeVisible();
+    expect(screen.getByText('100%')).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: '取消本条成绩' }));
+    await user.click(await screen.findByRole('button', { name: '确认取消成绩' }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('/ 20')).toBeNull();
+    expect(screen.queryByText('100%')).toBeNull();
   });
 });

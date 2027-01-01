@@ -1033,7 +1033,7 @@ describe('teach grades tab', () => {
     void user;
   });
 
-  it('hides 批量改分 on configured exams, requires canEditContent on legacy exams, and excludes practiceOnly/onPaper=false/excluded from matrixStat', async () => {
+  it('hides 批量改分 on configured exams, requires canEditContent on legacy exams, and keeps matrixStat denominators consistent with practice open', async () => {
     const baseExam = examPayload();
     const configuredExam: TeachWorkbenchPayload = {
       ...baseExam,
@@ -1041,6 +1041,7 @@ describe('teach grades tab', () => {
       paper: {
         ...baseExam.paper,
         problems: [
+          problem(201, 'single', 5, '单选题'),
           problem(601, 'programming', 20, '有效编程'),
           { ...problem(602, 'programming', 20, '已剔除编程'), excluded: true },
         ],
@@ -1048,12 +1049,15 @@ describe('teach grades tab', () => {
       capabilities: { ...baseExam.capabilities, canEditContent: true },
     };
 
+    // Counterexample A: fixed exam with practice open.
+    // Roster has 陈思远 (formal, full), 王浩然 (formal, server explicitly marked 601 onPaper=false e.g. mid-exam append),
+    // and 周明 (absent, draft.board === null). Plus external non-roster practiceOnly 林雨桐 (not in participants).
     const participantsPayload = {
       participationMode: 'individual',
       participants: [
-        participant({ uid: 10, uname: 'chen', studentId: '240001', realName: '陈思远', groupIds: ['g1'], problems: { 601: { submits: 1, late: false }, 602: { submits: 1, late: false } } }),
-        participant({ uid: 11, uname: 'wang', studentId: '240002', realName: '王浩然', groupIds: ['g1'], problems: { 601: { submits: 1, late: false }, 602: { submits: 1, late: false } } }),
-        participant({ uid: 12, uname: 'lin', studentId: '240003', realName: '林雨桐', groupIds: ['g1'] }),
+        participant({ uid: 10, uname: 'chen', studentId: '240001', realName: '陈思远', groupIds: ['g1'], problems: { 201: { submits: 1, late: false }, 601: { submits: 1, late: false }, 602: { submits: 1, late: false } } }),
+        participant({ uid: 11, uname: 'wang', studentId: '240002', realName: '王浩然', groupIds: ['g1'], problems: { 201: { submits: 1, late: false }, 601: { submits: 0, late: false }, 602: { submits: 1, late: false } } }),
+        participant({ uid: 13, uname: 'zhou', studentId: '240004', realName: '周明', groupIds: ['g1'] }),
       ],
       groups: [{ id: 'g1', name: '计科 2401' }],
     };
@@ -1062,20 +1066,23 @@ describe('teach grades tab', () => {
         { type: 'rank', value: '#' },
         { type: 'user', value: 'User' },
         { type: 'total_score', value: 'Total' },
+        { type: 'problem', value: '2-1', raw: 201, practiceColumn: 'readonly' },
         { type: 'problem', value: '7-1', raw: 601, practiceColumn: 'code' },
         { type: 'problem', value: '7-2', raw: 602 },
       ],
       [
         { type: 'rank', value: '1' },
         { type: 'user', value: 'chen', raw: 10, formalSubmitted: true },
-        { type: 'total_score', value: '20/20', score: 20 },
+        { type: 'total_score', value: '25/25', score: 25 },
+        { type: 'record', value: '5', score: 5, practice: { formal: 5, best: null, pending: false } },
         { type: 'record', value: '20', score: 20, practice: { formal: 20, best: 20, pending: false } },
         { type: 'record', value: '0', score: 0 },
       ],
       [
         { type: 'rank', value: '2' },
         { type: 'user', value: 'wang', raw: 11, formalSubmitted: true },
-        { type: 'total_score', value: '0/20', score: 0 },
+        { type: 'total_score', value: '5/5', score: 5 },
+        { type: 'record', value: '5', score: 5, practice: { formal: 5, best: null, pending: false } },
         { type: 'record', value: '', score: null, practice: { formal: null, best: null, pending: false, onPaper: false } },
         { type: 'record', value: '0', score: 0 },
       ],
@@ -1083,6 +1090,7 @@ describe('teach grades tab', () => {
         { type: 'rank', value: '' },
         { type: 'user', value: 'lin', raw: 12, practiceOnly: true },
         { type: 'total_score', value: '' },
+        { type: 'record', value: '', score: null, practice: { formal: null, best: null, pending: false } },
         { type: 'record', value: '', score: null, practice: { formal: null, best: 20, pending: false } },
         { type: 'record', value: '0', score: 0 },
       ],
@@ -1105,18 +1113,76 @@ describe('teach grades tab', () => {
     await screen.findByRole('cell', { name: /陈思远/ });
     // Configured exam hides 批量改分
     expect(screen.queryByRole('link', { name: '批量改分' })).toBeNull();
-    // 7-1 counts only 陈思远 (formal & onPaper=true); 王浩然 is onPaper=false and 林雨桐 is practiceOnly!
-    expect(headerText(/7-1/)).toContain(fullStat(1, 1, '20.0'));
+    // 2-1 counts all 3 roster students (陈思远 5, 王浩然 5, 周明 absent 0) and excludes non-roster practiceOnly 林雨桐 -> 2/3, avg 3.3
+    expect(headerText(/2-1~2-1/)).toContain(fullStat(2, 3, '3.3'));
+    // 7-1 keeps absent roster student 周明 (consistent with 2-1), excludes server-explicit onPaper=false 王浩然 & non-roster practiceOnly 林雨桐 -> 1/2, avg 10.0
+    expect(headerText(/7-1/)).toContain(fullStat(1, 2, '10.0'));
     // 7-2 is excluded: no 满分 stat in header and 0 cell is NOT green
     expect(headerText(/7-2/)).not.toContain('满分');
     const chenRow = rowByName('陈思远');
-    const excludedCell = within(chenRow).getAllByRole('cell')[2];
+    const excludedCell = within(chenRow).getAllByRole('cell')[3];
     if (!excludedCell) throw new TypeError('missing excluded column cell');
     expect(excludedCell.textContent).toContain('0');
     expect(painted(excludedCell, 'text-success-fg')).toBe('');
     configuredView.unmount();
 
+    // Counterexample B: fixed homework with practice open.
+    // Roster has 甲 (formal 20), 乙 (absent, did NOT practice), 丙 (absent, practiced -> practiceOnly: true).
+    // All 3 roster students stay in denominator whether or not they practiced -> 1/3 人 · 均 6.7 (no drift!).
+    const hwId = '64c000000000000000000033';
+    const hwPayload = workbench({
+      type: 'homework',
+      rule: 'homework',
+      id: hwId,
+      title: '定制作业',
+      paper: {
+        problems: [problem(701, 'programming', 20, '编程一')],
+        stages: null,
+        examPaperQuotas: null,
+      },
+      canGrade: false,
+      link: links({
+        studentView: `/homework/${hwId}`,
+        scoreboard: `/homework/${hwId}/scoreboard`,
+        files: `/homework/${hwId}/management`,
+      }),
+    });
+    installFetch((url) => {
+      if (url.pathname === `/teach/homework/${hwId}/participants`) {
+        return jsonResponse({
+          participants: [
+            participant({ uid: 1, uname: 'a', studentId: '001', realName: '甲同学', groupIds: ['g1'], problems: { 701: { submits: 1, late: false } } }),
+            participant({ uid: 2, uname: 'b', studentId: '002', realName: '乙同学', groupIds: ['g1'] }),
+            participant({ uid: 3, uname: 'c', studentId: '003', realName: '丙同学', groupIds: ['g1'] }),
+          ],
+          groups: [{ id: 'g1', name: '计科 2401' }],
+        });
+      }
+      if (url.pathname === `/homework/${hwId}/scoreboard`) {
+        return jsonResponse({
+          rows: [
+            [{ type: 'rank', value: '#' }, { type: 'user', value: 'User' }, { type: 'total_score', value: 'Total' },
+              { type: 'problem', value: '7-1', raw: 701, practiceColumn: 'code' }],
+            [{ type: 'rank', value: '1' }, { type: 'user', value: 'a', raw: 1, formalSubmitted: true }, { type: 'total_score', value: '20/20', score: 20 },
+              { type: 'record', value: '20', score: 20, practice: { formal: 20, best: 20, pending: false } }],
+            [{ type: 'rank', value: '' }, { type: 'user', value: 'c', raw: 3, practiceOnly: true, formalSubmitted: false }, { type: 'total_score', value: '' },
+              { type: 'record', value: '', score: null, practice: { formal: null, best: 20, pending: false } }],
+          ],
+        });
+      }
+      return hydroError('404', 404);
+    });
+    const hwView = renderGrades(hwPayload);
+    await screen.findByRole('cell', { name: /甲同学/ });
+    expect(headerText(/7-1/)).toContain(fullStat(1, 3, '6.7'));
+    hwView.unmount();
+
     // Legacy exam with canEditContent=false also hides 批量改分
+    installFetch((url) => {
+      if (url.pathname === `/teach/exam/${EXAM_ID}/participants`) return jsonResponse(examParticipants());
+      if (url.pathname === `/contest/${EXAM_ID}/scoreboard`) return jsonResponse(examBoard());
+      return hydroError('404', 404);
+    });
     const readOnlyLegacy = renderGrades({
       ...baseExam,
       capabilities: { ...baseExam.capabilities, canEditContent: false },

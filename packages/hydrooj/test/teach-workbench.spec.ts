@@ -132,7 +132,7 @@ const statusDocs: StatusDoc[] = [];
 const teamStatusDocs: Record<string, unknown>[] = [];
 const teamDocs: Record<string, unknown>[] = [];
 const recordCounts = new Map<string, number | Error>();
-const startedRoundTids = new Set<string>();
+const unlockedRoundIdsByTid = new Map<string, ObjectId[]>();
 const roundFindOneCalls: unknown[] = [];
 const recordDistinctCalls: Array<{ field: string; query: Record<string, unknown> }> = [];
 const recordDocs: Array<Record<string, unknown>> = [];
@@ -317,9 +317,9 @@ installStub('../src/model/contest.ts', {
     getMultiStatus(nextDomainId: string, query: unknown) {
         return statusCursor(nextDomainId, query);
     },
-    async hasStartedSetRounds(nextDomainId: string, tid: unknown) {
+    async listUnlockedSetRoundIds(nextDomainId: string, tid: unknown) {
         roundFindOneCalls.push({ domainId: nextDomainId, tid });
-        return startedRoundTids.has(idText(tid));
+        return unlockedRoundIdsByTid.get(idText(tid)) ?? [];
     },
 });
 installStub('../src/model/training.ts', {
@@ -358,7 +358,8 @@ Module._load = function load(request: string, parent: NodeModule | undefined, is
                     return {
                         findOne: async (query: Record<string, unknown>) => {
                             roundFindOneCalls.push(query);
-                            return startedRoundTids.has(idText(query.tid)) ? { _id: new ObjectId() } : null;
+                            const ids = unlockedRoundIdsByTid.get(idText(query.tid));
+                            return ids?.length ? { _id: ids[0] } : null;
                         },
                     };
                 }
@@ -426,7 +427,16 @@ Module._load = function load(request: string, parent: NodeModule | undefined, is
                             if (typeof row.pid !== 'number' || !allowed.has(row.pid)) continue;
                             if (query.domainId !== undefined && row.domainId !== query.domainId) continue;
                             if (query.contest !== undefined && idText(row.contest) !== idText(query.contest)) continue;
-                            if (isRecord(query.setRoundId) && query.setRoundId.$exists === true && row.setRoundId === undefined) continue;
+                            if (isRecord(query.setRoundId)) {
+                                if (query.setRoundId.$exists === true && row.setRoundId === undefined) continue;
+                                if (Array.isArray(query.setRoundId.$in)) {
+                                    const allowedRounds = new Set((query.setRoundId.$in as unknown[]).map((v) => idText(v)));
+                                    if (!row.setRoundId || !allowedRounds.has(idText(row.setRoundId))) continue;
+                                }
+                            }
+                            if (isRecord(query.score) && query.score.$gt === 0) {
+                                if (typeof row.score !== 'number' || !(row.score > 0)) continue;
+                            }
                             if (isRecord(query.setAnswerVersion) && query.setAnswerVersion.$exists === false && row.setAnswerVersion !== undefined) continue;
                             if (isRecord(query.hackTarget) && query.hackTarget.$exists === false && row.hackTarget !== undefined) continue;
                             if (isRecord(query.input) && query.input.$exists === false && row.input !== undefined) continue;
@@ -552,7 +562,7 @@ function resetFixtures(): void {
     teamStatusDocs.length = 0;
     teamDocs.length = 0;
     recordCounts.clear();
-    startedRoundTids.clear();
+    unlockedRoundIdsByTid.clear();
     roundFindOneCalls.length = 0;
     recordDistinctCalls.length = 0;
     recordDocs.length = 0;
@@ -1745,22 +1755,27 @@ describe('legacyRawMaxDrift DTO contract', { concurrency: false }, () => {
         expect(recordDistinctCalls).to.have.length(0);
         expect((unstartedPaper.problems as Array<Record<string, unknown>>).every((p) => p.legacyRawMaxDrift === undefined)).to.equal(true);
 
-        // 3. Started set with legacy record on pid 5 only -> single distinct query on [5, 6], only pid 5 marked legacyRawMaxDrift: true
-        startedRoundTids.add(driftedId.toHexString());
+        // 3. Started set with unlocked round & legacy record on pid 5 only -> single distinct query on [5, 6], only pid 5 marked legacyRawMaxDrift: true
+        const unlockedRoundId = new ObjectId();
+        unlockedRoundIdsByTid.set(driftedId.toHexString(), [unlockedRoundId]);
         legacyRecordPids = [5, 7];
         const startedPaper = paperOf(await readResponse('teach_workbench', contestOwner(), 'exam', driftedId.toHexString()));
         expect(recordDistinctCalls).to.have.length(1);
         expect(recordDistinctCalls[0].field).to.equal('pid');
         expect(recordDistinctCalls[0].query.pid).to.deep.equal({ $in: [5, 6] });
-        expect(recordDistinctCalls[0].query.setRoundId).to.deep.equal({ $exists: true });
+        expect(recordDistinctCalls[0].query.setRoundId).to.deep.equal({ $in: [unlockedRoundId] });
         expect(recordDistinctCalls[0].query.setAnswerVersion).to.deep.equal({ $exists: false });
         expect(recordDistinctCalls[0].query.hackTarget).to.deep.equal({ $exists: false });
         expect(recordDistinctCalls[0].query.input).to.deep.equal({ $exists: false });
         expect(recordDistinctCalls[0].query.virtualAttemptId).to.deep.equal({ $exists: false });
         expect(recordDistinctCalls[0].query.setPractice).to.deep.equal({ $exists: false });
         expect(recordDistinctCalls[0].query.setPracticePretest).to.deep.equal({ $exists: false });
+        expect(recordDistinctCalls[0].query.score).to.deep.equal({ $gt: 0 });
         expect(recordDistinctCalls[0].query.judgeMaxScore).to.deep.equal({ $not: { $gt: 0 } });
         expect(recordDistinctCalls[0].query.judgeAt).to.deep.equal({ $type: 'date' });
+        expect(recordDistinctCalls[0].query.status).to.deep.equal({
+            $nin: [STATUS.STATUS_CANCELED, STATUS.STATUS_IGNORED, STATUS.STATUS_SYSTEM_ERROR],
+        });
         expect(recordDistinctCalls[0].query.scoreCancellation).to.deep.equal({ $exists: false });
         const byId = new Map((startedPaper.problems as Array<Record<string, unknown>>).map((p) => [p.docId as number, p]));
         expect(byId.get(5)?.legacyRawMaxDrift).to.equal(true);
@@ -1770,7 +1785,7 @@ describe('legacyRawMaxDrift DTO contract', { concurrency: false }, () => {
         expect(byId.get(8)?.legacyRawMaxDrift).to.equal(undefined);
     });
 
-    it('does not trigger legacyRawMaxDrift from hack, pretest, practice, virtual, or valid-judgeMaxScore records', async () => {
+    it('does not trigger legacyRawMaxDrift from locked rounds, zero-score/SE, hack, pretest, practice, virtual, or valid-judgeMaxScore records', async () => {
         putProblem(5, { problemKind: 'programming', config: { type: 'default', maxScore: 20 } });
         putProblem(6, { problemKind: 'programming', config: { type: 'default', maxScore: 25 } });
         const config = createDraftConfig('exam');
@@ -1784,21 +1799,35 @@ describe('legacyRawMaxDrift DTO contract', { concurrency: false }, () => {
                 6: { rawMax: 100, points: 25 },
             },
         });
-        startedRoundTids.add(driftedId.toHexString());
-        const roundId = new ObjectId();
+        const unlockedRoundId = new ObjectId();
+        const lockedRoundId = new ObjectId();
+        // Only locked rounds exist (unlockedRoundIds = []) -> zero record.distinct queries, no drift
+        const lockedOnlyPaper = paperOf(await readResponse('teach_workbench', contestOwner(), 'exam', driftedId.toHexString()));
+        expect(recordDistinctCalls).to.have.length(0);
+        expect((lockedOnlyPaper.problems as Array<Record<string, unknown>>).every((p) => p.legacyRawMaxDrift === undefined)).to.equal(true);
+
+        unlockedRoundIdsByTid.set(driftedId.toHexString(), [unlockedRoundId]);
         recordDocs.push(
             // Formal record WITH valid judgeMaxScore > 0 on pid 5
-            { domainId, contest: driftedId, pid: 5, setRoundId: roundId, judgeAt: new Date(), status: STATUS.STATUS_ACCEPTED, judgeMaxScore: 20 },
+            { domainId, contest: driftedId, pid: 5, setRoundId: unlockedRoundId, judgeAt: new Date(), status: STATUS.STATUS_ACCEPTED, score: 20, judgeMaxScore: 20 },
+            // Legacy record inside a LOCKED round (not in unlockedRoundIds) on pid 5 -> must NOT trigger drift
+            { domainId, contest: driftedId, pid: 5, setRoundId: lockedRoundId, judgeAt: new Date(), status: STATUS.STATUS_ACCEPTED, score: 80 },
+            // 0-score STATUS_SYSTEM_ERROR without judgeMaxScore on pid 5 -> must NOT trigger drift
+            { domainId, contest: driftedId, pid: 5, setRoundId: unlockedRoundId, judgeAt: new Date(), status: STATUS.STATUS_SYSTEM_ERROR, score: 0 },
+            // Positive-score STATUS_SYSTEM_ERROR without judgeMaxScore on pid 5 -> must NOT trigger drift
+            { domainId, contest: driftedId, pid: 5, setRoundId: unlockedRoundId, judgeAt: new Date(), status: STATUS.STATUS_SYSTEM_ERROR, score: 10 },
+            // 0-score WA without judgeMaxScore on pid 5 -> must NOT trigger drift
+            { domainId, contest: driftedId, pid: 5, setRoundId: unlockedRoundId, judgeAt: new Date(), status: STATUS.STATUS_WRONG_ANSWER, score: 0 },
             // Hack record without judgeMaxScore on pid 5 -> must NOT trigger drift
-            { domainId, contest: driftedId, pid: 5, setRoundId: roundId, hackTarget: new ObjectId(), judgeAt: new Date(), status: STATUS.STATUS_HACK_SUCCESSFUL },
+            { domainId, contest: driftedId, pid: 5, setRoundId: unlockedRoundId, hackTarget: new ObjectId(), judgeAt: new Date(), status: STATUS.STATUS_HACK_SUCCESSFUL, score: 100 },
             // Pretest record without judgeMaxScore on pid 5 -> must NOT trigger drift
-            { domainId, contest: driftedId, pid: 5, setRoundId: roundId, input: '1 2', judgeAt: new Date(), status: STATUS.STATUS_ACCEPTED },
+            { domainId, contest: driftedId, pid: 5, setRoundId: unlockedRoundId, input: '1 2', judgeAt: new Date(), status: STATUS.STATUS_ACCEPTED, score: 100 },
             // Virtual record without judgeMaxScore on pid 5 -> must NOT trigger drift
-            { domainId, contest: driftedId, pid: 5, setRoundId: roundId, virtualAttemptId: new ObjectId(), judgeAt: new Date(), status: STATUS.STATUS_ACCEPTED },
+            { domainId, contest: driftedId, pid: 5, setRoundId: unlockedRoundId, virtualAttemptId: new ObjectId(), judgeAt: new Date(), status: STATUS.STATUS_ACCEPTED, score: 100 },
             // Practice record without judgeMaxScore on pid 5 -> must NOT trigger drift
-            { domainId, contest: driftedId, pid: 5, setRoundId: roundId, setPractice: { tid: driftedId }, judgeAt: new Date(), status: STATUS.STATUS_ACCEPTED },
-            // Formal round record with judgeMaxScore: 0 on pid 6 -> treated as missing valid snapshot, DOES trigger drift
-            { domainId, contest: driftedId, pid: 6, setRoundId: roundId, judgeAt: new Date(), status: STATUS.STATUS_ACCEPTED, judgeMaxScore: 0 },
+            { domainId, contest: driftedId, pid: 5, setRoundId: unlockedRoundId, setPractice: { tid: driftedId }, judgeAt: new Date(), status: STATUS.STATUS_ACCEPTED, score: 100 },
+            // Formal unlocked round record with positive score and judgeMaxScore: 0 on pid 6 -> DOES trigger drift
+            { domainId, contest: driftedId, pid: 6, setRoundId: unlockedRoundId, judgeAt: new Date(), status: STATUS.STATUS_ACCEPTED, score: 50, judgeMaxScore: 0 },
         );
         const paper = paperOf(await readResponse('teach_workbench', contestOwner(), 'exam', driftedId.toHexString()));
         const byId = new Map((paper.problems as Array<Record<string, unknown>>).map((p) => [p.docId as number, p]));

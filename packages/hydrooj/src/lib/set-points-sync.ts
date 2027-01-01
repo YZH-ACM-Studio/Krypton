@@ -46,6 +46,7 @@ export interface SetRawMaxSyncResult {
 export interface SetRawMaxSyncDeps {
     loadProblemRawMax(domainId: string, pid: number): Promise<number | null>;
     listSetsWithPointEntry(domainId: string, pid: number): Promise<Array<Pick<Tdoc, 'docId' | 'domainId' | 'title' | 'setPoints' | 'setConfig'>>>;
+    listReferencingProblems?(domainId: string, pid: number): Promise<Array<{ domainId: string; pid: number }>>;
     getSet(domainId: string, tid: ObjectId): Promise<Pick<Tdoc, 'docId' | 'domainId' | 'title' | 'setPoints' | 'setConfig'> | null>;
     countRounds(domainId: string, tid: ObjectId): Promise<number>;
     updateSetPointEntry(
@@ -208,6 +209,17 @@ function defaultDeps(): SetRawMaxSyncDeps {
                 { projection: { docId: 1, domainId: 1, title: 1, setPoints: 1, setConfig: 1 } },
             ).toArray() as unknown as Array<Pick<Tdoc, 'docId' | 'domainId' | 'title' | 'setPoints' | 'setConfig'>>;
         },
+        async listReferencingProblems(domainId, pid) {
+            const rows = await docs.find(
+                { docType: 10, 'reference.domainId': domainId, 'reference.pid': pid },
+                { projection: { domainId: 1, docId: 1 } },
+            ).toArray();
+            return rows.flatMap((row) =>
+                typeof row.domainId === 'string' && row.domainId.length > 0
+                && typeof row.docId === 'number' && Number.isSafeInteger(row.docId) && row.docId > 0
+                    ? [{ domainId: row.domainId, pid: row.docId }]
+                    : []);
+        },
         async getSet(domainId, tid) {
             return await docs.findOne(
                 { domainId, docType: 30, docId: tid },
@@ -247,104 +259,118 @@ export async function syncUnstartedSetRawMaxForProblem(
     pid: number,
     deps: SetRawMaxSyncDeps = defaultDeps(),
 ): Promise<SetRawMaxSyncResult> {
-    const empty: SetRawMaxSyncResult = { updatedSets: [], driftedActiveSets: [], skippedZeroSets: [] };
     const log = deps.log ?? logger;
-    const liveRawMax = await deps.loadProblemRawMax(domainId, pid);
-    if (liveRawMax === null) return empty;
-    const sets = await deps.listSetsWithPointEntry(domainId, pid);
-    if (!sets.length) return empty;
-
     const result: SetRawMaxSyncResult = { updatedSets: [], driftedActiveSets: [], skippedZeroSets: [] };
-    for (const candidate of sets) {
-        const snapshotEntry = candidate.setPoints?.[pid];
-        if (!snapshotEntry || snapshotEntry.rawMax === liveRawMax) continue;
-        await deps.withBoundary(domainId, candidate.docId, async () => {
-            const current = await deps.getSet(domainId, candidate.docId);
-            const entry = current?.setPoints?.[pid];
-            if (!current || !entry || entry.rawMax === liveRawMax) return;
-            const tidHex = candidate.docId.toHexString();
-            const title = current.title || tidHex;
-            const roundCount = await deps.countRounds(domainId, candidate.docId);
-            if (roundCount > 0) {
-                log.warn(
-                    'Problem judge maxScore drifted from started set rawMax domain=%s tid=%s pid=%d setRawMax=%d currentRawMax=%d points=%d rounds=%d',
-                    domainId,
+    const queue: Array<{ domainId: string; pid: number }> = [{ domainId, pid }];
+    const visited = new Set<string>([`${domainId}:${pid}`]);
+
+    while (queue.length > 0) {
+        const target = queue.shift()!;
+        if (typeof deps.listReferencingProblems === 'function') {
+            const referencers = await deps.listReferencingProblems(target.domainId, target.pid);
+            for (const ref of referencers) {
+                const key = `${ref.domainId}:${ref.pid}`;
+                if (visited.has(key)) continue;
+                visited.add(key);
+                queue.push(ref);
+            }
+        }
+        const liveRawMax = await deps.loadProblemRawMax(target.domainId, target.pid);
+        if (liveRawMax === null) continue;
+        const sets = await deps.listSetsWithPointEntry(target.domainId, target.pid);
+        if (!sets.length) continue;
+
+        for (const candidate of sets) {
+            const snapshotEntry = candidate.setPoints?.[target.pid];
+            if (!snapshotEntry || snapshotEntry.rawMax === liveRawMax) continue;
+            await deps.withBoundary(target.domainId, candidate.docId, async () => {
+                const current = await deps.getSet(target.domainId, candidate.docId);
+                const entry = current?.setPoints?.[target.pid];
+                if (!current || !entry || entry.rawMax === liveRawMax) return;
+                const tidHex = candidate.docId.toHexString();
+                const title = current.title || tidHex;
+                const roundCount = await deps.countRounds(target.domainId, candidate.docId);
+                if (roundCount > 0) {
+                    log.warn(
+                        'Problem judge maxScore drifted from started set rawMax domain=%s tid=%s pid=%d setRawMax=%d currentRawMax=%d points=%d rounds=%d',
+                        target.domainId,
+                        tidHex,
+                        target.pid,
+                        entry.rawMax,
+                        liveRawMax,
+                        entry.points,
+                        roundCount,
+                    );
+                    result.driftedActiveSets.push({
+                        tid: tidHex,
+                        title,
+                        setRawMax: entry.rawMax,
+                        currentRawMax: liveRawMax,
+                        points: entry.points,
+                        rounds: roundCount,
+                    });
+                    return;
+                }
+                if (liveRawMax === 0 && entry.points !== 0) {
+                    log.warn(
+                        'Skipped unstarted set rawMax sync because problem maxScore became 0 domain=%s tid=%s pid=%d setRawMax=%d points=%d',
+                        target.domainId,
+                        tidHex,
+                        target.pid,
+                        entry.rawMax,
+                        entry.points,
+                    );
+                    result.skippedZeroSets.push({
+                        tid: tidHex,
+                        title,
+                        setRawMax: entry.rawMax,
+                        points: entry.points,
+                    });
+                    return;
+                }
+                const nextEntry: SetPaperPoints[number] = {
+                    rawMax: liveRawMax,
+                    points: entry.points,
+                    ...(entry.excluded ? { excluded: true } : {}),
+                };
+                const expectedRevision = typeof current.setConfig?.revision === 'number' ? current.setConfig.revision : undefined;
+                const matched = await deps.updateSetPointEntry(
+                    target.domainId,
+                    candidate.docId,
+                    target.pid,
+                    entry.rawMax,
+                    expectedRevision,
+                    nextEntry,
+                );
+                if (!matched) {
+                    log.warn(
+                        'Skipped unstarted set rawMax sync due to concurrent update domain=%s tid=%s pid=%d expectedRawMax=%d nextRawMax=%d',
+                        target.domainId,
+                        tidHex,
+                        target.pid,
+                        entry.rawMax,
+                        liveRawMax,
+                    );
+                    return;
+                }
+                log.info(
+                    'Synced unstarted set rawMax domain=%s tid=%s pid=%d rawMax=%d->%d points=%d',
+                    target.domainId,
                     tidHex,
-                    pid,
+                    target.pid,
                     entry.rawMax,
                     liveRawMax,
                     entry.points,
-                    roundCount,
                 );
-                result.driftedActiveSets.push({
+                result.updatedSets.push({
                     tid: tidHex,
                     title,
-                    setRawMax: entry.rawMax,
-                    currentRawMax: liveRawMax,
-                    points: entry.points,
-                    rounds: roundCount,
-                });
-                return;
-            }
-            if (liveRawMax === 0 && entry.points !== 0) {
-                log.warn(
-                    'Skipped unstarted set rawMax sync because problem maxScore became 0 domain=%s tid=%s pid=%d setRawMax=%d points=%d',
-                    domainId,
-                    tidHex,
-                    pid,
-                    entry.rawMax,
-                    entry.points,
-                );
-                result.skippedZeroSets.push({
-                    tid: tidHex,
-                    title,
-                    setRawMax: entry.rawMax,
+                    previousRawMax: entry.rawMax,
+                    nextRawMax: liveRawMax,
                     points: entry.points,
                 });
-                return;
-            }
-            const nextEntry: SetPaperPoints[number] = {
-                rawMax: liveRawMax,
-                points: entry.points,
-                ...(entry.excluded ? { excluded: true } : {}),
-            };
-            const expectedRevision = typeof current.setConfig?.revision === 'number' ? current.setConfig.revision : undefined;
-            const matched = await deps.updateSetPointEntry(
-                domainId,
-                candidate.docId,
-                pid,
-                entry.rawMax,
-                expectedRevision,
-                nextEntry,
-            );
-            if (!matched) {
-                log.warn(
-                    'Skipped unstarted set rawMax sync due to concurrent update domain=%s tid=%s pid=%d expectedRawMax=%d nextRawMax=%d',
-                    domainId,
-                    tidHex,
-                    pid,
-                    entry.rawMax,
-                    liveRawMax,
-                );
-                return;
-            }
-            log.info(
-                'Synced unstarted set rawMax domain=%s tid=%s pid=%d rawMax=%d->%d points=%d',
-                domainId,
-                tidHex,
-                pid,
-                entry.rawMax,
-                liveRawMax,
-                entry.points,
-            );
-            result.updatedSets.push({
-                tid: tidHex,
-                title,
-                previousRawMax: entry.rawMax,
-                nextRawMax: liveRawMax,
-                points: entry.points,
             });
-        });
+        }
     }
     return result;
 }

@@ -1067,4 +1067,58 @@ describe('teacher student export', () => {
         assert.equal(legacyStudent.problems[0].paper?.submissions[0]?.score, 10);
         assert.equal(legacyStudent.total, 90);
     });
+
+    it('retains all positive sub-0.005 subtask_best contributors (0.004 + 0.004 -> 0.01) in paper export (#857 P2-6)', async () => {
+        tdoc.pids = [1];
+        tdoc.setConfig.settings.codePolicy = 'subtask_best';
+        tdoc.setPoints = { 1: { rawMax: 250, points: 1 } };
+        tables.document = [{
+            domainId,
+            docId: 1,
+            pid: 'P1',
+            title: '微分子任务题',
+            problemKind: 'programming',
+            content: '题面',
+            config: { maxScore: 250 },
+        }];
+        tables['contest.rounds'] = [{
+            ...tables['contest.rounds'][0],
+            paperPids: [1],
+            issuedWithPaperPoints: true,
+            scoreDirty: true,
+        }];
+        tables['contest.answers'] = [];
+        const ridA = ObjectId.createFromTime(Math.floor(+date(10) / 1000));
+        const ridB = ObjectId.createFromTime(Math.floor(+date(20) / 1000));
+        tables.record = [
+            {
+                _id: ridA, domainId, contest: tid, setRoundId: roundId, uid: 8, pid: 1, lang: 'cc', code: 'subA',
+                status: STATUS.STATUS_WRONG_ANSWER, score: 1, judgeMaxScore: 250, judgeAt: date(11), setAcceptedAt: date(10),
+                subtasks: {
+                    1: { score: 1, maxScore: 125, status: STATUS.STATUS_WRONG_ANSWER },
+                    2: { score: 0, maxScore: 125, status: STATUS.STATUS_WRONG_ANSWER },
+                },
+            },
+            {
+                _id: ridB, domainId, contest: tid, setRoundId: roundId, uid: 8, pid: 1, lang: 'cc', code: 'subB',
+                status: STATUS.STATUS_WRONG_ANSWER, score: 1, judgeMaxScore: 250, judgeAt: date(21), setAcceptedAt: date(20),
+                subtasks: {
+                    1: { score: 0, maxScore: 125, status: STATUS.STATUS_WRONG_ANSWER },
+                    2: { score: 1, maxScore: 125, status: STATUS.STATUS_WRONG_ANSWER },
+                },
+            },
+        ];
+        const exported = await run({ kind: 'papers' });
+        const student = exported.students.find((s) => s.uid === 8)!;
+        assert.equal(student.total, 0.01);
+        assert.equal(student.problems[0].score, 0.01);
+        const subs = student.problems[0].paper?.submissions ?? [];
+        assert.deepEqual(
+            subs.map((item) => ({ rid: item.rid, code: item.code, subtasks: item.subtasks })),
+            [
+                { rid: ridA.toHexString(), code: 'subA', subtasks: ['1'] },
+                { rid: ridB.toHexString(), code: 'subB', subtasks: ['2'] },
+            ],
+        );
+    });
 });

@@ -181,7 +181,10 @@ describe('syncUnstartedSetRawMaxForProblem', () => {
             const loaded = require(syncPath) as typeof import('../src/lib/set-points-sync');
             const result = await loaded.syncUnstartedSetRawMaxForProblem('system', 3661);
             assert.deepEqual(result, { updatedSets: [], driftedActiveSets: [], skippedZeroSets: [] });
-            assert.deepEqual(findFilters, [{ domainId: 'system', docType: 30, pids: 3661, 'setPoints.3661': { $exists: true } }]);
+            assert.deepEqual(findFilters, [
+                { docType: 10, 'reference.domainId': 'system', 'reference.pid': 3661 },
+                { domainId: 'system', docType: 30, pids: 3661, 'setPoints.3661': { $exists: true } },
+            ]);
         } finally {
             if (previousDbCache) require.cache[dbPath] = previousDbCache;
             else delete require.cache[dbPath];
@@ -238,14 +241,29 @@ describe('syncUnstartedSetRawMaxForProblem', () => {
                             }
                             return null;
                         },
-                        find: () => ({
-                            toArray: async () => [{
-                                docId: setTid,
-                                domainId: 'system',
-                                title: '同步测试卷',
-                                setConfig: { revision: 1 },
-                                setPoints: { 4001: { rawMax: 100, points: 25 }, 4002: { rawMax: 100, points: 20 } },
-                            }],
+                        find: (filter: Record<string, unknown>) => ({
+                            toArray: async () => {
+                                if (filter.docType === 10) {
+                                    const refDomain = filter['reference.domainId'];
+                                    const refPid = filter['reference.pid'];
+                                    return [...storedProblems.entries()]
+                                        .filter(([, doc]) => {
+                                            const ref = doc.reference as { domainId?: string; pid?: number } | undefined;
+                                            return ref?.domainId === refDomain && ref?.pid === refPid;
+                                        })
+                                        .map(([key, doc]) => ({ domainId: key.split(':')[0], docId: doc.docId }));
+                                }
+                                if (filter.domainId === 'system' && (filter.pids === 4001 || filter.pids === 4002)) {
+                                    return [{
+                                        docId: setTid,
+                                        domainId: 'system',
+                                        title: '同步测试卷',
+                                        setConfig: { revision: 1 },
+                                        setPoints: { 4001: { rawMax: 100, points: 25 }, 4002: { rawMax: 100, points: 20 } },
+                                    }];
+                                }
+                                return [];
+                            },
                         }),
                         countDocuments: async () => 0,
                         updateOne: async (_filter: Record<string, unknown>, update: { $set: Record<string, unknown> }) => {
@@ -262,7 +280,8 @@ describe('syncUnstartedSetRawMaxForProblem', () => {
             delete require.cache[syncPath];
             const loaded = require(syncPath) as typeof import('../src/lib/set-points-sync');
             const r1 = await loaded.syncUnstartedSetRawMaxForProblem('system', 4001);
-            const r2 = await loaded.syncUnstartedSetRawMaxForProblem('system', 4002);
+            // Editing the cross-domain source problem source:5001 cascades through shell system:4002
+            const r2 = await loaded.syncUnstartedSetRawMaxForProblem('source', 5001);
             assert.equal(r1.updatedSets[0]?.nextRawMax, 50);
             assert.equal(r2.updatedSets[0]?.nextRawMax, 20);
             assert.deepEqual(updatedEntries, [
@@ -274,5 +293,26 @@ describe('syncUnstartedSetRawMaxForProblem', () => {
             else delete require.cache[dbPath];
             delete require.cache[syncPath];
         }
+    });
+
+    it('terminates safely on cyclic problem references while cascading to referencing shells', async () => {
+        const setA = {
+            docId: new ObjectId(),
+            domainId: 'd1',
+            title: '壳题卷',
+            setPoints: { 10: { rawMax: 100, points: 20 } },
+            setConfig: { revision: 1 },
+            rounds: 0,
+        };
+        const { deps } = makeDeps(20, [setA]);
+        deps.listSetsWithPointEntry = async (domainId, pid) => (domainId === 'd1' && pid === 10 ? [setA as never] : []);
+        deps.listReferencingProblems = async (domainId, pid) => {
+            if (domainId === 'src' && pid === 1) return [{ domainId: 'd1', pid: 10 }];
+            if (domainId === 'd1' && pid === 10) return [{ domainId: 'src', pid: 1 }]; // cycle!
+            return [];
+        };
+        const res = await syncUnstartedSetRawMaxForProblem('src', 1, deps);
+        assert.equal(res.updatedSets.length, 1);
+        assert.equal(setA.setPoints[10].rawMax, 20);
     });
 });

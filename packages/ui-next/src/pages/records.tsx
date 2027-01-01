@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import { STATUS } from '@hydrooj/common';
+import { STATUS, STATUS_CODES } from '@hydrooj/common';
 import {
   Check,
   ChevronLeft,
@@ -289,8 +289,35 @@ function caseScoreToneClass(testCase: RecordCase): string | undefined {
   const score = finiteScore(testCase.score);
   if (score == null) return undefined;
   if (testCase.status === STATUS.STATUS_ACCEPTED) return SCORE_TONE_CLASS.success;
+  const status = testCase.status;
+  if (typeof status === 'number') {
+    const code = Object.hasOwn(STATUS_CODES, status) ? STATUS_CODES[status as STATUS] : undefined;
+    if (
+      code === 'pending'
+      || code === 'progress'
+      || (code === 'ignored' && status !== STATUS.STATUS_FORMAT_ERROR)
+    ) {
+      return undefined;
+    }
+  }
   if (score <= 0) return SCORE_TONE_CLASS.danger;
   return SCORE_TONE_CLASS.warning;
+}
+
+/**
+ * Merge a score-action HTTP response (`cancel` / `rejudge`) into existing state.
+ * The backend unsets `judgeMaxScore` and `progress` via MongoDB `$unset`, so omitted
+ * keys must be cleared rather than retained from the previous terminal snapshot.
+ */
+function mergeScoreActionRecord(current: RecordDocument, incoming: RecordDocument): RecordDocument {
+  const merged: RecordDocument = { ...current, ...incoming };
+  if (!Object.hasOwn(incoming, 'judgeMaxScore')) {
+    delete merged.judgeMaxScore;
+  }
+  if (!Object.hasOwn(incoming, 'progress')) {
+    delete merged.progress;
+  }
+  return merged;
 }
 
 /**
@@ -821,7 +848,7 @@ export function RecordsPage() {
       if (payload.recordScoreAction) updated[rid] = payload.recordScoreAction;
       else delete updated[rid];
       const rows = current.rdocs.slice();
-      if (payload.rdoc) rows[index] = { ...rows[index], ...payload.rdoc };
+      if (payload.rdoc) rows[index] = mergeScoreActionRecord(rows[index], payload.rdoc);
       return { rdocs: rows, recordScoreActions: updated };
     });
   }
@@ -1540,7 +1567,7 @@ export function RecordDetailPage() {
           username={recordIdentity.username}
           onOpenChange={setScoreActionOpen}
           onSuccess={(payload) => {
-            if (payload.rdoc) setRdoc((current) => ({ ...current, ...payload.rdoc }));
+            if (payload.rdoc) setRdoc((current) => mergeScoreActionRecord(current, payload.rdoc!));
             setRecordScoreAction(payload.recordScoreAction || null);
           }}
         />
@@ -1850,7 +1877,7 @@ export function RecordDetailPage() {
         username={recordIdentity.username}
         onOpenChange={setScoreActionOpen}
         onSuccess={(payload) => {
-          if (payload.rdoc) setRdoc((current) => ({ ...current, ...payload.rdoc }));
+          if (payload.rdoc) setRdoc((current) => mergeScoreActionRecord(current, payload.rdoc!));
           setRecordScoreAction(payload.recordScoreAction || null);
         }}
       />

@@ -8,7 +8,14 @@ import { drawSetPaperPids } from './set-draw';
 import { STATUS } from './status';
 import { formalSetEnd, type SetSettings } from './set-config';
 import type { ProblemKind } from './problem-kind';
-import { paperAward, paperPointEntry, roundPaperPoints, type SetPaperPoints } from './set-points';
+import {
+    effectiveJudgeMax,
+    paperAwardForAttempt,
+    paperPointEntry,
+    roundPaperPoints,
+    type SetPaperPoints,
+    type SetProblemPoints,
+} from './set-points';
 
 const HOUR_MS = 3_600_000;
 
@@ -66,6 +73,7 @@ export interface OfficialAnswer {
     acceptedAt: Date;
     body: unknown;
     rawScore: number;
+    judgeMaxScore?: number;
     status?: number;
     rid?: string;
     judgeResult?: Readonly<Record<string, 'correct' | 'wrong' | 'partial'>>;
@@ -75,10 +83,11 @@ export interface CodeAttempt {
     pid: number;
     acceptedAt: Date;
     score: number;
+    judgeMaxScore?: number;
     status: number;
     recordId: string;
     legacyAcmOrder?: number;
-    subtasks?: Readonly<Record<string, { score: number; status: number }>>;
+    subtasks?: Readonly<Record<string, { score: number; maxScore?: number; status: number }>>;
 }
 
 export type RoundStart =
@@ -219,6 +228,7 @@ export interface SavePlanItem {
     body: unknown;
     baseVersion: number;
     rawScore: number;
+    judgeMaxScore?: number;
     status?: number;
     judgeResult?: Readonly<Record<string, 'correct' | 'wrong' | 'partial'>>;
 }
@@ -263,6 +273,7 @@ export function planOfficialSave(plan: SavePlan): SaveApply | { code: keyof type
             acceptedAt: new Date(plan.now.getTime()),
             body: item.body,
             rawScore: item.rawScore,
+            ...(item.judgeMaxScore === undefined ? {} : { judgeMaxScore: item.judgeMaxScore }),
             ...(item.status === undefined ? {} : { status: item.status }),
             ...(item.judgeResult === undefined ? {} : { judgeResult: item.judgeResult }),
         });
@@ -277,8 +288,8 @@ export function planHandIn(settings: SetSettings, state: 'open' | 'closed', now:
 }
 
 type ScoringSettings = Pick<SetSettings, 'codePolicy' | 'late'>;
-type CodeScore = Pick<CodeAttempt, 'score' | 'acceptedAt' | 'recordId' | 'status'>;
-type ScoredAnswer = Pick<OfficialAnswer, 'pid' | 'rawScore' | 'acceptedAt' | 'status' | 'rid'>;
+export type CodeScore = Pick<CodeAttempt, 'score' | 'acceptedAt' | 'recordId' | 'status'>;
+type ScoredAnswer = Pick<OfficialAnswer, 'pid' | 'rawScore' | 'judgeMaxScore' | 'acceptedAt' | 'status' | 'rid'>;
 
 export function compareCodeAttempts(left: CodeAttempt, right: CodeAttempt): number {
     const time = left.acceptedAt.getTime() - right.acceptedAt.getTime();
@@ -302,69 +313,209 @@ function acmScore(ordered: readonly CodeAttempt[]): CodeScore | null {
     return solved ? scored(solved, 1) : scored(ordered[ordered.length - 1], 0);
 }
 
-function winningSubtasks(settings: ScoringSettings, ordered: readonly CodeAttempt[]) {
-    const subtasks = new Map<string, CodeScore>();
-    for (const attempt of ordered) {
+function attemptDenom(attempt: Pick<CodeAttempt, 'judgeMaxScore'>, entry: SetProblemPoints): number {
+    return effectiveJudgeMax(attempt.judgeMaxScore, entry.rawMax);
+}
+
+function isHigherRatio(candNum: number, candDenom: number, bestNum: number, bestDenom: number): boolean {
+    if (candNum <= 0) return false;
+    if (bestNum <= 0) return true;
+    if (candDenom === bestDenom) return candNum > bestNum;
+    const lhs = candNum * bestDenom;
+    const rhs = bestNum * candDenom;
+    const diff = lhs - rhs;
+    return diff > Number.EPSILON * 4 * Math.max(Math.abs(lhs), Math.abs(rhs));
+}
+
+interface WinningSubtask {
+    score: number;
+    denom: number;
+    share: number;
+    status: number;
+    acceptedAt: Date;
+    recordId: string;
+}
+
+function resolveWinningSubtasks(
+    settings: ScoringSettings,
+    ordered: readonly CodeAttempt[],
+    pointEntry?: SetProblemPoints,
+): { subtasks: Map<string, WinningSubtask>; sameDenom: boolean; commonDenom: number } {
+    const subtasks = new Map<string, WinningSubtask>();
+    if (!pointEntry) {
+        for (const attempt of ordered) {
+            for (const [key, subtask] of Object.entries(attempt.subtasks ?? {})) {
+                const current = subtasks.get(key);
+                const score = effectiveScore(settings, subtask.score, attempt.acceptedAt);
+                if (!current || score > current.score) {
+                    subtasks.set(key, {
+                        score,
+                        denom: 0,
+                        share: 0,
+                        status: subtask.status,
+                        acceptedAt: attempt.acceptedAt,
+                        recordId: attempt.recordId,
+                    });
+                }
+            }
+        }
+        return { subtasks, sameDenom: true, commonDenom: 0 };
+    }
+    const withSubtasks = ordered.filter((attempt) => attempt.subtasks && Object.keys(attempt.subtasks).length > 0);
+    if (!withSubtasks.length) {
+        return { subtasks, sameDenom: true, commonDenom: pointEntry.rawMax };
+    }
+    const commonDenom = attemptDenom(withSubtasks[0], pointEntry);
+    const sameDenom = withSubtasks.every((attempt) => attemptDenom(attempt, pointEntry) === commonDenom);
+    for (const attempt of withSubtasks) {
+        const denom = attemptDenom(attempt, pointEntry);
         for (const [key, subtask] of Object.entries(attempt.subtasks ?? {})) {
             const current = subtasks.get(key);
             const score = effectiveScore(settings, subtask.score, attempt.acceptedAt);
-            if (!current || score > current.score) {
-                subtasks.set(key, { score, status: subtask.status, acceptedAt: attempt.acceptedAt, recordId: attempt.recordId });
+            const share = score <= 0 ? 0 : score / denom;
+            const better = !current || (sameDenom ? score > current.score : isHigherRatio(score, denom, current.score, current.denom));
+            if (better) {
+                subtasks.set(key, {
+                    score,
+                    denom,
+                    share,
+                    status: subtask.status,
+                    acceptedAt: attempt.acceptedAt,
+                    recordId: attempt.recordId,
+                });
             }
         }
     }
-    return subtasks;
+    return { subtasks, sameDenom, commonDenom };
 }
 
-function* scoredAttempts(settings: ScoringSettings, ordered: readonly CodeAttempt[]) {
+function winningSubtasks(settings: ScoringSettings, ordered: readonly CodeAttempt[], pointEntry?: SetProblemPoints): Map<string, CodeScore> {
+    const { subtasks } = resolveWinningSubtasks(settings, ordered, pointEntry);
+    const projected = new Map<string, CodeScore>();
+    for (const [key, item] of subtasks) {
+        const score = !pointEntry
+            ? item.score
+            : pointEntry.excluded || item.score <= 0
+              ? 0
+              : roundPaperPoints(item.share * pointEntry.points);
+        projected.set(key, { score, status: item.status, acceptedAt: item.acceptedAt, recordId: item.recordId });
+    }
+    return projected;
+}
+
+interface ScoredAttemptEntry {
+    attempt: CodeAttempt;
+    score: number;
+    compareNum: number;
+    compareDenom: number;
+}
+
+function* scoredAttempts(
+    settings: ScoringSettings,
+    ordered: readonly CodeAttempt[],
+    pointEntry?: SetProblemPoints,
+): Generator<ScoredAttemptEntry> {
+    const useLegacyRetryRound =
+        settings.codePolicy === 'retry_decay' && (!pointEntry || ordered.every((attempt) => attemptDenom(attempt, pointEntry) === 100));
     let tries = 0;
     for (const attempt of ordered) {
-        let raw = attempt.score;
         if (settings.codePolicy === 'retry_decay') {
             const valid = attempt.status !== STATUS.STATUS_COMPILE_ERROR && attempt.status !== STATUS.STATUS_FORMAT_ERROR;
             if (valid) tries += 1;
-            raw = valid ? Math.round(Math.max(0.7, 0.95 ** (tries - 1)) * raw) : 0;
+            const decay = valid ? Math.max(0.7, 0.95 ** (tries - 1)) : 0;
+            if (!pointEntry) {
+                const raw = valid ? Math.round(decay * attempt.score) : 0;
+                const eff = effectiveScore(settings, raw, attempt.acceptedAt);
+                yield { attempt, score: eff, compareNum: eff, compareDenom: 1 };
+                continue;
+            }
+            if (useLegacyRetryRound) {
+                const raw = valid ? Math.round(decay * attempt.score) : 0;
+                const eff = effectiveScore(settings, raw, attempt.acceptedAt);
+                yield { attempt, score: paperAwardForAttempt(pointEntry, eff, 100), compareNum: eff, compareDenom: 100 };
+                continue;
+            }
+            const denom = attemptDenom(attempt, pointEntry);
+            const late = lateCoefficient(settings, attempt.acceptedAt);
+            const eff = valid ? decay * attempt.score * late : 0;
+            const paper =
+                pointEntry.excluded || eff <= 0 ? 0 : roundPaperPoints(decay * (attempt.score / denom) * late * pointEntry.points);
+            yield { attempt, score: paper, compareNum: eff, compareDenom: denom };
+            continue;
         }
-        yield scored(attempt, effectiveScore(settings, raw, attempt.acceptedAt));
+        const eff = effectiveScore(settings, attempt.score, attempt.acceptedAt);
+        if (!pointEntry) {
+            yield { attempt, score: eff, compareNum: eff, compareDenom: 1 };
+            continue;
+        }
+        const denom = attemptDenom(attempt, pointEntry);
+        yield { attempt, score: paperAwardForAttempt(pointEntry, eff, attempt.judgeMaxScore), compareNum: eff, compareDenom: denom };
     }
 }
 
 /** Retain the original attempt order for retry penalties and the first winner of each tied subtask. */
-export function codeScoreBreakdown(settings: ScoringSettings, attempts: readonly CodeAttempt[], compare = compareCodeAttempts) {
+export function codeScoreBreakdown(
+    settings: ScoringSettings,
+    attempts: readonly CodeAttempt[],
+    compare = compareCodeAttempts,
+    pointEntry?: SetProblemPoints,
+) {
     const ordered = orderedAttempts(attempts, compare);
     return {
-        scores: new Map(Array.from(scoredAttempts(settings, ordered), (item) => [item.recordId, item.score] as const)),
-        subtasks: settings.codePolicy === 'subtask_best' ? winningSubtasks(settings, ordered) : new Map<string, CodeScore>(),
+        scores: new Map(Array.from(scoredAttempts(settings, ordered, pointEntry), (item) => [item.attempt.recordId, item.score] as const)),
+        subtasks: settings.codePolicy === 'subtask_best' ? winningSubtasks(settings, ordered, pointEntry) : new Map<string, CodeScore>(),
     };
 }
 
-export function codeScoreForProblem(settings: ScoringSettings, attempts: readonly CodeAttempt[]): CodeScore | null {
+export function codeScoreForProblem(
+    settings: ScoringSettings,
+    attempts: readonly CodeAttempt[],
+    pointEntry?: SetProblemPoints,
+): CodeScore | null {
     const ordered = orderedAttempts(attempts);
     if (settings.codePolicy === 'acm') return acmScore(ordered);
     if (!ordered.length) return null;
     if (settings.codePolicy === 'last') {
         const last = ordered[ordered.length - 1];
-        return scored(last, effectiveScore(settings, last.score, last.acceptedAt));
+        const raw = effectiveScore(settings, last.score, last.acceptedAt);
+        return scored(last, pointEntry ? paperAwardForAttempt(pointEntry, raw, last.judgeMaxScore) : raw);
     }
     if (settings.codePolicy === 'subtask_best') {
-        const subtasks = winningSubtasks(settings, ordered);
+        const { subtasks, sameDenom, commonDenom } = resolveWinningSubtasks(settings, ordered, pointEntry);
         if (subtasks.size) {
-            let score = 0;
             let status = Number.NEGATIVE_INFINITY;
             let { acceptedAt, recordId } = ordered[0];
+            if (!pointEntry || sameDenom) {
+                let rawTotal = 0;
+                for (const subtask of subtasks.values()) {
+                    rawTotal += subtask.score;
+                    status = Math.max(status, subtask.status);
+                    if (subtask.acceptedAt >= acceptedAt) ({ acceptedAt, recordId } = subtask);
+                }
+                const score = pointEntry ? paperAwardForAttempt(pointEntry, rawTotal, commonDenom) : rawTotal;
+                return { score, acceptedAt, recordId, status };
+            }
+            let totalShare = 0;
             for (const subtask of subtasks.values()) {
-                score += subtask.score;
+                totalShare += subtask.share;
                 status = Math.max(status, subtask.status);
                 if (subtask.acceptedAt >= acceptedAt) ({ acceptedAt, recordId } = subtask);
             }
+            if (!Number.isFinite(totalShare)) throw new TypeError('set_points_invalid');
+            const clamped = Math.min(1, totalShare);
+            const score = pointEntry.excluded || clamped <= 0 ? 0 : roundPaperPoints(clamped * pointEntry.points);
             return { score, acceptedAt, recordId, status };
         }
     }
-    let best: CodeScore | null = null;
-    for (const entry of scoredAttempts(settings, ordered)) {
-        if (!best || entry.score > best.score) best = entry;
+    let best: ScoredAttemptEntry | null = null;
+    for (const entry of scoredAttempts(settings, ordered, pointEntry)) {
+        const better = !best
+            || (best.compareDenom === entry.compareDenom
+                ? entry.compareNum > best.compareNum
+                : isHigherRatio(entry.compareNum, entry.compareDenom, best.compareNum, best.compareDenom));
+        if (better) best = entry;
     }
-    return best;
+    return best ? scored(best.attempt, best.score) : null;
 }
 
 export interface ProblemScore {
@@ -427,9 +578,8 @@ export function roundTotal(
             continue;
         }
         if (codePids.has(pid)) {
-            const picked = codeScoreForProblem(settings, attemptsByPid.get(pid) ?? []);
-            const raw = picked?.score ?? 0;
-            const score = entry ? paperAward(entry, raw) : raw * weight;
+            const picked = codeScoreForProblem(settings, attemptsByPid.get(pid) ?? [], entry ?? undefined);
+            const score = entry ? (picked?.score ?? 0) : (picked?.score ?? 0) * weight;
             total += score;
             problems.push({ pid, score, acceptedAt: picked?.acceptedAt ?? null, status: picked?.status ?? STATUS.STATUS_WAITING,
                 ...(picked ? { recordId: picked.recordId } : {}) });
@@ -437,11 +587,12 @@ export function roundTotal(
         }
         const answer = answerByPid.get(pid);
         const raw = answer ? effectiveScore(settings, answer.rawScore, answer.acceptedAt) : 0;
-        const score = entry ? paperAward(entry, raw) : raw * weight;
+        const score = entry ? paperAwardForAttempt(entry, raw, answer?.judgeMaxScore) : raw * weight;
+        const fullScore = effectiveJudgeMax(answer?.judgeMaxScore, entry && entry.rawMax > 0 ? entry.rawMax : 100);
         total += score;
         problems.push({ pid, score, acceptedAt: answer?.acceptedAt ?? null,
             ...(answer?.rid ? { recordId: answer.rid } : {}),
-            status: answer ? answer.status ?? (answer.rawScore >= 100 ? STATUS.STATUS_ACCEPTED : STATUS.STATUS_WRONG_ANSWER) : STATUS.STATUS_WAITING });
+            status: answer ? answer.status ?? (answer.rawScore >= fullScore ? STATUS.STATUS_ACCEPTED : STATUS.STATUS_WRONG_ANSWER) : STATUS.STATUS_WAITING });
     }
     if (settings.codePolicy === 'acm') return { total: accept, problems, accept, penaltySeconds };
     return { total: points ? roundPaperPoints(total) : total, problems, accept, penaltySeconds };

@@ -713,4 +713,163 @@ describe('ARCH-090 & ARCH-091 vjudge HTTP timeouts, bounded polling, judge timeo
             }
         }
     });
+
+    it('propagates judgeMaxScore from YACS finalScoreTotal and defaults to 100 for non-SE remote verdicts only', async () => {
+        const env = loadVJudgeIsolated();
+        activeCleanup = env.cleanup;
+        const noopSave = async () => {};
+
+        // 1) YACSProvider emits finalScoreTotal when positive, and falls back to 100 otherwise (including CE)
+        const YACSProvider = env.yacsMod.default;
+        const yacs = new YACSProvider(
+            { _id: 'yacs-max', type: 'yacs', handle: 'h', password: 'p', pollIntervalMs: 0, maxPollAttempts: 3 } as any,
+            noopSave,
+        );
+        const yacsEnds: any[] = [];
+        yacs.getData = (async () => ({
+            submission: {
+                finalStatus: '答案正确',
+                finalScoreGet: 300,
+                finalScoreTotal: 300,
+                finalTimeUsage: 12,
+                finalMemoryUsage: 2048,
+                finalTaskList: [{ dataPointList: [{ status: '答案正确', scoreGet: 300 }] }],
+            },
+        })) as any;
+        await yacs.waitForSubmission('101', async () => {}, async (payload: any) => {
+            yacsEnds.push(payload);
+        });
+        assert.equal(yacsEnds[0].status, STATUS.STATUS_ACCEPTED);
+        assert.equal(yacsEnds[0].score, 300);
+        assert.equal(yacsEnds[0].judgeMaxScore, 300);
+
+        yacs.getData = (async () => ({
+            submission: {
+                finalStatus: '编译失败',
+                finalErrorInfo: 'syntax error',
+                finalScoreGet: 0,
+                finalScoreTotal: 250,
+                finalTaskList: [],
+            },
+        })) as any;
+        await yacs.waitForSubmission('102', async () => {}, async (payload: any) => {
+            yacsEnds.push(payload);
+        });
+        assert.equal(yacsEnds[1].status, STATUS.STATUS_COMPILE_ERROR);
+        assert.equal(yacsEnds[1].judgeMaxScore, 250);
+
+        yacs.getData = (async () => ({
+            submission: {
+                finalStatus: '部分正确',
+                finalScoreGet: 40,
+                finalScoreTotal: 0,
+                finalTimeUsage: 10,
+                finalMemoryUsage: 1024,
+                finalTaskList: [{ dataPointList: [{ status: '部分正确', scoreGet: 40 }] }],
+            },
+        })) as any;
+        await yacs.waitForSubmission('103', async () => {}, async (payload: any) => {
+            yacsEnds.push(payload);
+        });
+        assert.equal(yacsEnds[2].status, STATUS.STATUS_WRONG_ANSWER);
+        assert.equal(yacsEnds[2].judgeMaxScore, 100);
+
+        // YACS system error ('评测机故障') and unrecognized verdict (VERDICT returns null) must omit judgeMaxScore
+        yacs.getData = (async () => ({
+            submission: {
+                finalStatus: '评测机故障',
+                finalScoreGet: 0,
+                finalScoreTotal: undefined,
+                finalTimeUsage: 0,
+                finalMemoryUsage: 0,
+                finalTaskList: [],
+            },
+        })) as any;
+        await yacs.waitForSubmission('104', async () => {}, async (payload: any) => {
+            yacsEnds.push(payload);
+        });
+        assert.equal(yacsEnds[3].status, STATUS.STATUS_SYSTEM_ERROR);
+        assert.equal('judgeMaxScore' in yacsEnds[3], false);
+
+        yacs.getData = (async () => ({
+            submission: {
+                finalStatus: '未知状态XYZ',
+                finalScoreGet: 0,
+                finalScoreTotal: 100,
+                finalTimeUsage: 0,
+                finalMemoryUsage: 0,
+                finalTaskList: [],
+            },
+        })) as any;
+        await yacs.waitForSubmission('105', async () => {}, async (payload: any) => {
+            yacsEnds.push(payload);
+        });
+        assert.equal(yacsEnds[4].status, null);
+        assert.equal('judgeMaxScore' in yacsEnds[4], false);
+
+        // 2) AccountService.judge defaults non-SE terminal verdicts to judgeMaxScore: 100, preserves explicit positive judgeMaxScore,
+        //    and omits/strips judgeMaxScore on STATUS_SYSTEM_ERROR or null/non-numeric status.
+        class MockProvider {
+            static mode: 'default-ac' | 'custom-yacs' | 'system-error' | 'system-error-with-max' | 'null-status' = 'default-ac';
+
+            async ensureLogin() {
+                return false;
+            }
+
+            async getProblem() {
+                return null as any;
+            }
+
+            async listProblem() {
+                return [];
+            }
+
+            async submitProblem() {
+                return 'remote-id';
+            }
+
+            async waitForSubmission(_rid: string, _next: any, end: any) {
+                if (MockProvider.mode === 'default-ac') {
+                    await end({ status: STATUS.STATUS_ACCEPTED, score: 100, time: 5, memory: 1024 });
+                } else if (MockProvider.mode === 'custom-yacs') {
+                    await end({ status: STATUS.STATUS_ACCEPTED, score: 300, judgeMaxScore: 300, time: 5, memory: 1024 });
+                } else if (MockProvider.mode === 'system-error-with-max') {
+                    await end({ status: STATUS.STATUS_SYSTEM_ERROR, score: 0, judgeMaxScore: 100, message: 'remote crash' });
+                } else if (MockProvider.mode === 'null-status') {
+                    await end({ status: null, score: 0, judgeMaxScore: 100, message: 'unknown verdict' });
+                } else {
+                    await end({ status: STATUS.STATUS_SYSTEM_ERROR, message: 'remote crash' });
+                }
+            }
+        }
+
+        const svc = new env.indexMod.AccountService(
+            MockProvider as any,
+            { _id: 'acc-scale', type: 'mock', handle: 'h', password: 'p' } as any,
+            {} as any,
+        );
+
+        MockProvider.mode = 'default-ac';
+        await svc.judge({ rid: 'r-1', target: 'P1', lang: 'cc', code: 'int main(){}', config: {} });
+        assert.equal(env.judgeContexts[0].endEvents[0].judgeMaxScore, 100);
+
+        MockProvider.mode = 'custom-yacs';
+        await svc.judge({ rid: 'r-2', target: 'P2', lang: 'cc', code: 'int main(){}', config: {} });
+        assert.equal(env.judgeContexts[1].endEvents[0].judgeMaxScore, 300);
+
+        MockProvider.mode = 'system-error';
+        await svc.judge({ rid: 'r-3', target: 'P3', lang: 'cc', code: 'int main(){}', config: {} });
+        assert.equal(env.judgeContexts[2].endEvents[0].status, STATUS.STATUS_SYSTEM_ERROR);
+        assert.equal('judgeMaxScore' in env.judgeContexts[2].endEvents[0], false);
+
+        MockProvider.mode = 'system-error-with-max';
+        await svc.judge({ rid: 'r-4', target: 'P4', lang: 'cc', code: 'int main(){}', config: {} });
+        assert.equal(env.judgeContexts[3].endEvents[0].status, STATUS.STATUS_SYSTEM_ERROR);
+        assert.equal('judgeMaxScore' in env.judgeContexts[3].endEvents[0], false);
+
+        MockProvider.mode = 'null-status';
+        await svc.judge({ rid: 'r-5', target: 'P5', lang: 'cc', code: 'int main(){}', config: {} });
+        assert.equal(env.judgeContexts[4].endEvents[0].status, null);
+        assert.equal('judgeMaxScore' in env.judgeContexts[4].endEvents[0], false);
+    });
 });

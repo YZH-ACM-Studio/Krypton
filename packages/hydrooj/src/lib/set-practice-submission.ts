@@ -105,8 +105,11 @@ export function practiceResult(tdoc: Tdoc, rdoc: RecordDoc) {
     const formalEnd = cfg ? formalSetEnd(cfg.settings.late, tdoc.endAt) : tdoc.endAt;
     const visible = cfg ? getSetResultVisibility(cfg.settings, binding, { now: new Date(), endAt: formalEnd, roundClosedAt: formalEnd, afterDeadlineOpen: true }).details
         : examShowsVerdict(tdoc) && (binding.judged || homeworkShowsObjectiveVerdict(tdoc));
+    const judgeMaxScore = rdoc.judgeAt && typeof rdoc.judgeMaxScore === 'number' && Number.isFinite(rdoc.judgeMaxScore) && rdoc.judgeMaxScore > 0
+        ? rdoc.judgeMaxScore
+        : undefined;
     return { rid: rdoc._id.toHexString(), pid: rdoc.pid, status: rdoc.status,
-        score: rdoc.judgeAt ? rdoc.score : null, done: !!rdoc.judgeAt,
+        score: rdoc.judgeAt ? rdoc.score : null, ...(judgeMaxScore !== undefined ? { judgeMaxScore } : {}), done: !!rdoc.judgeAt,
         ...(visible ? { cases: (rdoc.testCases ?? []).map(({ id, subtaskId, status, score }) => ({ id, subtaskId, status, score })) } : {}) };
 }
 

@@ -29,7 +29,6 @@ import {
     PermissionError,
     ValidationError,
 } from '../error';
-import { effectiveLockoutWindow } from './contest-lockout';
 import { practicePurpose } from './set-publication';
 import type { ProblemCounts } from './set-scoreboard-stats';
 import { assertTeachCapability, assertTeachView, type TeachActor, type TeachDoc } from './teach-access';
@@ -131,7 +130,10 @@ function readOptionalDate(value: unknown, field: string): Date | null {
 
 function readJournalEntry(entry: unknown): { time: number; row: Record<string, unknown> } {
     if (!isRecord(entry) || !(entry.rid instanceof ObjectId)) invalidSubmission();
-    const time = entry.rid.getTimestamp().getTime();
+    const acceptedAt = entry.setAcceptedAt;
+    const time = acceptedAt instanceof Date && !Number.isNaN(acceptedAt.getTime())
+        ? acceptedAt.getTime()
+        : entry.rid.getTimestamp().getTime();
     if (Number.isNaN(time)) invalidSubmission();
     return { time, row: entry };
 }
@@ -378,12 +380,16 @@ export async function loadTeachGradeParticipants(
             person.finalizedAt = closed?.toISOString() ?? null;
         }
     }
-    if (practicePurpose(tdoc) && new Date() >= (effectiveLockoutWindow(tdoc)?.blockEnd ?? tdoc.endAt)) {
-        const { attachPracticeScores } = require('./set-practice-board') as typeof import('./set-practice-board');
-        const { default: problem } = require('../model/problem') as typeof import('../model/problem');
-        const problems = await problem.getList(domainId, tdoc.pids, true, true, ['docId', 'problemKind', 'config'], true);
-        const visible = new Map(result.participants.map((person) => [person.uid, person.uname]));
-        await attachPracticeScores(tdoc, rows, { accounts: visible }, problems, practiceRounds);
+    if (practicePurpose(tdoc)) {
+        const examControl = require('../model/exam-control') as typeof import('../model/exam-control');
+        const afterDeadline = await examControl.resolveContestAfterDeadlineState(domainId, id, new Date(), tdoc, { latch: false });
+        if (afterDeadline.open) {
+            const { attachPracticeScores } = require('./set-practice-board') as typeof import('./set-practice-board');
+            const { default: problem } = require('../model/problem') as typeof import('../model/problem');
+            const problems = await problem.getList(domainId, tdoc.pids, true, true, ['docId', 'problemKind', 'config'], true);
+            const visible = new Map(result.participants.map((person) => [person.uid, person.uname]));
+            await attachPracticeScores(tdoc, rows, { accounts: visible }, problems, practiceRounds, { afterDeadline });
+        }
     }
     logger.info('teach grades domain=%s container=%s actor=%d scope=%s scoring=%s mode=%s rows=%d',
         domainId, id.toHexString(), actor._id, scope, scoring, participationMode, rows.length - 1);
@@ -397,8 +403,11 @@ async function participantsForContainer(
     const withRoster = scope !== 'accounts';
     const practice = teachDocKind(parsed) === 'training';
     const rule = typeof doc.rule === 'string' ? doc.rule : '';
-    const countLate = rule === 'homework';
-    const penaltySince = countLate ? readOptionalDate(doc.penaltySince, 'penaltySince') : null;
+    const setConfig = !practice && 'setConfig' in doc ? storedSetConfigOrNull(doc as Tdoc) : null;
+    const countLate = setConfig ? setConfig.settings.late.enabled : rule === 'homework';
+    const penaltySince = setConfig
+        ? (setConfig.settings.late.enabled ? readOptionalDate(setConfig.settings.late.onTimeAt, 'onTimeAt') : null)
+        : countLate ? readOptionalDate(doc.penaltySince, 'penaltySince') : null;
     const isExam = rule === 'exam';
     const rows = await loadStatusRows(
         domainId,

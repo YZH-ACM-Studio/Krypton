@@ -79,12 +79,12 @@ describe('program-fill text task dispatch', () => {
     }
 
     it('grades an empty-testdata submission without opening the testdata cache', async () => {
-        expect(await submitText()).to.deep.include({ status: STATUS.STATUS_ACCEPTED, score: 100 });
+        expect(await submitText()).to.deep.include({ status: STATUS.STATUS_ACCEPTED, score: 100, judgeMaxScore: 100 });
     });
 
     it('rejects text pretests before loading a compiler or testdata', async () => {
         expect(await submitText('000000000000000000000000')).to.deep.include({
-            status: STATUS.STATUS_FORMAT_ERROR, score: 0, message: 'program_fill: text mode does not execute pretests',
+            status: STATUS.STATUS_FORMAT_ERROR, score: 0, judgeMaxScore: 100, message: 'program_fill: text mode does not execute pretests',
         });
     });
 });

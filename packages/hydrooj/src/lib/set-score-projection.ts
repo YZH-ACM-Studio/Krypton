@@ -38,7 +38,7 @@ export function setRoundDetail(scored: ReturnType<typeof roundTotal>): Record<nu
     }]));
 }
 
-export type ScoreAnswer = Pick<OfficialAnswer, 'pid' | 'version' | 'acceptedAt' | 'rawScore' | 'status' | 'rid'>;
+export type ScoreAnswer = Pick<OfficialAnswer, 'pid' | 'version' | 'acceptedAt' | 'rawScore' | 'judgeMaxScore' | 'status' | 'rid'>;
 
 interface PaperScoring {
     weights: ReadonlyMap<number, number>;
@@ -74,10 +74,10 @@ export async function scoreParticipantRounds<R extends ScoredSetRound>(domainId:
     if (!rounds.length) return [];
     const ids = rounds.map((round) => round._id);
     const saved = await sources.answers.find({ domainId, roundId: { $in: ids } }, {
-        projection: { roundId: 1, pid: 1, version: 1, acceptedAt: 1, rawScore: 1, status: 1, rid: 1 },
+        projection: { roundId: 1, pid: 1, version: 1, acceptedAt: 1, rawScore: 1, judgeMaxScore: 1, status: 1, rid: 1 },
     }).toArray() as (ScoreAnswer & { roundId: ObjectId })[];
     const submissions = await sources.records.find({ domainId, setRoundId: { $in: ids } }, {
-        projection: { _id: 1, setRoundId: 1, pid: 1, status: 1, score: 1, judgeAt: 1, setAcceptedAt: 1, setLegacyAcmOrder: 1,
+        projection: { _id: 1, setRoundId: 1, pid: 1, status: 1, score: 1, judgeMaxScore: 1, judgeAt: 1, setAcceptedAt: 1, setLegacyAcmOrder: 1,
             setAnswerVersion: 1, manualGrade: 1, subtasks: 1 },
     }).toArray() as { setRoundId: ObjectId; pid: number }[];
     const byRound = Map.groupBy(saved, (answer) => answer.roundId.toHexString());

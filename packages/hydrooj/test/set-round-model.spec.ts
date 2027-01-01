@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, beforeEach, it } from 'node:test';
 import { ObjectId, type Document } from 'mongodb';
-import { createDraftConfig, STATUS } from '@hydrooj/common';
+import { createDraftConfig, roundTotal, STATUS } from '@hydrooj/common';
 import { clientProblemConfig, templateSourceHash } from '../src/lib/problem-config';
 import { withSetParticipantBoundary } from '../src/lib/set-participant-boundary';
 import { withContestTeamBoundary } from '../src/model/contest-team-gate';
@@ -946,4 +946,45 @@ it('leaves the participant available to a team recalculation while an append wai
         await Promise.all([recalc, append]);
     }
     assert.ok(coll('contest.rounds').reads.length > 0);
+});
+
+it('persists judgeMaxScore on contest.answers in saveOfficialKind so stale rawMax=100 still awards full objective points', async () => {
+    problems.set(1, {
+        problemKind: 'blank',
+        config: {
+            type: 'objective',
+            answers: {
+                q1: ['foo', 8, { kind: 'blank' }],
+                q2: ['bar', 12, { kind: 'blank' }],
+            },
+        },
+    });
+    const opened = round(1, 'open', [1]);
+    await model.saveOfficialKind({
+        ...save(opened, 'obj-20'),
+        kind: 'blank',
+        items: [{ pid: 1, body: { q1: 'foo', q2: 'bar' }, baseVersion: 0 }],
+    });
+    const stored = coll('contest.answers').docs.find((doc) => doc.pid === 1);
+    assert.ok(stored);
+    assert.equal(stored.rawScore, 20);
+    assert.equal(stored.judgeMaxScore, 20);
+
+    const scored = roundTotal(
+        config.settings,
+        [1],
+        [{
+            pid: 1,
+            rawScore: stored.rawScore,
+            judgeMaxScore: stored.judgeMaxScore,
+            status: stored.status,
+            acceptedAt: stored.acceptedAt,
+        }],
+        [],
+        new Map([[1, 1]]),
+        new Set<number>(),
+        opened.startedAt,
+        { 1: { rawMax: 100, points: 20 } },
+    );
+    assert.equal(scored.total, 20);
 });

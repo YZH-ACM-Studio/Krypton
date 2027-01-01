@@ -29,6 +29,7 @@ import {
     setPostExamBufferOptions,
 } from '../lib/set-settings-edit';
 import { loadSetPublishFacts } from '../lib/set-publish-facts';
+import { liveRawMaxFromPublishFacts, refreshSetPointsRawMax } from '../lib/set-publication';
 import { withContestTeamBoundary } from '../model/contest-team-gate';
 import { getParticipationMode, teamModeClearConfirmation } from '../model/contest-participation';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
@@ -694,6 +695,7 @@ class SetSettingsHandler extends Handler {
         }
         const roundCount = await db.collection('contest.rounds').countDocuments({ domainId: loaded.domainId, tid: loaded.id });
         let clearPoints = false;
+        let refreshedSetPoints: Tdoc['setPoints'];
         let result;
         try {
             result = planSetSettingsUpdate(storedConfig(loaded.tdoc), settings, roundCount, expectedRevision,
@@ -726,7 +728,15 @@ class SetSettingsHandler extends Handler {
                     ? await db.collection<RoundDoc>('contest.rounds').find({ domainId: loaded.domainId, tid: loaded.id },
                         { projection: { participantKey: 1, roundNo: 1, paperPids: 1 } }).toArray()
                     : [];
-                assertSetPublishable(result.setConfig, await loadSetPublishFacts(candidate, result.setConfig, { previous: loaded.tdoc, issued }));
+                const publishFacts = await loadSetPublishFacts(candidate, result.setConfig, { previous: loaded.tdoc, issued });
+                assertSetPublishable(result.setConfig, publishFacts);
+                if (roundCount === 0 && !clearPoints && result.setConfig.settings.codePolicy !== 'acm' && candidate.setPoints) {
+                    const nextPoints = refreshSetPointsRawMax(candidate.setPoints, liveRawMaxFromPublishFacts(candidate, publishFacts));
+                    if (nextPoints) {
+                        refreshedSetPoints = nextPoints;
+                        candidate.setPoints = nextPoints;
+                    }
+                }
             }
         } catch (error) {
             rejectSetConfigError('setConfig', error);
@@ -804,6 +814,7 @@ class SetSettingsHandler extends Handler {
             lockAt,
             langs,
             ...result,
+            ...(refreshedSetPoints ? { setPoints: refreshedSetPoints } : {}),
             ...contestOptions,
             ...bufferOptions,
             ...(lockChanged ? { unlocked: false } : {}),

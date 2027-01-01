@@ -12,7 +12,7 @@ export function virtualSetTotal(snapshot: VirtualContestSnapshot, startAt: Date,
     }
     const judged = new Set(snapshot.judgedPids);
     const attempts: CodeAttempt[] = [];
-    const answers = new Map<number, { pid: number; rawScore: number; acceptedAt: Date; rid: string; status: number }>();
+    const answers = new Map<number, { pid: number; rawScore: number; judgeMaxScore?: number; acceptedAt: Date; rid: string; status: number }>();
     const late = snapshot.setLate.enabled ? { ...snapshot.setLate,
         onTimeAt: new Date(+startAt + (+snapshot.setLate.onTimeAt - +snapshot.sourceBeginAt)) } : snapshot.setLate;
     for (const entry of journal) {
@@ -20,12 +20,32 @@ export function virtualSetTotal(snapshot: VirtualContestSnapshot, startAt: Date,
         const acceptedAt = new Date(Math.max(+startAt, +entry.rid.getTimestamp()));
         if (+acceptedAt > cutoff || !isJudgedSetStatus(entry.status)) continue;
         const id = entry.rid.toHexString();
+        const judgeMaxScore = typeof entry.judgeMaxScore === 'number'
+            && Number.isFinite(entry.judgeMaxScore)
+            && entry.judgeMaxScore > 0
+            ? entry.judgeMaxScore
+            : undefined;
         if (judged.has(entry.pid)) {
-            attempts.push({ pid: entry.pid, acceptedAt, recordId: id, score: entry.score, status: entry.status, subtasks: entry.subtasks });
+            attempts.push({
+                pid: entry.pid,
+                acceptedAt,
+                recordId: id,
+                score: entry.score,
+                ...(judgeMaxScore !== undefined ? { judgeMaxScore } : {}),
+                status: entry.status,
+                subtasks: entry.subtasks,
+            });
         } else {
             const previous = answers.get(entry.pid);
             if (!previous || id > previous.rid) {
-                answers.set(entry.pid, { pid: entry.pid, acceptedAt, rid: id, rawScore: entry.score, status: entry.status });
+                answers.set(entry.pid, {
+                    pid: entry.pid,
+                    acceptedAt,
+                    rid: id,
+                    rawScore: entry.score,
+                    ...(judgeMaxScore !== undefined ? { judgeMaxScore } : {}),
+                    status: entry.status,
+                });
             }
         }
     }

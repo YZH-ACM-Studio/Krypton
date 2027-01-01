@@ -144,4 +144,47 @@ describe('scoreboard score percentages', () => {
         expect(rows[1][1].scorePercentage).to.equal(undefined);
         expect(rows[1][1].value).to.equal(80);
     });
+
+    it('annotates per-problem scorePercentage on draw-enabled configured sets without overwriting total_score or requiring undrawn pool configs', () => {
+        const rows: Parameters<typeof annotateScoreboardPercentages>[1] = [
+            [
+                { type: 'rank', value: '#' },
+                { type: 'user', value: 'User' },
+                { type: 'total_score', value: 'Total Score' },
+                { type: 'problem', value: '701', raw: 701 },
+                { type: 'problem', value: '702', raw: 702 },
+            ],
+            [
+                { type: 'rank', value: '1' },
+                { type: 'user', value: 'alice', raw: 7 },
+                { type: 'total_score', value: '30/45', score: 30, scorePercentage: (30 / 45) * 100 },
+                { type: 'problem', value: '20', raw: 701, score: 20 },
+                { type: 'problem', value: '10', raw: 702, score: 10 },
+            ],
+            [
+                { type: 'rank', value: '2' },
+                { type: 'user', value: 'bob', raw: 8 },
+                { type: 'total_score', value: '0', score: 0 },
+                { type: 'problem', value: '-', raw: 701, score: undefined },
+                { type: 'problem', value: '-', raw: 702, score: undefined },
+            ],
+        ];
+        annotateScoreboardPercentages(
+            {
+                pids: [701, 702, 703],
+                setPoints: {
+                    701: { rawMax: 100, points: 20 },
+                    702: { rawMax: 100, points: 25 },
+                    703: { rawMax: 100, points: 30 },
+                },
+                setConfig: { settings: { draw: { enabled: true } } },
+            },
+            rows,
+            { 701: { config: { maxScore: 20 } }, 702: { config: { maxScore: 25 } } },
+        );
+        expect(rows[1][2].scorePercentage).to.equal((30 / 45) * 100);
+        expect(rows[1][3].scorePercentage).to.equal(100);
+        expect(rows[1][4].scorePercentage).to.equal(40);
+        expect(rows[2][2].scorePercentage).to.equal(undefined);
+    });
 });

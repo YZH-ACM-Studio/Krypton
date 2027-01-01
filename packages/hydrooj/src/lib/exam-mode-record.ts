@@ -143,6 +143,8 @@ export function buildExamModeRecordCodePayload(body: RecordLike, visibleHints?: 
         ? status !== undefined
         : examShowsVerdict(body.tdoc || {}) && (body.tdoc?.rule !== 'oi' || status !== undefined);
     const score = finiteNumber(rdoc.score);
+    const rawJudgeMaxScore = finiteNumber(rdoc.judgeMaxScore);
+    const judgeMaxScore = rawJudgeMaxScore !== undefined && rawJudgeMaxScore > 0 ? rawJudgeMaxScore : undefined;
     const time = finiteNumber(rdoc.time);
     const memory = finiteNumber(rdoc.memory);
     const progress = finiteNumber(rdoc.progress);
@@ -166,6 +168,7 @@ export function buildExamModeRecordCodePayload(body: RecordLike, visibleHints?: 
                 ? {
                       ...(status !== undefined ? { status } : {}),
                       ...(score !== undefined ? { score } : {}),
+                      ...(score !== undefined && judgeMaxScore !== undefined ? { judgeMaxScore } : {}),
                       ...(time !== undefined ? { time } : {}),
                       ...(memory !== undefined ? { memory } : {}),
                       ...(progress !== undefined ? { progress } : {}),

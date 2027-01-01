@@ -182,7 +182,10 @@ async function endedResult(tdoc: Tdoc, config: SetConfig, rounds: RoundDoc[], pe
     if (!chosen) return { kind: 'absent' };
     if (!await canShowFormalSetScore(tdoc, config, chosen, permissionsFor, now)) return { kind: 'hidden' };
     const candidates = config.settings.retake.pick === 'last_round' ? [chosen] : closed;
-    if (candidates.some((round) => !round.legacy?.scoreLocked && (round.scoreDirty || tdoc.statusRecalcToken))) return { kind: 'pending' };
+    if (candidates.some((round) => !round.legacy?.scoreLocked
+        && (round.scoreDirty || (round.scoreRevision !== undefined && round.scoreRevision !== config.revision) || tdoc.statusRecalcToken))) {
+        return { kind: 'pending' };
+    }
     if (config.settings.codePolicy === 'acm') {
         if (!Number.isSafeInteger(chosen.accept) || chosen.accept < 0) throw new TypeError(`set_round_accept_invalid: ${tdoc.domainId}/${tdoc.docId}/${chosen.roundNo}`);
         return { kind: 'accepted', accepted: chosen.accept };

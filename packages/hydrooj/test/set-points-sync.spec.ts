@@ -188,4 +188,91 @@ describe('syncUnstartedSetRawMaxForProblem', () => {
             delete require.cache[syncPath];
         }
     });
+
+    it('resolves auto-discovered data files and reference chains in defaultLoadProblemRawMax', async () => {
+        const dbPath = require.resolve('../src/service/db.ts');
+        const syncPath = require.resolve('../src/lib/set-points-sync.ts');
+        const previousDbCache = require.cache[dbPath];
+        const setTid = new ObjectId();
+        const storedProblems = new Map<string, Record<string, unknown>>([
+            ['system:4001', {
+                docId: 4001,
+                problemKind: 'programming',
+                config: 'type: default\nsubtasks:\n  - id: 1\n    score: 25\n  - id: 2\n    score: 25\n',
+                data: [{ name: '1-1.in' }, { name: '1-1.out' }, { name: '2-1.in' }, { name: '2-1.out' }],
+            }],
+            ['system:4002', {
+                docId: 4002,
+                problemKind: 'programming',
+                config: '',
+                reference: { domainId: 'source', pid: 5001 },
+            }],
+            ['source:5001', {
+                docId: 5001,
+                problemKind: 'programming',
+                config: 'type: default\nsubtasks:\n  - id: 1\n    score: 20\n    cases:\n      - input: 1.in\n        output: 1.out\n',
+                data: [{ name: '1.in' }, { name: '1.out' }],
+            }],
+        ]);
+        const updatedEntries: Array<{ pid: number; next: unknown }> = [];
+        require.cache[dbPath] = {
+            id: dbPath,
+            filename: dbPath,
+            loaded: true,
+            exports: {
+                __esModule: true,
+                default: {
+                    collection: (name: string) => ({
+                        findOne: async (filter: Record<string, unknown>) => {
+                            if (name === 'document' && filter.docType === 10) {
+                                return storedProblems.get(`${filter.domainId}:${filter.docId}`) ?? null;
+                            }
+                            if (name === 'document' && filter.docType === 30) {
+                                return {
+                                    docId: setTid,
+                                    domainId: 'system',
+                                    title: '同步测试卷',
+                                    setConfig: { revision: 1 },
+                                    setPoints: { 4001: { rawMax: 100, points: 25 }, 4002: { rawMax: 100, points: 20 } },
+                                };
+                            }
+                            return null;
+                        },
+                        find: () => ({
+                            toArray: async () => [{
+                                docId: setTid,
+                                domainId: 'system',
+                                title: '同步测试卷',
+                                setConfig: { revision: 1 },
+                                setPoints: { 4001: { rawMax: 100, points: 25 }, 4002: { rawMax: 100, points: 20 } },
+                            }],
+                        }),
+                        countDocuments: async () => 0,
+                        updateOne: async (_filter: Record<string, unknown>, update: { $set: Record<string, unknown> }) => {
+                            for (const [k, v] of Object.entries(update.$set)) {
+                                if (k.startsWith('setPoints.')) updatedEntries.push({ pid: Number(k.split('.')[1]), next: v });
+                            }
+                            return { matchedCount: 1 };
+                        },
+                    }),
+                },
+            },
+        } as NodeModule;
+        try {
+            delete require.cache[syncPath];
+            const loaded = require(syncPath) as typeof import('../src/lib/set-points-sync');
+            const r1 = await loaded.syncUnstartedSetRawMaxForProblem('system', 4001);
+            const r2 = await loaded.syncUnstartedSetRawMaxForProblem('system', 4002);
+            assert.equal(r1.updatedSets[0]?.nextRawMax, 50);
+            assert.equal(r2.updatedSets[0]?.nextRawMax, 20);
+            assert.deepEqual(updatedEntries, [
+                { pid: 4001, next: { rawMax: 50, points: 25 } },
+                { pid: 4002, next: { rawMax: 20, points: 20 } },
+            ]);
+        } finally {
+            if (previousDbCache) require.cache[dbPath] = previousDbCache;
+            else delete require.cache[dbPath];
+            delete require.cache[syncPath];
+        }
+    });
 });

@@ -60,18 +60,54 @@ export interface SetRawMaxSyncDeps {
     log?: Pick<Logger, 'info' | 'warn'>;
 }
 
+function dataFileNames(data: unknown): string[] {
+    if (!Array.isArray(data)) return [];
+    return data
+        .map((item) => (item && typeof item === 'object' && 'name' in item && typeof (item as { name?: unknown }).name === 'string'
+            ? (item as { name: string }).name
+            : null))
+        .filter((name): name is string => name !== null);
+}
+
+function validReferenceTarget(reference: unknown): { domainId: string; pid: number } | null {
+    if (!reference || typeof reference !== 'object' || Array.isArray(reference)) return null;
+    const ref = reference as { domainId?: unknown; pid?: unknown };
+    if (typeof ref.domainId !== 'string' || !ref.domainId) return null;
+    if (typeof ref.pid !== 'number' || !Number.isSafeInteger(ref.pid) || ref.pid <= 0) return null;
+    return { domainId: ref.domainId, pid: ref.pid };
+}
+
+async function rawMaxFromResolvedDoc(
+    pdoc: Document,
+    source: Document,
+): Promise<number> {
+    const rawConfig = source.config;
+    const parsed = typeof rawConfig === 'object' && rawConfig !== null && !Array.isArray(rawConfig) && 'maxScore' in rawConfig
+        ? rawConfig
+        : await parseConfig((rawConfig ?? {}) as string | Record<string, any>, dataFileNames(source.data));
+    const fact = setProblemFact({ problemKind: pdoc.problemKind ?? source.problemKind, config: parsed });
+    return judgePointMaximum(fact.kind, parsed);
+}
+
 async function defaultLoadProblemRawMax(domainId: string, pid: number): Promise<number | null> {
-    const pdoc = await loadDb().collection<Document>('document').findOne(
-        { domainId, docType: 10, docId: pid },
-        { projection: { docId: 1, problemKind: 1, config: 1 } },
-    );
+    const docs = loadDb().collection<Document>('document');
+    const projection = { docId: 1, problemKind: 1, config: 1, data: 1, reference: 1 };
+    const pdoc = await docs.findOne({ domainId, docType: 10, docId: pid }, { projection });
     if (!pdoc) return null;
     try {
-        const parsed = typeof pdoc.config === 'object' && pdoc.config !== null && !Array.isArray(pdoc.config) && 'maxScore' in pdoc.config
-            ? pdoc.config
-            : await parseConfig((pdoc.config ?? {}) as string | Record<string, any>, []);
-        const fact = setProblemFact({ problemKind: pdoc.problemKind, config: parsed });
-        return judgePointMaximum(fact.kind, parsed);
+        let source: Document = pdoc;
+        const visited = new Set<string>([`${domainId}:${pid}`]);
+        let ref = validReferenceTarget(source.reference);
+        while (ref) {
+            const key = `${ref.domainId}:${ref.pid}`;
+            if (visited.has(key)) return null;
+            visited.add(key);
+            const next = await docs.findOne({ domainId: ref.domainId, docType: 10, docId: ref.pid }, { projection });
+            if (!next) return null;
+            source = next;
+            ref = validReferenceTarget(source.reference);
+        }
+        return await rawMaxFromResolvedDoc(pdoc, source);
     } catch (error) {
         logger.warn(
             'Skipped unstarted set rawMax sync due to invalid problem config domain=%s pid=%d error=%s',
@@ -81,6 +117,83 @@ async function defaultLoadProblemRawMax(domainId: string, pid: number): Promise<
         );
         return null;
     }
+}
+
+async function readProblemDocsByIds(domainId: string, pids: readonly number[]): Promise<Document[]> {
+    const documentModel = require('../model/document') as typeof import('../model/document');
+    const cursor = documentModel.getMulti(domainId, documentModel.TYPE_PROBLEM, { $and: [{ docId: { $in: [...pids] } }] }) as unknown as {
+        project?: (fields: Record<string, number>) => { toArray(): Promise<Document[]> };
+        toArray(): Promise<Document[]>;
+    };
+    const projected = typeof cursor.project === 'function'
+        ? cursor.project({ docId: 1, problemKind: 1, config: 1, data: 1, reference: 1 })
+        : cursor;
+    return await projected.toArray();
+}
+
+export async function loadLiveProblemRawMaxMap(domainId: string, pids: readonly number[]): Promise<Map<number, number>> {
+    const uniquePids = [...new Set(pids.filter((pid) => Number.isSafeInteger(pid) && pid > 0))];
+    const out = new Map<number, number>();
+    if (!uniquePids.length) return out;
+    const docs = await readProblemDocsByIds(domainId, uniquePids);
+    const byKey = new Map<string, Document>();
+    for (const doc of docs) {
+        if (typeof doc.docId === 'number') byKey.set(`${domainId}:${doc.docId}`, doc);
+    }
+    let frontier: Document[] = [...docs];
+    for (let depth = 0; depth < 4 && frontier.length; depth++) {
+        const missingByDomain = new Map<string, Set<number>>();
+        for (const doc of frontier) {
+            const ref = validReferenceTarget(doc.reference);
+            if (!ref) continue;
+            const key = `${ref.domainId}:${ref.pid}`;
+            if (byKey.has(key)) continue;
+            let set = missingByDomain.get(ref.domainId);
+            if (!set) {
+                set = new Set<number>();
+                missingByDomain.set(ref.domainId, set);
+            }
+            set.add(ref.pid);
+        }
+        if (!missingByDomain.size) break;
+        const nextFrontier: Document[] = [];
+        await Promise.all(Array.from(missingByDomain.entries()).map(async ([refDomain, refPidSet]) => {
+            const loaded = await readProblemDocsByIds(refDomain, [...refPidSet]);
+            for (const item of loaded) {
+                if (typeof item.docId === 'number') {
+                    byKey.set(`${refDomain}:${item.docId}`, item);
+                    nextFrontier.push(item);
+                }
+            }
+        }));
+        frontier = nextFrontier;
+    }
+    for (const pid of uniquePids) {
+        const pdoc = byKey.get(`${domainId}:${pid}`);
+        if (!pdoc) continue;
+        let source: Document | undefined = pdoc;
+        const visited = new Set<string>([`${domainId}:${pid}`]);
+        let ref = validReferenceTarget(source.reference);
+        while (ref) {
+            const key = `${ref.domainId}:${ref.pid}`;
+            if (visited.has(key)) {
+                source = undefined;
+                break;
+            }
+            visited.add(key);
+            source = byKey.get(key);
+            if (!source) break;
+            ref = validReferenceTarget(source.reference);
+        }
+        if (!source) continue;
+        try {
+            const rawMax = await rawMaxFromResolvedDoc(pdoc, source);
+            if (Number.isFinite(rawMax) && rawMax >= 0) out.set(pid, rawMax);
+        } catch {
+            // Leave invalid/unconfigured entries untouched so caller preserves existing snapshot or fails on publish.
+        }
+    }
+    return out;
 }
 
 function defaultDeps(): SetRawMaxSyncDeps {

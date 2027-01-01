@@ -1,5 +1,6 @@
 import { type Filter, ObjectId } from 'mongodb';
 import {
+    effectiveJudgeMax,
     paperProblemMaximum,
     readStoredSetConfig,
     scoreboardRoundMaximum,
@@ -88,6 +89,8 @@ interface StoredRoundLite extends StoredRound {
     domainId: string;
     tid: ObjectId;
     participantKey: string;
+    scoreDirty?: boolean;
+    scoreRevision?: number;
     legacy?: { scoreLocked?: boolean };
     detail?: Record<number, { score: number }>;
 }
@@ -100,6 +103,7 @@ interface StoredAnswerLite {
     updatedAt?: Date;
     status?: number;
     rawScore?: number;
+    judgeMaxScore?: number;
 }
 
 function sourcePurposeOf(cdoc: Tdoc): PortraitSourcePurpose {
@@ -633,6 +637,7 @@ export async function collectCoursePortraitData(params: {
                             updatedAt: 1,
                             status: 1,
                             rawScore: 1,
+                            judgeMaxScore: 1,
                         },
                     },
                 )
@@ -649,7 +654,8 @@ export async function collectCoursePortraitData(params: {
                         ? ans.updatedAt
                         : null;
                 if (!at) continue;
-                const isAc = ans.status === STATUS.STATUS_ACCEPTED || (ans.status === undefined && (ans.rawScore ?? 0) >= 100);
+                const isAc = ans.status === STATUS.STATUS_ACCEPTED
+                    || (ans.status === undefined && (ans.rawScore ?? 0) >= effectiveJudgeMax(ans.judgeMaxScore, 100));
                 let arr = subsByTid.get(owner.tidHex);
                 if (!arr) {
                     arr = [];
@@ -669,15 +675,16 @@ export async function collectCoursePortraitData(params: {
     }
 
     // Load legacy contest statuses
-    const legacyStatusByTid = new Map<string, Array<{ uid: number; score?: number; accept?: number; attend?: number }>>();
+    const legacyStatusByTid = new Map<string, Array<{ uid: number; score?: number; penaltyScore?: number; accept?: number; attend?: number }>>();
     if (legacyDocs.length > 0) {
         const legacyOids = legacyDocs.map((v) => v.cdoc.docId);
         const statuses = await contest
             .getMultiStatus(domainId, { docId: { $in: legacyOids }, uid: { $in: rosterUids } })
-            .project<{ docId: ObjectId; uid: number; score?: number; accept?: number; attend?: number }>({
+            .project<{ docId: ObjectId; uid: number; score?: number; penaltyScore?: number; accept?: number; attend?: number }>({
                 docId: 1,
                 uid: 1,
                 score: 1,
+                penaltyScore: 1,
                 accept: 1,
                 attend: 1,
             })
@@ -708,7 +715,7 @@ export async function collectCoursePortraitData(params: {
     const rawMaximum = (pid: number) => facts.get(pid)?.rawMax;
 
     // Assemble PortraitEngineSourceInput[]
-    const engineSources: PortraitEngineSourceInput[] = validDocs.map(({ item, cdoc }) => {
+    const engineSources: PortraitEngineSourceInput[] = await Promise.all(validDocs.map(async ({ item, cdoc }) => {
         const hex = cdoc.docId.toHexString();
         const submissions = subsByTid.get(hex) ?? [];
         const scoresByUid = new Map<number, number | null>();
@@ -727,24 +734,46 @@ export async function collectCoursePortraitData(params: {
                 }
                 arr.push(r);
             }
+            const staleKeys: string[] = [];
             for (const [uid, userRounds] of byUid) {
                 const chosen = selectRound(cfg.settings, userRounds);
                 if (!chosen) continue;
-                const hasActivity = (chosen.total || 0) > 0 || (chosen.accept || 0) > 0 || participatedUids.has(uid);
+                const candidates = cfg.settings.retake.pick === 'last_round' ? [chosen] : userRounds;
+                const isStale = candidates.some((r) => !r.legacy?.scoreLocked
+                    && (r.scoreDirty === true
+                        || (r.scoreRevision !== undefined && r.scoreRevision !== cfg.revision)
+                        || Boolean(cdoc.statusRecalcToken)));
+                if (isStale) staleKeys.push(`u:${uid}`);
+            }
+            const liveByKey = staleKeys.length
+                ? await (require('./set-round') as typeof import('./set-round')).readSetScoreboardParticipants(cdoc, staleKeys)
+                : null;
+            for (const [uid, userRounds] of byUid) {
+                const chosen = selectRound(cfg.settings, userRounds);
+                if (!chosen) continue;
+                const live = liveByKey?.get(`u:${uid}`);
+                const total = live ? live.score : chosen.total;
+                const accept = live ? live.accept : chosen.accept;
+                const hasActivity = (total || 0) > 0 || (accept || 0) > 0 || participatedUids.has(uid);
                 if (!hasActivity) continue;
                 participatedUids.add(uid);
                 if (cfg.settings.codePolicy === 'acm') {
                     const maxAccept = Math.max(1, (chosen.paperPids?.length || cdoc.pids?.length || 1));
-                    scoresByUid.set(uid, Math.max(0, Math.min(1, (chosen.accept || 0) / maxAccept)));
+                    scoresByUid.set(uid, Math.max(0, Math.min(1, (accept || 0) / maxAccept)));
                 } else {
-                    const maxPts = scoreboardRoundMaximum(cdoc, chosen, rawMaximum);
-                    scoresByUid.set(uid, maxPts ? Math.max(0, Math.min(1, chosen.total / maxPts)) : null);
+                    const liveMaxPts = live?.maxPoints;
+                    const maxPts = liveMaxPts !== undefined ? liveMaxPts : scoreboardRoundMaximum(cdoc, chosen, rawMaximum);
+                    scoresByUid.set(uid, maxPts ? Math.max(0, Math.min(1, total / maxPts)) : null);
                 }
             }
         } else {
             const maxPts = legacyMaxScore(cdoc, rawMaximum);
             for (const st of legacyStatusByTid.get(hex) ?? []) {
-                const val = cdoc.rule === 'acm' ? (st.accept ?? 0) : (st.score ?? 0);
+                const val = cdoc.rule === 'acm'
+                    ? (st.accept ?? 0)
+                    : cdoc.rule === 'homework'
+                        ? (st.penaltyScore ?? st.score ?? 0)
+                        : (st.score ?? 0);
                 if (val > 0 || participatedUids.has(st.uid)) {
                     participatedUids.add(st.uid);
                     scoresByUid.set(st.uid, Math.max(0, Math.min(1, val / maxPts)));
@@ -763,7 +792,7 @@ export async function collectCoursePortraitData(params: {
             scoresByUid,
             participatedUids,
         };
-    });
+    }));
 
     // Load post-deadline practice records (setPractice + post-contest personal practice)
     const practiceRecords: PortraitPracticeSubmission[] = [];

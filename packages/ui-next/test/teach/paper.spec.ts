@@ -6,6 +6,7 @@ import {
   DEFAULT_KIND_SCORE,
   defaultScoreFor,
   insertItems,
+  itemHasRawMaxDrift,
   moveItem,
   normalizePaper,
   paperChangeCount,
@@ -781,20 +782,41 @@ describe('teach paper model', () => {
     expect(paperChangeCount(exam, scored)).toBe(1);
   });
 
-  it('defaults newly added code problems in configured scored sets to their rawMax while keeping objective defaults', () => {
+  it('defaults newly added code problems in configured scored sets to same-kind or DEFAULT_KIND_SCORE instead of rawMax', () => {
     const base: PaperState = {
-      ...makePaper('oi', 'oi', [problem(1, 'programming', 15)]),
+      ...makePaper('oi', 'oi', [problem(1, 'programming', 20)]),
       setCodePolicy: 'highest',
       revision: 3,
     };
     const next = insertItems(base, [
-      { ...incoming(2, 'programming'), rawMax: 25, currentRawMax: 25 },
-      { ...incoming(3, 'function'), rawMax: 12, currentRawMax: 12 },
-      { ...incoming(4, 'single'), rawMax: 100, currentRawMax: 100 },
+      { ...incoming(2, 'programming'), rawMax: 100, currentRawMax: 100 },
+      { ...incoming(3, 'function'), rawMax: 100, currentRawMax: 100 },
+      { ...incoming(4, 'program_fill'), rawMax: 100, currentRawMax: 100 },
+      { ...incoming(5, 'single'), rawMax: 100, currentRawMax: 100 },
     ], nowhere);
 
-    expect(itemOf(next, 2).score).toBe(25);
-    expect(itemOf(next, 3).score).toBe(12);
-    expect(itemOf(next, 4).score).toBe(2);
+    expect(itemOf(next, 2).score).toBe(20);
+    expect(itemOf(next, 3).score).toBe(DEFAULT_KIND_SCORE.function);
+    expect(itemOf(next, 4).score).toBe(DEFAULT_KIND_SCORE.program_fill);
+    expect(itemOf(next, 5).score).toBe(DEFAULT_KIND_SCORE.single);
+
+    const emptyPaper: PaperState = {
+      ...makePaper('oi', 'oi', []),
+      setCodePolicy: 'highest',
+      revision: 1,
+    };
+    const firstAdded = insertItems(emptyPaper, [
+      { ...incoming(10, 'programming'), rawMax: 100, currentRawMax: 100 },
+    ], nowhere);
+    expect(itemOf(firstAdded, 10).score).toBe(DEFAULT_KIND_SCORE.programming);
+  });
+
+  it('only flags itemHasRawMaxDrift when legacyRawMaxDrift is explicitly true on an active code problem', () => {
+    expect(itemHasRawMaxDrift({ kind: 'programming', rawMax: 100, currentRawMax: 20 })).toBe(false);
+    expect(itemHasRawMaxDrift({ kind: 'programming', rawMax: 100, currentRawMax: 20, legacyRawMaxDrift: false })).toBe(false);
+    expect(itemHasRawMaxDrift({ kind: 'programming', rawMax: 100, currentRawMax: 20, legacyRawMaxDrift: true })).toBe(true);
+    expect(itemHasRawMaxDrift({ kind: 'programming', rawMax: 100, currentRawMax: 20, legacyRawMaxDrift: true, excluded: true })).toBe(false);
+    expect(itemHasRawMaxDrift({ kind: 'single', rawMax: 100, currentRawMax: 20, legacyRawMaxDrift: true })).toBe(false);
+    expect(itemHasRawMaxDrift({ kind: 'programming', rawMax: 20, currentRawMax: 20, legacyRawMaxDrift: true })).toBe(false);
   });
 });

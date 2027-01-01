@@ -10,6 +10,7 @@ import {
     roundEffectiveEnd,
     scoreboardRoundMaximum,
     selectRound,
+    STATUS,
     type ContestAfterDeadlineEvaluation,
     type ExamControlErrorCode,
     type NetworkWaitReason,
@@ -668,9 +669,10 @@ export async function loadSetStudentState(
             }
             if (includeJournalAndResult) {
                 const records = await RecordModel.coll.find({ domainId: tdoc.domainId, setRoundId: round._id })
-                    .project({ pid: 1, status: 1 }).toArray();
+                    .project({ pid: 1, status: 1, judgeMaxScore: 1 }).toArray();
                 for (const record of records) {
                     if (!round.paperPids.includes(record.pid)) throw new TypeError('set_round_record_scope');
+                    if (record.status === STATUS.STATUS_CANCELED || record.status === STATUS.STATUS_IGNORED) continue;
                     const visible = visibility(round, record.pid);
                     const detail = round.detail?.[record.pid];
                     journal.set(record.pid, {

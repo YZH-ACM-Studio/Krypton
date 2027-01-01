@@ -14,6 +14,7 @@ import type { Tdoc } from '../interface';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
 import type { MidExamAppendItemInput } from '../lib/set-paper-edit';
 import { loadSetPublishFacts } from '../lib/set-publish-facts';
+import { liveRawMaxFromPublishFacts, refreshSetPointsRawMax } from '../lib/set-publication';
 import { assertTeachCapability, assertTeachView } from '../lib/teach-access';
 import { buildTeachComposePayload, buildTeachWorkbenchPayload } from '../lib/teach-workbench';
 import * as contest from '../model/contest';
@@ -61,12 +62,14 @@ class TeachPublishHandler extends Handler {
         const confirmed = setAudienceConfirmed(doc) || body.confirmAudience === true;
         if (!confirmed) throw new ValidationError('audience', null, localizedErrorText`请先确认给谁做。`);
         let next;
+        let refreshedSetPoints: Tdoc['setPoints'];
         try {
             const confirmedDoc = { ...doc, setAudienceConfirmed: true };
-            next = publishDraftConfig(
-                confirmedDoc,
-                await loadSetPublishFacts(confirmedDoc),
-            );
+            const publishFacts = await loadSetPublishFacts(confirmedDoc);
+            next = publishDraftConfig(confirmedDoc, publishFacts);
+            if (next.settings.codePolicy !== 'acm' && doc.setPoints) {
+                refreshedSetPoints = refreshSetPointsRawMax(doc.setPoints, liveRawMaxFromPublishFacts(confirmedDoc, publishFacts));
+            }
         } catch (error) {
             if (error instanceof TypeError) {
                 let text = '题目集还不能发布。';
@@ -80,7 +83,11 @@ class TeachPublishHandler extends Handler {
             }
             throw error;
         }
-        await contest.edit(domainId, id, { setConfig: next, setAudienceConfirmed: true });
+        await contest.edit(domainId, id, {
+            setConfig: next,
+            setAudienceConfirmed: true,
+            ...(refreshedSetPoints ? { setPoints: refreshedSetPoints } : {}),
+        });
         this.response.body = { publication: next.publication };
     }
 }

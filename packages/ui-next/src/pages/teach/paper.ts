@@ -19,6 +19,7 @@ export interface PaperItem {
   score: number | null;
   rawMax?: number;
   currentRawMax?: number;
+  legacyRawMaxDrift?: boolean;
   syncRawMax?: boolean;
   hidden: boolean;
   difficulty?: number | null;
@@ -90,6 +91,7 @@ function copyItem(item: PaperItem): PaperItem {
     score: item.score,
     ...(item.rawMax === undefined ? {} : { rawMax: item.rawMax }),
     ...(item.currentRawMax === undefined ? {} : { currentRawMax: item.currentRawMax }),
+    ...(item.legacyRawMaxDrift ? { legacyRawMaxDrift: true } : {}),
     ...(item.syncRawMax ? { syncRawMax: true } : {}),
     hidden: item.hidden,
     ...(item.difficulty === undefined ? {} : { difficulty: item.difficulty }),
@@ -123,16 +125,15 @@ export function paperHintOverrides(paper: PaperState): Record<number, 'on' | 'of
   return result;
 }
 
-export function itemHasRawMaxDrift(item: Pick<PaperItem, 'excluded' | 'rawMax' | 'currentRawMax'>): boolean {
-  return !item.excluded
+export function itemHasRawMaxDrift(
+  item: Pick<PaperItem, 'excluded' | 'kind' | 'rawMax' | 'currentRawMax' | 'legacyRawMaxDrift'>,
+): boolean {
+  return item.legacyRawMaxDrift === true
+    && !item.excluded
+    && isCodeScaleKind(item.kind)
     && typeof item.rawMax === 'number'
     && typeof item.currentRawMax === 'number'
     && item.rawMax !== item.currentRawMax;
-}
-
-export function itemEffectiveRawMax(item: Pick<PaperItem, 'rawMax' | 'currentRawMax' | 'syncRawMax'>): number | null {
-  const value = item.syncRawMax ? (item.currentRawMax ?? item.rawMax) : (item.rawMax ?? item.currentRawMax);
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 function copyStages(stages: PaperStage[] | null): PaperStage[] | null {
@@ -378,6 +379,7 @@ export function paperFromPayload(paper: TeachPaper, container: Pick<TeachContain
     score: problem.score,
     ...(problem.rawMax === undefined ? {} : { rawMax: problem.rawMax }),
     ...(problem.currentRawMax === undefined ? {} : { currentRawMax: problem.currentRawMax }),
+    ...(problem.legacyRawMaxDrift ? { legacyRawMaxDrift: true } : {}),
     ...(problem.excluded ? { excluded: true } : {}),
     hidden: problem.hidden,
     ...(problem.difficulty === undefined ? {} : { difficulty: problem.difficulty }),
@@ -448,15 +450,8 @@ export function insertItems(state: PaperState, items: readonly PaperItem[], targ
   const practice = state.type === 'practice';
   let next: readonly PaperItem[] = state.items;
   for (const item of items) {
-    const candidateRaw = item.currentRawMax ?? item.rawMax;
     const score = item.score === null && scored
-      ? state.setCodePolicy !== undefined
-        && state.setCodePolicy !== 'acm'
-        && isCodeScaleKind(item.kind)
-        && typeof candidateRaw === 'number'
-        && validPaperPoints(candidateRaw)
-        ? candidateRaw
-        : defaultScoreFor(state, item.kind)
+      ? defaultScoreFor(state, item.kind)
       : item.score;
     const placed = copyItem({
       ...item,

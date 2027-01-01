@@ -107,6 +107,7 @@ export interface TeachPaperProblem {
     score: number | null;
     rawMax?: number;
     currentRawMax?: number;
+    legacyRawMaxDrift?: boolean;
     hidden: boolean;
     mine: boolean;
     difficulty: number | null;
@@ -548,7 +549,8 @@ async function paperProblems(
     const listed = pids.length
         ? await problem.getList(domainId, [...pids], true, false, scoredDoc || hintDoc ? [...PAPER_PROJECTION, 'config'] : PAPER_PROJECTION, true)
         : {};
-    return pids.map((docId) => {
+    const driftedPids: number[] = [];
+    const rows = pids.map((docId) => {
         const weight = scoreFor(type, rule, score, docId);
         const row = readProblemRow(docId, listed[docId], actorId);
         if (row) {
@@ -566,11 +568,26 @@ async function paperProblems(
                     if (!scoredDoc.setPoints) throw error;
                 }
                 row.score = paperProblemMaximum(scoredDoc, docId, scoredDoc.setPoints ? 0 : liveRawMax!);
-                const storedRawMax = scoredDoc.setPoints?.[docId]?.rawMax;
+                const entry = scoredDoc.setPoints?.[docId];
+                const storedRawMax = entry?.rawMax;
                 if (storedRawMax !== undefined) row.rawMax = storedRawMax;
                 else if (liveRawMax !== undefined) row.rawMax = liveRawMax;
                 if (liveRawMax !== undefined) row.currentRawMax = liveRawMax;
-                if (scoredDoc.setPoints?.[docId]?.excluded) row.excluded = true;
+                if (entry?.excluded) row.excluded = true;
+                const isCodeProblem = row.kind === 'programming'
+                    || row.kind === 'function'
+                    || (row.kind === 'program_fill' && isRecord(listed[docId].config) && listed[docId].config.mode === 'compile');
+                if (
+                    scoredDoc.setConfig
+                    && scoredDoc.setConfig.settings.codePolicy !== 'acm'
+                    && !entry?.excluded
+                    && isCodeProblem
+                    && storedRawMax !== undefined
+                    && liveRawMax !== undefined
+                    && storedRawMax !== liveRawMax
+                ) {
+                    driftedPids.push(docId);
+                }
             } else {
                 row.score = weight;
             }
@@ -579,6 +596,34 @@ async function paperProblems(
         logger.error('Teach workbench problem missing domain=%s id=%s docId=%d', domainId, containerId, docId);
         return deletedProblem(docId, scoredDoc ? scoredDoc.setPoints?.[docId]?.points ?? null : weight);
     });
+    if (scoredDoc && driftedPids.length > 0) {
+        const hasStartedRounds = await contest.hasStartedSetRounds(scoredDoc.domainId, scoredDoc.docId);
+        if (hasStartedRounds) {
+            const legacyPids = await record.coll.distinct('pid', {
+                domainId: scoredDoc.domainId,
+                contest: scoredDoc.docId,
+                pid: { $in: driftedPids },
+                setRoundId: { $exists: true },
+                setAnswerVersion: { $exists: false },
+                hackTarget: { $exists: false },
+                input: { $exists: false },
+                virtualAttemptId: { $exists: false },
+                setPractice: { $exists: false },
+                setPracticePretest: { $exists: false },
+                judgeAt: { $type: 'date' },
+                judgeMaxScore: { $not: { $gt: 0 } },
+                status: { $nin: [STATUS.STATUS_CANCELED, STATUS.STATUS_IGNORED] },
+                scoreCancellation: { $exists: false },
+            });
+            const legacySet = new Set(legacyPids.filter((pid): pid is number => typeof pid === 'number'));
+            if (legacySet.size > 0) {
+                for (const row of rows) {
+                    if (legacySet.has(row.docId)) row.legacyRawMaxDrift = true;
+                }
+            }
+        }
+    }
+    return rows;
 }
 
 export interface AttemptFacts {
@@ -690,22 +735,24 @@ export function extractContestAttemptFacts(
     raw: Record<string, unknown>,
     options: { configured: boolean; examJournal: boolean; targetPids: ReadonlySet<number> },
 ): AttemptFacts {
-    const attempt = factsFromJournal(readJournal(raw.journal, options.examJournal), options.targetPids);
-    if (options.configured) {
+    if (options.configured && raw.detail != null) {
+        const attempt: AttemptFacts = { submitted: false, accepted: new Set(), attempted: new Set() };
         mergeConfiguredDetailFacts(attempt, raw.detail, options.targetPids);
+        return attempt;
     }
-    return attempt;
+    return factsFromJournal(readJournal(raw.journal, options.examJournal), options.targetPids);
 }
 
 export function extractTeamAttemptFacts(
     raw: Record<string, unknown>,
     options: { configured: boolean; targetPids: ReadonlySet<number> },
 ): AttemptFacts {
-    const attempt = factsFromJournal(readJournal(raw.journal, false), options.targetPids);
-    if (options.configured) {
+    if (options.configured && raw.detail != null) {
+        const attempt: AttemptFacts = { submitted: false, accepted: new Set(), attempted: new Set() };
         mergeConfiguredDetailFacts(attempt, raw.detail, options.targetPids);
+        return attempt;
     }
-    return attempt;
+    return factsFromJournal(readJournal(raw.journal, false), options.targetPids);
 }
 
 interface StreamableCursor {

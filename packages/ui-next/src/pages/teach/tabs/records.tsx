@@ -43,6 +43,7 @@ interface Submission {
   /** Null when contest projection removed the field. Not the same as status 0. */
   status: number | null;
   score: number | null;
+  judgeMaxScore: number | null;
   language: string;
   time: number | null;
   uname: string;
@@ -165,6 +166,7 @@ function parseRecordList(raw: unknown): Submission[] {
       pid,
       status: readOptionalInteger(record, 'status', path),
       score: readOptionalFinite(record, 'score', path),
+      judgeMaxScore: readOptionalFinite(record, 'judgeMaxScore', path),
       language: languageLabel(langs, readString(record, 'lang', path)),
       time: readOptionalFinite(record, 'time', path),
       uname: readString(user, 'uname', `${path}.user`),
@@ -333,7 +335,18 @@ function columnsFor(labels: Map<number, string>, identities: Map<number, TeachPa
       key: 'score',
       header: '分数',
       align: 'right',
-      cell: (row) => <span className="tabular">{row.score === null ? '\u2014' : row.score}</span>,
+      cell: (row) => {
+        if (row.score === null) return <span className="tabular">{'\u2014'}</span>;
+        if (row.judgeMaxScore !== null && row.judgeMaxScore > 0) {
+          return (
+            <span className="tabular" title={`评测原始分 ${row.score}/${row.judgeMaxScore}`}>
+              <span>{row.score}</span>
+              <span className="text-xs text-fg-subtle">{`/${row.judgeMaxScore}`}</span>
+            </span>
+          );
+        }
+        return <span className="tabular">{row.score}</span>;
+      },
     },
     {
       key: 'lang',

@@ -1626,4 +1626,92 @@ describe('configured sets runtime integrations', () => {
         expect(safe.balloon).to.deep.equal({ 2: 'blue' });
         expect(safe.autoHideProblemPids).to.deep.equal([2, 3]);
     });
+
+    it('is immune to stale setPoints rawMax=100 (20/25/25/30 -> 100), supports draw scorePercentage, and filters non-attending/system rows on individualScoreboard', async () => {
+        storedContest.rule = 'exam';
+        storedContest.pids = [1, 2, 3, 4];
+        storedContest.setConfig.purpose = 'exam';
+        storedContest.setConfig.settings.draw = { enabled: true, quotas: { programming: 4 }, redrawEachRound: false, allowRepeatAcrossRounds: true };
+        storedContest.setPoints = {
+            1: { rawMax: 100, points: 20 },
+            2: { rawMax: 100, points: 25 },
+            3: { rawMax: 100, points: 25 },
+            4: { rawMax: 100, points: 30 },
+        };
+        for (const [pid, maxScore] of [[1, 20], [2, 25], [3, 25], [4, 30]] as const) {
+            problems.set(pid, { docId: pid, title: `P${pid}`, content: '题面', problemKind: 'programming', config: { type: 'default', maxScore } });
+        }
+        const round = addRound(1, true) as ReturnType<typeof addRound> & { issuedWithPaperPoints?: boolean };
+        round.paperPids = [1, 2, 3, 4];
+        round.issuedWithPaperPoints = true;
+        // Replace document.status with system uid=1, non-attending uid=8, and attending uid=7
+        data.set('document.status', [
+            { uid: 1, domainId: 'test', docType: 30, docId: storedContest.docId, attend: 1, score: 0 },
+            { uid: 8, domainId: 'test', docType: 30, docId: storedContest.docId, attend: 0, score: 0 },
+            { uid: 7, domainId: 'test', docType: 30, docId: storedContest.docId, attend: 1, score: 0 },
+        ]);
+        const now = new Date();
+        for (const [pid, score] of [[1, 20], [2, 25], [3, 25], [4, 30]] as const) {
+            const rdoc = addRecord(round._id, score, now);
+            rdoc.pid = pid;
+            rdoc.status = STATUS.STATUS_ACCEPTED;
+            rdoc.judgeMaxScore = score;
+        }
+        // Enable query filtering on getMultiStatus for this test
+        const origGetMultiStatus = docModel.getMultiStatus;
+        docModel.getMultiStatus = (_domainId?: string, _docType?: number, query: Record<string, unknown> = {}) => {
+            const rows = (data.get('document.status') ?? []).filter((row) => {
+                if (query.docId && !same(row.docId, query.docId)) return false;
+                if (query.attend !== undefined && row.attend !== query.attend) return false;
+                if (query.uid && typeof query.uid === 'object' && '$gt' in (query.uid as Record<string, unknown>)) {
+                    if (!(row.uid > Number((query.uid as { $gt: number }).$gt))) return false;
+                }
+                return true;
+            });
+            return {
+                sort() { return this; },
+                project() { return this; },
+                toArray: async () => rows,
+            };
+        };
+        try {
+            const [, rows] = await contest.getScoreboard.call({ user: student, translate: (text: string) => text } as never,
+                'test', storedContest.docId, { isExport: false, showDisplayName: false });
+            // Only uid=7 (attend=1, uid>1) appears on scoreboard
+            expect(rows).to.have.length(2);
+            expect(rows[1].find((cell) => cell.type === 'user')?.raw).to.equal(7);
+            const totalCell = rows[1].find((cell) => cell.type === 'total_score');
+            expect(totalCell?.value).to.equal('100/100');
+            expect(totalCell?.scorePercentage).to.equal(100);
+            const problemCells = rows[1].filter((cell) => cell.type === 'problem');
+            expect(problemCells.map((cell) => cell.score)).to.deep.equal([20, 25, 25, 30]);
+            expect(problemCells.map((cell) => cell.scorePercentage)).to.deep.equal([100, 100, 100, 100]);
+
+            // Legacy record without judgeMaxScore falls back 100% to entry.rawMax (100)
+            delete data.get('record')![0].judgeMaxScore;
+            data.get('record')![0].score = 50; // 50/100 * 20 = 10
+            const [, legacyRows] = await contest.getScoreboard.call({ user: student, translate: (text: string) => text } as never,
+                'test', storedContest.docId, { isExport: false, showDisplayName: false });
+            expect(legacyRows[1].find((cell) => cell.type === 'total_score')?.value).to.equal('90/100');
+            expect(legacyRows[1].filter((cell) => cell.type === 'problem')[0].score).to.equal(10);
+            expect(legacyRows[1].filter((cell) => cell.type === 'problem')[0].scorePercentage).to.equal(50);
+        } finally {
+            docModel.getMultiStatus = origGetMultiStatus;
+        }
+    });
+
+    it('strips judgeMaxScore whenever contest.applyProjectionBatch conceals score', async () => {
+        storedContest.setConfig.settings.feedback.code = { when: 'after_release', reveal: 'full', afterDeadline: 'full' };
+        const round = addRound(1);
+        const rdoc = addRecord(round._id, 20);
+        rdoc.judgeMaxScore = 20;
+        const hidden = await contest.applyProjection(storedContest, rdoc, student as never);
+        expect(hidden).not.to.have.property('score');
+        expect(hidden).not.to.have.property('judgeMaxScore');
+
+        storedContest.setConfig.settings.feedback.gradesReleased = true;
+        const shown = await contest.applyProjection(storedContest, rdoc, student as never);
+        expect(shown.score).to.equal(20);
+        expect(shown.judgeMaxScore).to.equal(20);
+    });
 });

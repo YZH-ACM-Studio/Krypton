@@ -211,6 +211,7 @@ export interface TeachPaperProblem {
   score: number | null;
   rawMax?: number;
   currentRawMax?: number;
+  legacyRawMaxDrift?: boolean;
   hidden: boolean;
   mine: boolean;
   difficulty: number | null;
@@ -1023,6 +1024,9 @@ function readPaperProblem(value: unknown, path: string): TeachPaperProblem {
     score: readFiniteOrNull(record, 'score', path),
     ...(rawMax === undefined ? {} : { rawMax }),
     ...(currentRawMax === undefined ? {} : { currentRawMax }),
+    ...(Object.hasOwn(record, 'legacyRawMaxDrift') && record.legacyRawMaxDrift !== undefined
+      ? { legacyRawMaxDrift: readBoolean(record, 'legacyRawMaxDrift', path) }
+      : {}),
     ...(Object.hasOwn(record, 'excluded') ? { excluded: readBoolean(record, 'excluded', path) } : {}),
     ...(Object.hasOwn(record, 'hintOverride') ? { hintOverride: readUnion(record, 'hintOverride', path, ['on', 'off'] as const) } : {}),
     ...(Object.hasOwn(record, 'compiledFill') ? { compiledFill: readBoolean(record, 'compiledFill', path) } : {}),

@@ -46,6 +46,8 @@ const LIST_PROJECTION: (keyof ProblemDoc)[] = [
     'knowledgeNodeIds',
     'managedAuthoring',
     'config',
+    'data',
+    'reference',
 ];
 const PREVIEW_PROJECTION: (keyof ProblemDoc)[] = [...LIST_PROJECTION, 'content'];
 
@@ -1063,14 +1065,88 @@ function readText(value: unknown, field: string, fallback: string | null): strin
     throw new TypeError(`teach bank ${field} is invalid`);
 }
 
-async function judgedRawMaxOf(doc: ProblemDoc, kind: ProblemKind): Promise<number | null> {
+function validProblemRef(reference: unknown): { domainId: string; pid: number } | null {
+    if (!isRecord(reference)) return null;
+    if (typeof reference.domainId !== 'string' || !reference.domainId) return null;
+    if (typeof reference.pid !== 'number' || !Number.isSafeInteger(reference.pid) || reference.pid < 1) return null;
+    return { domainId: reference.domainId, pid: reference.pid };
+}
+
+function problemDataFileNames(data: unknown): string[] {
+    if (!Array.isArray(data)) return [];
+    return data
+        .map((item) => (isRecord(item) && typeof item.name === 'string' ? item.name : null))
+        .filter((name): name is string => name !== null);
+}
+
+async function resolveReferencedConfigs(
+    domainId: string,
+    docs: readonly ProblemDoc[],
+): Promise<Map<string, Pick<ProblemDoc, 'docId' | 'problemKind' | 'config' | 'data' | 'reference'>>> {
+    const resolved = new Map<string, Pick<ProblemDoc, 'docId' | 'problemKind' | 'config' | 'data' | 'reference'>>();
+    for (const doc of docs) {
+        if (typeof doc.docId === 'number') resolved.set(`${domainId}:${doc.docId}`, doc);
+    }
+    let frontier: Array<Pick<ProblemDoc, 'problemKind' | 'config' | 'data' | 'reference'>> = [...docs];
+    for (let depth = 0; depth < 4 && frontier.length; depth++) {
+        const missingByDomain = new Map<string, Set<number>>();
+        for (const doc of frontier) {
+            const ref = validProblemRef(doc.reference);
+            if (!ref) continue;
+            const key = `${ref.domainId}:${ref.pid}`;
+            if (resolved.has(key)) continue;
+            let set = missingByDomain.get(ref.domainId);
+            if (!set) {
+                set = new Set<number>();
+                missingByDomain.set(ref.domainId, set);
+            }
+            set.add(ref.pid);
+        }
+        if (!missingByDomain.size) break;
+        const nextFrontier: Array<Pick<ProblemDoc, 'problemKind' | 'config' | 'data' | 'reference'>> = [];
+        await Promise.all(
+            Array.from(missingByDomain.entries()).map(async ([refDomainId, pidSet]) => {
+                const loaded = await problem
+                    .getMulti(refDomainId, { docId: { $in: [...pidSet] } }, ['docId', 'problemKind', 'config', 'data', 'reference'])
+                    .toArray();
+                for (const item of loaded) {
+                    if (typeof item.docId === 'number') {
+                        resolved.set(`${refDomainId}:${item.docId}`, item);
+                        nextFrontier.push(item);
+                    }
+                }
+            }),
+        );
+        frontier = nextFrontier;
+    }
+    return resolved;
+}
+
+async function judgedRawMaxOf(
+    domainId: string,
+    doc: ProblemDoc,
+    kind: ProblemKind,
+    refDocs: ReadonlyMap<string, Pick<ProblemDoc, 'docId' | 'problemKind' | 'config' | 'data' | 'reference'>>,
+): Promise<number | null> {
     if (kind !== 'programming' && kind !== 'function' && kind !== 'program_fill') return null;
     try {
+        let source: Pick<ProblemDoc, 'problemKind' | 'config' | 'data' | 'reference'> | undefined = doc;
+        const visited = new Set<string>([`${domainId}:${readDocId(doc)}`]);
+        let ref = validProblemRef(source.reference);
+        while (ref) {
+            const key = `${ref.domainId}:${ref.pid}`;
+            if (visited.has(key)) return null;
+            visited.add(key);
+            source = refDocs.get(key);
+            if (!source) return null;
+            ref = validProblemRef(source.reference);
+        }
+        const rawConfig = source.config;
         const parsed =
-            typeof doc.config === 'object' && doc.config !== null && !Array.isArray(doc.config) && 'maxScore' in doc.config
-                ? doc.config
-                : await parseConfig((doc.config ?? {}) as string | Record<string, any>, []);
-        const fact = setProblemFact({ problemKind: doc.problemKind, config: parsed });
+            typeof rawConfig === 'object' && rawConfig !== null && !Array.isArray(rawConfig) && 'maxScore' in rawConfig
+                ? rawConfig
+                : await parseConfig((rawConfig ?? {}) as string | Record<string, any>, problemDataFileNames(source.data));
+        const fact = setProblemFact({ problemKind: doc.problemKind ?? source.problemKind, config: parsed });
         if (!fact.judged) return null;
         return judgePointMaximum(fact.kind, parsed);
     } catch {
@@ -1079,12 +1155,14 @@ async function judgedRawMaxOf(doc: ProblemDoc, kind: ProblemKind): Promise<numbe
 }
 
 async function itemOf(
+    domainId: string,
     doc: ProblemDoc,
     actor: ProblemAclUser,
     placements: ReadonlyMap<number, ResolvedPlacement>,
     names: ReadonlyMap<number, string>,
     virtualOwners: ReadonlyMap<number, TeachVirtualOwnerSummary>,
     publicNodeIdSet: ReadonlySet<string>,
+    refDocs: ReadonlyMap<string, Pick<ProblemDoc, 'docId' | 'problemKind' | 'config' | 'data' | 'reference'>>,
 ): Promise<TeachBankItem> {
     const docId = readDocId(doc);
     const owner = readOwner(doc);
@@ -1113,7 +1191,7 @@ async function itemOf(
         courseId: place.mapId,
         nodePath: [...place.nodePath],
         publicPlacements: place.publicPlacements.map((p) => ({ ...p, nodePath: [...p.nodePath] })),
-        rawMax: await judgedRawMaxOf(doc, kind),
+        rawMax: await judgedRawMaxOf(domainId, doc, kind, refDocs),
     };
 }
 
@@ -1372,10 +1450,14 @@ export async function teachBankPage(domainId: string, actor: ProblemAclUser, arg
 
     const placements = resolvePlacements(pageDocs, dual, preferred);
     const ownerUids = pageDocs.map((doc) => readOwner(doc));
-    const [names, virtualOwners] = await Promise.all([ownerNames(domainId, pageDocs), resolveVirtualOwnersByUids(ownerUids)]);
+    const [names, virtualOwners, refDocs] = await Promise.all([
+        ownerNames(domainId, pageDocs),
+        resolveVirtualOwnersByUids(ownerUids),
+        resolveReferencedConfigs(domainId, pageDocs),
+    ]);
     return {
         items: await Promise.all(
-            pageDocs.map((doc) => itemOf(doc, actor, placements, names, virtualOwners, dual.publicNodeIdSet)),
+            pageDocs.map((doc) => itemOf(domainId, doc, actor, placements, names, virtualOwners, dual.publicNodeIdSet, refDocs)),
         ),
         page: query.page,
         pageCount: Math.max(1, Math.ceil(total / PAGE_SIZE)),
@@ -1393,15 +1475,16 @@ export async function teachBankPreview(domainId: string, actor: ProblemAclUser, 
     const doc = await problem.getMulti(domainId, withAnd(baseFilter(actor, type, 'all'), { docId }), PREVIEW_PROJECTION).limit(1).next();
     if (!doc) missingProblem(docId);
     const owner = readOwner(doc);
-    const [dual, names, virtualOwners] = await Promise.all([
+    const [dual, names, virtualOwners, refDocs] = await Promise.all([
         loadDualSources(domainId, actor),
         ownerNames(domainId, [doc]),
         resolveVirtualOwnersByUids([owner]),
+        resolveReferencedConfigs(domainId, [doc]),
     ]);
     const placements = resolvePlacements([doc], dual, null);
     const kind = effectiveProblemKind(doc);
     return {
-        item: await itemOf(doc, actor, placements, names, virtualOwners, dual.publicNodeIdSet),
+        item: await itemOf(domainId, doc, actor, placements, names, virtualOwners, dual.publicNodeIdSet, refDocs),
         content: readContent(doc),
         objective: objectiveOf(kind, doc.config),
         limits: limitsOf(doc.config),

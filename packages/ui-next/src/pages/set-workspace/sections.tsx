@@ -1,7 +1,7 @@
 import { domainPath } from '@/lib/domain-path';
 import { practiceScoreText } from '@/lib/scoreboard-practice';
 import { isAcmWorkspace } from '@/pages/set-workspace/model';
-import { isRecord, homeworkKindRevealsVerdict } from '@hydrooj/common';
+import { isRecord, homeworkKindRevealsVerdict, roundPaperPoints } from '@hydrooj/common';
 import {
   memo, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode, type Ref,
 } from 'react';
@@ -44,6 +44,7 @@ interface Submission {
   pid: number;
   status: number | null;
   score: number | null;
+  judgeMaxScore: number | null;
   at: string;
   user: string;
 }
@@ -89,13 +90,20 @@ function parseSubmissions(raw: unknown): { rows: Submission[]; languages: Simple
       if (typeof item.score !== 'number' || !Number.isFinite(item.score)) throw new TypeError(`rdocs[${index}].score 必须是数字`);
       score = item.score;
     }
+    let judgeMaxScore: number | null = null;
+    if (item.judgeMaxScore !== undefined && item.judgeMaxScore !== null) {
+      if (typeof item.judgeMaxScore !== 'number' || !Number.isFinite(item.judgeMaxScore) || item.judgeMaxScore < 0) {
+        throw new TypeError(`rdocs[${index}].judgeMaxScore 必须是非负数`);
+      }
+      judgeMaxScore = item.judgeMaxScore;
+    }
     const uid = typeof item.uid === 'number' ? String(item.uid) : '';
     const account = isRecord(raw.udict) && isRecord(raw.udict[uid]) ? raw.udict[uid] : null;
     const student = isRecord(raw.studentDict) && isRecord(raw.studentDict[uid]) ? raw.studentDict[uid] : null;
     const identity = student && typeof student.realName === 'string' && typeof student.studentId === 'string'
       ? `${student.realName} · ${student.studentId}` : account && typeof account.uname === 'string' ? account.uname : uid;
     return {
-      id, pid: item.pid, status, score, at: objectIdInstant(id), user: identity,
+      id, pid: item.pid, status, score, judgeMaxScore, at: objectIdInstant(id), user: identity,
     };
   });
   const languages = isRecord(raw.langs) ? Object.entries(raw.langs).map(([key, value]) => ({
@@ -306,7 +314,18 @@ export function RecordsSection({ ws }: { ws: SetWorkspace }) {
       header: '得分',
       align: 'right',
       width: '6rem',
-      cell: (row) => <span className="tabular">{(ws.officialRound === undefined && ws.kind === 'homework' && recordConcealed(ws, row.pid)) || row.score === null ? '—' : row.score}</span>,
+      cell: (row) => {
+        const concealed = ws.officialRound === undefined && ws.kind === 'homework' && recordConcealed(ws, row.pid);
+        if (concealed || row.score === null) return <span className="tabular">—</span>;
+        if (row.judgeMaxScore !== null && row.judgeMaxScore > 0) {
+          return (
+            <span className="tabular" title={`评测原始分 ${row.score}/${row.judgeMaxScore}`}>
+              {`${row.score} / ${row.judgeMaxScore}`}
+            </span>
+          );
+        }
+        return <span className="tabular">{row.score}</span>;
+      },
     },
   ];
 
@@ -581,17 +600,22 @@ function rankingViewerId(board: Board, signedInId: number, teamMode: boolean): n
 }
 
 function contestFullMark(ws: SetWorkspace): number | null {
-  if (isAcmWorkspace(ws) || ws.groups.length === 0) return null;
+  if (isAcmWorkspace(ws)) return null;
+  if (typeof ws.totals.maxScore === 'number' && Number.isFinite(ws.totals.maxScore) && ws.totals.maxScore > 0) {
+    return ws.totals.maxScore;
+  }
+  if (ws.groups.length === 0) return null;
   let sum = 0;
   let counted = 0;
   for (const group of ws.groups) {
     for (const item of group.items) {
+      if (item.excluded) continue;
       if (!Number.isFinite(item.score) || item.score <= 0) return null;
       sum += item.score;
       counted += 1;
     }
   }
-  return counted > 0 ? sum : null;
+  return counted > 0 ? roundPaperPoints(sum) : null;
 }
 
 function columnSticky(column: RankingColumn, showIdentity: boolean, participantIndex: number): string {
@@ -731,7 +755,7 @@ function RankingStat({ label, value }: { label: string; value: string }) {
 
 function scoreSummary(summary: RankingSummary, full: number | null): string {
   const score = summary.score ?? '—';
-  if (full === null) return score;
+  if (full === null || score === '—' || score.includes('/')) return score;
   return `${score} / ${full}`;
 }
 

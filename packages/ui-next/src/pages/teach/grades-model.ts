@@ -1,5 +1,5 @@
 import { readPracticeScore } from '@/lib/scoreboard-practice';
-import { isRecord, groupByPta, isOnePerPageKind, parseTeachType, ptaKindName } from '@hydrooj/common';
+import { isRecord, groupByPta, isOnePerPageKind, parseTeachType, ptaKindName, roundPaperPoints } from '@hydrooj/common';
 import type { SetCodePolicy, TeachType } from '@hydrooj/common';
 import { readProblemCounts, type ScoreboardProblemCounts } from '@/lib/scoreboard-problem-counts';
 import { usesAcmScoring, type TeachParticipant, type TeachParticipantsPayload } from './model';
@@ -447,8 +447,10 @@ function scoreNumber(cell: ScoreCell): number | null {
   return leadingNumber(line);
 }
 
+const FULL_SCORE_EPS = 1e-6;
+
 function scoreTone(value: number, full: number | null): Tone {
-  if (full !== null && value === full) return 'success';
+  if (full !== null && full > 0 && Math.abs(value - full) <= FULL_SCORE_EPS) return 'success';
   if (value === 0) return 'danger';
   return null;
 }
@@ -479,7 +481,8 @@ function sumKind(row: ScoreboardRow | null, docIds: readonly number[], full: num
     }
   }
   if (!sawNumber) return { text: DASH, tone: null };
-  return { text: formatScore(sum), tone: scoreTone(sum, full) };
+  const total = roundPaperPoints(sum);
+  return { text: formatScore(total), tone: scoreTone(total, full) };
 }
 
 function acmMarker(value: string): string {
@@ -550,11 +553,14 @@ export function selectGradeGroups(row: GradeRow, groupsById: Map<string, string>
 
 function kindFull(items: readonly PaperItem[]): number | null {
   let full = 0;
+  let activeCount = 0;
   for (const item of items) {
+    if (item.excluded) continue;
     if (typeof item.score !== 'number' || !Number.isFinite(item.score)) return null;
-    if (!item.excluded) full += item.score;
+    full += item.score;
+    activeCount += 1;
   }
-  return full;
+  return activeCount > 0 ? roundPaperPoints(full) : null;
 }
 
 interface ProblemFact {
@@ -846,7 +852,7 @@ function contestEntries(
   }
   entries.push({ key: 'rank', text: draft.board ? draft.rank || DASH : DASH, tone: null });
   for (const item of paper.items) {
-    const presented = presentedScore(draft.board?.cells.get(item.docId), item.score);
+    const presented = presentedScore(draft.board?.cells.get(item.docId), item.excluded ? null : item.score);
     entries.push({ key: `problem:${item.docId}`, text: presented.text, tone: presented.tone });
   }
   const total = totalPresentation(draft.board, fullScore);

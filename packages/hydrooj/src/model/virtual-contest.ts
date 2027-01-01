@@ -30,6 +30,7 @@ export interface VirtualContestJournalEntry {
     pid: number;
     status: number;
     score: number;
+    judgeMaxScore?: number;
     subtasks?: RecordDoc['subtasks'];
     lang?: string;
 }
@@ -221,7 +222,7 @@ export class VirtualContestService {
         if (missing.length) {
             const batch = this.attempts.find({ ...eligible, _id: { $in: missing.map((row) => row._id) } }).project<VirtualContestAttemptDoc>({
                 _id: 1, rev: 1, uid: 1, status: 1, startAt: 1, endAt: 1, endedAt: 1, snapshot: 1,
-                'journal.rid': 1, 'journal.score': 1, 'journal.pid': 1, 'journal.status': 1,
+                'journal.rid': 1, 'journal.score': 1, 'journal.judgeMaxScore': 1, 'journal.subtasks': 1, 'journal.pid': 1, 'journal.status': 1,
             }).toArray().then((docs) => new Map(docs.map((doc) => [doc._id.toHexString(), doc])));
             for (const row of missing) {
                 row.cached = batch.then((docs) => {
@@ -400,11 +401,17 @@ export class VirtualContestService {
             const now = this.now();
             const shouldEnd = current.status === 'active' && now.getTime() >= current.endAt.getTime();
             const journal = journalOf(current).filter((entry) => String(entry.rid) !== String(input.rid));
+            const judgeMaxScore = typeof input.result.judgeMaxScore === 'number'
+                && Number.isFinite(input.result.judgeMaxScore)
+                && input.result.judgeMaxScore > 0
+                ? input.result.judgeMaxScore
+                : undefined;
             journal.push({
                 rid: input.rid,
                 pid: input.pid,
                 status: input.result.status || 0,
                 score: input.result.score || 0,
+                ...(judgeMaxScore !== undefined ? { judgeMaxScore } : {}),
                 subtasks: input.result.subtasks,
                 lang: input.result.lang,
             });

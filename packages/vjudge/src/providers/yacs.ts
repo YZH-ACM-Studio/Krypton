@@ -122,11 +122,14 @@ export default class YACSProvider extends BasicFetcher implements IBasicProvider
             if (Date.now() >= deadline) break;
             const { submission } = await this.getData(`/submission/${id}`);
             const status = VERDICT[submission.finalStatus];
+            const rawScoreTotal = Number(submission.finalScoreTotal);
+            const judgeMaxScore = Number.isFinite(rawScoreTotal) && rawScoreTotal > 0 ? rawScoreTotal : 100;
             if (status === STATUS.STATUS_COMPILE_ERROR) {
                 return await end({
                     status,
                     compilerText: submission.finalErrorInfo,
                     score: 0,
+                    judgeMaxScore,
                     time: 0,
                     memory: 0,
                 });
@@ -162,6 +165,7 @@ export default class YACSProvider extends BasicFetcher implements IBasicProvider
                 return await end({
                     status,
                     score: submission.finalScoreGet,
+                    ...(typeof status === 'number' && status !== STATUS.STATUS_SYSTEM_ERROR ? { judgeMaxScore } : {}),
                     time: submission.finalTimeUsage,
                     memory: submission.finalMemoryUsage / 1024,
                 });

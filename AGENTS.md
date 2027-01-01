@@ -18,6 +18,9 @@
 - 远端评测任务在回写成功或失败后均释放并发名额。按记录和阶段记录失败，只对尚未完成的记录写系统错误。终态已写入后，后续统计失败不得重写终态或重复计分。断线时尚未收到终态的任务回队。内置评测等待写入链结束才释放名额。
 - 打开编辑页只展示当前活动。保存题面改动或转换格式时才按题面编辑权限准备赛中确认。确认绑定会话、账号、域和题目，使用现有 `token` 集合限时保存并原子消费。写入时仍核对权限、活动指纹和版本。只改元数据无需题面确认。
 - 编辑题面和训练归属时先校验章节，合并为同一次版本校验与写入。编辑和赛后自动公开都遵守 `lockHidden`。题库、审核队列和编辑页只在有协作待办时确认，确认使用当次表单中的标题和可见性。
+- 评测与正式答卷写入原子分母快照：`flow`/`fill_function`/`objective`/`task`/`vjudge`/`manual-grade` 经 `processPayload` 仅在 `> 0` 时写入 `record.judgeMaxScore`，并按有限非负原值保留 `subtasks[id].maxScore`；`set-answer-grading` 经 `saveOfficialKind` 仅在 `> 0` 时写入 `contest.answers.judgeMaxScore`（文本填空与主观题恒 100、客观题按小题累加），`virtual.attempts.journal[]` 亦仅 `> 0` 写入。`RecordModel.reset`/`resetCanceledScore`、成绩取消与恢复回滚须同步清理或还原 `judgeMaxScore`，隐藏分数投影须同步剥离；历史记录缺失有效 `judgeMaxScore` 时经 `effectiveJudgeMax` 自动降级 `setPoints[pid].rawMax`，禁止全量回填或盲目全库重测。
+- 混合分母下题集计分（`highest`/`last`/`retry_decay`/`subtask_best`）与补题最佳（`practiceBests`）均按各自有效分母归一化选优并经 `paperAwardForAttempt` 折算；`subtask_best` 混合分母按子任务占比求和并钳制上限 100%，单分母与 100 分制 `retry_decay` 保持既有精确行为。`hackRejudge` 必须同步回写清理后的 `subtasks` 与 `judgeMaxScore`，防止 `subtask_best` 残留旧 AC 分；重放投影须保留 `subtasks` 与 `judgeMaxScore`。
+- `set-points-sync`、`teach-bank`、草稿复制、分享码导入与发布刷新 `rawMax` 时须解析题目 `data` 与 `reference`（含源题 `problemKind`）。组卷页向教师隐藏无旧记录漂移的 `rawMax` 噪音，仅当已开考配置化题集真实存在缺少有效 `judgeMaxScore`（`$not: { $gt: 0 }`）的正式轮次记录（`legacyRawMaxDrift`，排除自测/hack/VP/补题/取消/忽略）时展示兼容同步入口。配置化考试不展示旧「批量改分」死链；工作区与补题历史区分预折算（`ws.practice` 经 `setPracticeAward` 与前端 `preScaled`）与原始分，杜绝二次折算。
 
 ## 系统消息协议
 

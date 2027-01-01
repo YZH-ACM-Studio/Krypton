@@ -2322,4 +2322,86 @@ describe('program problem page', () => {
     expect(await screen.findByText('补题得分 20 / 20')).toBeInTheDocument();
     view.unmount();
   });
+
+  it('uses record.judgeMaxScore to prevent double scaling, falls back to item.rawMax for legacy records, and aligns mixed-denominator history', async () => {
+    const current = item(1001, { label: '7-1', title: '括号匹配', score: 20, rawMax: 100 });
+    const ws = workspace({
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      codePolicy: 'highest',
+    });
+    const newRid = '656f100000000000000000a1';
+    const oldRid = '656f100000000000000000a0';
+    const mixedHistory = [
+      { _id: newRid, contest: TID, pid: 1001, status: 1, lang: 'cc.cc17', score: 20, judgeMaxScore: 20, time: 10, memory: 1024 },
+      { _id: oldRid, contest: TID, pid: 1001, status: 2, lang: 'cc.cc17', score: 80, time: 12, memory: 1024 },
+    ];
+    seedCode(ws, 1001);
+    transport.postJson.mockResolvedValue({ rid: newRid });
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('/record?')) return { rdocs: mixedHistory };
+      return { rdoc: { status: 1, score: 20, judgeMaxScore: 20, time: 10 } };
+    });
+
+    const view = mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    clickSubmit();
+    // New submission with judgeMaxScore: 20 must show 20 / 20 (never double-scaled 4 / 20)
+    expect(await screen.findByText('得分 20 / 20')).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent('得分 4 / 20');
+
+    // Mixed-denominator history shows scaled paper scores (20 / 20 and 16 / 20) with raw tooltips
+    const historyLinks = await screen.findAllByRole('link', { name: '详情' });
+    const rows = historyLinks[0]?.closest('tbody')?.querySelectorAll('tr');
+    const newRow = rows?.[0];
+    const oldRow = rows?.[1];
+    expect(newRow).toHaveTextContent('20 / 20');
+    expect(newRow?.querySelector('[title="评测原始分 20/20"]')).toBeInTheDocument();
+    expect(oldRow).toHaveTextContent('16 / 20');
+    expect(oldRow?.querySelector('[title="评测原始分 80/100"]')).toBeInTheDocument();
+    view.unmount();
+
+    // Legacy record without judgeMaxScore falls back to item.rawMax = 100 -> 50/100 * 20 = 10 / 20
+    const legacyRid = '656f100000000000000000a2';
+    transport.postJson.mockResolvedValue({ rid: legacyRid });
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('/record?')) return { rdocs: [] };
+      return { rdoc: { status: 1, score: 50, time: 15 } };
+    });
+    const legacyView = mount(ws, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    clickSubmit();
+    expect(await screen.findByText('得分 10 / 20')).toBeInTheDocument();
+    legacyView.unmount();
+
+    // Set-practice mode (/sets/:tid/practice): history endpoint returns pre-scaled paper scores without judgeMaxScore
+    // and must NOT double-scale 20 -> 4 or attach a misleading raw-score tooltip.
+    const practiceRid = '656f100000000000000000a3';
+    const practiceWs = workspace({
+      phase: 'ended',
+      codePolicy: 'highest',
+      practice: { paperKey: 'fixed', submitPids: [1001] },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: {
+        submit: `/sets/${TID}/practice/__PID__`,
+        records: `/sets/${TID}/practice-records?paperKey=fixed`,
+      },
+    });
+    transport.postJson.mockResolvedValue({ rid: practiceRid });
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('/practice-records')) {
+        return {
+          rdocs: [{ _id: practiceRid, pid: 1001, status: 1, lang: 'cc.cc17', score: 20, time: 11, memory: 1024 }],
+        };
+      }
+      return { rdoc: { status: 1, score: 20, judgeMaxScore: 20, time: 11 } };
+    });
+    const practiceView = mount(practiceWs, current, new Map([[1001, problemOf(1001, HOMEWORK_STATEMENT)]]));
+    act(() => replaceEditor(CODE));
+    fireEvent.click(screen.getByRole('button', { name: /提交补题/ }));
+    expect(await screen.findByText('补题得分 20 / 20')).toBeInTheDocument();
+    const practiceLink = await screen.findByRole('link', { name: '详情' });
+    const practiceRow = practiceLink.closest('tr');
+    expect(practiceRow).toHaveTextContent('20 / 20');
+    expect(practiceRow).not.toHaveTextContent('4 / 20');
+    expect(practiceRow?.querySelector('[title^="评测原始分"]')).toBeNull();
+    practiceView.unmount();
+  });
 });

@@ -589,7 +589,7 @@ describe('compose save', () => {
     expect(firstEdit.syncRawMax).toEqual([3661]);
     expect(transport.reason).toHaveBeenCalledTimes(1);
     const promptMessage = transport.reason.mock.calls[0]?.[0];
-    expect(String(promptMessage)).toContain('将同步 1 道题的评测满分基数。');
+    expect(String(promptMessage)).toContain('将同步 1 道题的历史评测满分基数。');
     const second = callAt(transport.postForm.mock.calls, 1);
     expect(second[1]).toBeInstanceOf(URLSearchParams);
     if (!(second[1] instanceof URLSearchParams)) throw new TypeError('expected URLSearchParams');

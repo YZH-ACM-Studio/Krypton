@@ -42,9 +42,20 @@ export function paperProblemMaximum(doc: { score?: unknown; setPoints?: SetPaper
     return rawMax * contestProblemScoreWeight(doc, pid) / 100;
 }
 
+export function effectiveJudgeMax(judgeMaxScore: number | null | undefined, fallbackRawMax: number): number {
+    if (typeof judgeMaxScore === 'number' && Number.isFinite(judgeMaxScore) && judgeMaxScore > 0) return judgeMaxScore;
+    return fallbackRawMax;
+}
+
 export function paperAward(entry: SetProblemPoints, raw: number): number {
     if (entry.excluded || (entry.rawMax === 0 && raw === 0)) return 0;
     return roundPaperPoints(raw / entry.rawMax * entry.points);
+}
+
+export function paperAwardForAttempt(entry: SetProblemPoints, raw: number, judgeMaxScore?: number | null): number {
+    if (entry.excluded || raw <= 0) return 0;
+    const denom = effectiveJudgeMax(judgeMaxScore, entry.rawMax);
+    return paperAward({ ...entry, rawMax: denom }, raw);
 }
 
 export function paperMaximum(points: SetPaperPoints, pids: readonly number[]): number {

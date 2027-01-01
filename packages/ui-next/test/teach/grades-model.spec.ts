@@ -1068,4 +1068,70 @@ describe('teach grades model', () => {
     });
     expect(homeworkTable.rows.find((r) => r.studentId === '002')?.cells['practiceState:101']).toBe('未补');
   });
+
+  it('returns null full score for excluded columns, does not paint excluded zeros green, and rounds sumKind totals', () => {
+    const excludedItem = { ...problem(101, 'programming', 20), excluded: true };
+    const activeItem = problem(102, 'programming', 20);
+    const s1 = problem(201, 'single', 12.75);
+    const s2 = problem(202, 'single', 12.75);
+    const header = [
+      { type: 'rank', value: '#' },
+      { type: 'user', value: 'User' },
+      { type: 'total_score', value: 'Total' },
+      { type: 'problem', value: '2-1', raw: 201 },
+      { type: 'problem', value: '2-2', raw: 202 },
+      { type: 'problem', value: '7-1', raw: 101 },
+      { type: 'problem', value: '7-2', raw: 102 },
+    ];
+    const row = [
+      { type: 'rank', value: '1' },
+      { type: 'user', value: 's1', raw: 1 },
+      { type: 'total_score', value: '45.5/45.5', score: 45.5 },
+      scoreCell('12.750000000000002', 12.75),
+      scoreCell('12.750000000000002', 12.75),
+      scoreCell('0', 0),
+      scoreCell('19.9999999', 19.9999999),
+    ];
+    const peoplePayload = people([person({ uid: 1, uname: 's1', studentId: '001', realName: '同学甲' })]);
+
+    const matrixTable = gradesFor({
+      type: 'exam',
+      rule: 'exam',
+      paper: { ...paperOf('exam', 'exam', [s1, s2, excludedItem, activeItem]), setCodePolicy: 'highest' },
+      board: { rows: [header, row] },
+      participants: peoplePayload,
+      roster: null,
+      groupsById: new Map(),
+    });
+    const excludedCol = matrixTable.columns.find((col) => col.key === 'problem:101');
+    const activeCol = matrixTable.columns.find((col) => col.key === 'problem:102');
+    const singleCol = matrixTable.columns.find((col) => col.key === 'kind:single');
+    expect(excludedCol?.matrix?.full).toBeNull();
+    expect(activeCol?.matrix?.full).toBe(20);
+    expect(singleCol?.matrix?.full).toBe(25.5);
+    const studentRow = matrixTable.rows[0]!;
+    expect(studentRow.tones['problem:101']).not.toBe('success');
+    expect(studentRow.tones['problem:102']).toBe('success');
+    expect(studentRow.cells['kind:single']).toBe('25.5');
+    expect(studentRow.tones['kind:single']).toBe('success');
+
+    const oiTable = gradesFor({
+      type: 'oi',
+      rule: 'oi',
+      paper: { ...paperOf('oi', 'oi', [excludedItem, activeItem]), setCodePolicy: 'highest' },
+      board: {
+        rows: [
+          [{ type: 'rank', value: '#' }, { type: 'user', value: 'User' }, { type: 'total_score', value: 'Total' },
+            { type: 'problem', value: '7-1', raw: 101 }, { type: 'problem', value: '7-2', raw: 102 }],
+          [{ type: 'rank', value: '1' }, { type: 'user', value: 's1', raw: 1 }, { type: 'total_score', value: '20/20', score: 20 },
+            scoreCell('0', 0), scoreCell('20', 20)],
+        ],
+      },
+      participants: peoplePayload,
+      roster: null,
+      groupsById: new Map(),
+    });
+    expect(oiTable.rows[0]?.tones['problem:101']).not.toBe('success');
+    expect(oiTable.rows[0]?.tones['problem:102']).toBe('success');
+  });
 });

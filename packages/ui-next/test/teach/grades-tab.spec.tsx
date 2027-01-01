@@ -317,7 +317,7 @@ function headerText(pattern: RegExp): string {
 }
 
 function fullStat(got: number, total: number, average: string): string {
-  return `满分 ${got}/${total} ${DOT} 均 ${average}`;
+  return `满分 ${got}/${total} 人 ${DOT} 均 ${average}`;
 }
 
 function rowByName(name: string): HTMLTableRowElement {
@@ -1031,5 +1031,98 @@ describe('teach grades tab', () => {
     expect(screen.queryByRole('tab', { name: '成绩' })).toBeNull();
     expect(paths(mock3).some((p) => p.includes('/participants') || p.includes('/scoreboard'))).toBe(false);
     void user;
+  });
+
+  it('hides 批量改分 on configured exams, requires canEditContent on legacy exams, and excludes practiceOnly/onPaper=false/excluded from matrixStat', async () => {
+    const baseExam = examPayload();
+    const configuredExam: TeachWorkbenchPayload = {
+      ...baseExam,
+      container: { ...baseExam.container, setCodePolicy: 'highest', setPurpose: 'exam', setPublication: 'published' },
+      paper: {
+        ...baseExam.paper,
+        problems: [
+          problem(601, 'programming', 20, '有效编程'),
+          { ...problem(602, 'programming', 20, '已剔除编程'), excluded: true },
+        ],
+      },
+      capabilities: { ...baseExam.capabilities, canEditContent: true },
+    };
+
+    const participantsPayload = {
+      participationMode: 'individual',
+      participants: [
+        participant({ uid: 10, uname: 'chen', studentId: '240001', realName: '陈思远', groupIds: ['g1'], problems: { 601: { submits: 1, late: false }, 602: { submits: 1, late: false } } }),
+        participant({ uid: 11, uname: 'wang', studentId: '240002', realName: '王浩然', groupIds: ['g1'], problems: { 601: { submits: 1, late: false }, 602: { submits: 1, late: false } } }),
+        participant({ uid: 12, uname: 'lin', studentId: '240003', realName: '林雨桐', groupIds: ['g1'] }),
+      ],
+      groups: [{ id: 'g1', name: '计科 2401' }],
+    };
+    const boardRows = [
+      [
+        { type: 'rank', value: '#' },
+        { type: 'user', value: 'User' },
+        { type: 'total_score', value: 'Total' },
+        { type: 'problem', value: '7-1', raw: 601, practiceColumn: 'code' },
+        { type: 'problem', value: '7-2', raw: 602 },
+      ],
+      [
+        { type: 'rank', value: '1' },
+        { type: 'user', value: 'chen', raw: 10, formalSubmitted: true },
+        { type: 'total_score', value: '20/20', score: 20 },
+        { type: 'record', value: '20', score: 20, practice: { formal: 20, best: 20, pending: false } },
+        { type: 'record', value: '0', score: 0 },
+      ],
+      [
+        { type: 'rank', value: '2' },
+        { type: 'user', value: 'wang', raw: 11, formalSubmitted: true },
+        { type: 'total_score', value: '0/20', score: 0 },
+        { type: 'record', value: '', score: null, practice: { formal: null, best: null, pending: false, onPaper: false } },
+        { type: 'record', value: '0', score: 0 },
+      ],
+      [
+        { type: 'rank', value: '' },
+        { type: 'user', value: 'lin', raw: 12, practiceOnly: true },
+        { type: 'total_score', value: '' },
+        { type: 'record', value: '', score: null, practice: { formal: null, best: 20, pending: false } },
+        { type: 'record', value: '0', score: 0 },
+      ],
+    ];
+
+    installFetch((url) => {
+      if (url.pathname === `/teach/exam/${EXAM_ID}/participants`) {
+        if (url.searchParams.get('scores') === 'paper') {
+          return jsonResponse({ ...participantsPayload, rows: boardRows });
+        }
+        return jsonResponse(participantsPayload);
+      }
+      if (url.pathname === `/contest/${EXAM_ID}/scoreboard`) {
+        return jsonResponse(examBoard());
+      }
+      return hydroError('404', 404);
+    });
+
+    const configuredView = renderGrades(configuredExam);
+    await screen.findByRole('cell', { name: /陈思远/ });
+    // Configured exam hides 批量改分
+    expect(screen.queryByRole('link', { name: '批量改分' })).toBeNull();
+    // 7-1 counts only 陈思远 (formal & onPaper=true); 王浩然 is onPaper=false and 林雨桐 is practiceOnly!
+    expect(headerText(/7-1/)).toContain(fullStat(1, 1, '20.0'));
+    // 7-2 is excluded: no 满分 stat in header and 0 cell is NOT green
+    expect(headerText(/7-2/)).not.toContain('满分');
+    const chenRow = rowByName('陈思远');
+    const excludedCell = within(chenRow).getAllByRole('cell')[2];
+    if (!excludedCell) throw new TypeError('missing excluded column cell');
+    expect(excludedCell.textContent).toContain('0');
+    expect(painted(excludedCell, 'text-success-fg')).toBe('');
+    configuredView.unmount();
+
+    // Legacy exam with canEditContent=false also hides 批量改分
+    const readOnlyLegacy = renderGrades({
+      ...baseExam,
+      capabilities: { ...baseExam.capabilities, canEditContent: false },
+    });
+    await screen.findByRole('cell', { name: /陈思远/ });
+    expect(screen.queryByRole('link', { name: '批量改分' })).toBeNull();
+    readOnlyLegacy.unmount();
   });
 });

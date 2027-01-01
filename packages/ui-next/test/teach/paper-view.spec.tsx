@@ -912,14 +912,14 @@ describe('teach paper view', () => {
     expect(screen.queryByText(DRAW_MISMATCH)).toBeNull();
   });
 
-  it('shows drift warning alert and scaling hints on read-only paper view', () => {
+  it('shows legacy drift warning alert only when legacyRawMaxDrift is true and omits permanent scaling noise', () => {
     render(
       <PaperHarness
         state={{
           ...paper({
             type: 'oi',
             items: [
-              { ...item({ docId: 3661, kind: 'programming', title: '字符串展开', score: 20, pid: 'P5091' }), rawMax: 25, currentRawMax: 20 },
+              { ...item({ docId: 3661, kind: 'programming', title: '字符串展开', score: 20, pid: 'P5091' }), rawMax: 25, currentRawMax: 20, legacyRawMaxDrift: true },
               { ...item({ docId: 3664, kind: 'programming', title: '干饭神的KPI', score: 25, pid: 'P5094' }), rawMax: 100, currentRawMax: 100 },
             ],
           }),
@@ -931,9 +931,34 @@ describe('teach paper view', () => {
       />,
     );
 
-    expect(screen.getByText(/有 1 道题的试卷折算基数与当前题库评测满分不一致/)).toBeInTheDocument();
-    expect(screen.getByText('基数过期：卷内 25 / 题库 20')).toBeInTheDocument();
-    expect(screen.getByText('原题 100 分折算')).toBeInTheDocument();
+    expect(screen.getByText(/有 1 道题含历史旧评测记录且基数与当前题库评测满分不一致/)).toBeInTheDocument();
+    expect(screen.getByText('历史基数不一致：卷内 25 / 题库 20')).toBeInTheDocument();
+    expect(screen.queryByText(/原题 \d+ 分折算/)).toBeNull();
+  });
+
+  it('hides drift warnings and scaling hints on new sets even when rawMax differs from score or currentRawMax', () => {
+    render(
+      <PaperHarness
+        state={{
+          ...paper({
+            type: 'oi',
+            items: [
+              { ...item({ docId: 3661, kind: 'programming', title: '字符串展开', score: 20, pid: 'P5091' }), rawMax: 100, currentRawMax: 20 },
+              { ...item({ docId: 3664, kind: 'programming', title: '干饭神的KPI', score: 25, pid: 'P5094' }), rawMax: 100, currentRawMax: 100 },
+            ],
+          }),
+          setCodePolicy: 'highest',
+          revision: 4,
+        }}
+        initialKind="programming"
+        onActiveKindChange={ignoreKind}
+      />,
+    );
+
+    expect(screen.queryByText(/原题 \d+ 分折算/)).toBeNull();
+    expect(screen.queryByText(/基数过期/)).toBeNull();
+    expect(screen.queryByText(/历史基数不一致/)).toBeNull();
+    expect(screen.queryByText(/同步评测满分/)).toBeNull();
   });
 
   it('marks mid-exam appended fixed problems with an info badge in read-only paper view (ADD.1)', () => {

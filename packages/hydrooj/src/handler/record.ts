@@ -1110,7 +1110,19 @@ export class RecordListHandler extends ContestDetailBaseHandler {
 
 async function practiceRecordPayload(handler: Pick<ContestDetailBaseHandler, 'domain' | 'user' | 'session' | 'translate'>, rdoc: RecordDoc) {
     const { recordPracticeResult, requirePracticePretest } = require('../lib/set-practice-submission') as typeof import('../lib/set-practice-submission');
-    const base = { _id: rdoc._id, pid: rdoc.pid, uid: rdoc.uid, lang: rdoc.lang, status: rdoc.status, score: rdoc.judgeAt ? rdoc.score : null, judgeAt: rdoc.judgeAt ?? null };
+    const judgeMaxScore = rdoc.judgeAt && typeof rdoc.judgeMaxScore === 'number' && Number.isFinite(rdoc.judgeMaxScore) && rdoc.judgeMaxScore > 0
+        ? rdoc.judgeMaxScore
+        : undefined;
+    const base = {
+        _id: rdoc._id,
+        pid: rdoc.pid,
+        uid: rdoc.uid,
+        lang: rdoc.lang,
+        status: rdoc.status,
+        score: rdoc.judgeAt ? rdoc.score : null,
+        ...(judgeMaxScore !== undefined ? { judgeMaxScore } : {}),
+        judgeAt: rdoc.judgeAt ?? null,
+    };
     if (rdoc.setPracticePretest) {
         await requirePracticePretest(handler, rdoc);
         const diagnostics = rdoc.setPracticePretest.kind === 'programming' ? { compilerTexts: rdoc.compilerTexts, judgeTexts: rdoc.judgeTexts } : {};

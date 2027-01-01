@@ -567,4 +567,20 @@ describe('teach model and api', () => {
       durationMinutes: 0,
     }, SHANGHAI_NOW)).toBe('10-24 14:00 → 16:00 · 限时 0 分钟');
   });
+
+  it('parses optional legacyRawMaxDrift boolean on paper problems and rejects non-boolean values', () => {
+    const raw = workbenchFixture();
+    const paper = raw.paper as { problems: Array<Record<string, unknown>> };
+    paper.problems[0]!.rawMax = 100;
+    paper.problems[0]!.currentRawMax = 20;
+    paper.problems[0]!.legacyRawMaxDrift = true;
+    const parsed = parseTeachWorkbenchPayload(raw);
+    expect(parsed.paper.problems[0]?.legacyRawMaxDrift).toBe(true);
+    expect(parsed.paper.problems[1]?.legacyRawMaxDrift).toBeUndefined();
+
+    const invalid = workbenchFixture();
+    const badPaper = invalid.paper as { problems: Array<Record<string, unknown>> };
+    badPaper.problems[0]!.legacyRawMaxDrift = 'yes';
+    expect(typeErrorMessage(() => parseTeachWorkbenchPayload(invalid))).toContain('paper.problems[0].legacyRawMaxDrift');
+  });
 });

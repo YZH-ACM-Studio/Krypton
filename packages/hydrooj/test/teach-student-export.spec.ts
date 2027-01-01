@@ -1017,4 +1017,54 @@ describe('teacher student export', () => {
         operation.state = 'complete';
         assert.equal((await run({ kind: 'grades' })).students[0].total, 70);
     });
+
+    it('is immune to stale setPoints rawMax=100 when records carry judgeMaxScore (20/25/25/30 -> 100) and keeps legacy fallback', async () => {
+        tdoc.pids = [1, 5, 7, 8];
+        tdoc.setPoints = {
+            1: { rawMax: 100, points: 20 },
+            5: { rawMax: 100, points: 25 },
+            7: { rawMax: 100, points: 25 },
+            8: { rawMax: 100, points: 30 },
+        };
+        tables.document = [1, 5, 7, 8].map((pid, idx) => ({
+            domainId,
+            docId: pid,
+            pid: `P${pid}`,
+            title: `编程${idx + 1}`,
+            problemKind: 'programming',
+            content: '题面',
+            config: { maxScore: [20, 25, 25, 30][idx] },
+        }));
+        tables['contest.rounds'] = [{
+            ...tables['contest.rounds'][0],
+            paperPids: [1, 5, 7, 8],
+            issuedWithPaperPoints: true,
+            scoreDirty: true,
+        }];
+        tables['contest.answers'] = [];
+        const r1 = ObjectId.createFromTime(Math.floor(+date(10) / 1000));
+        const r2 = ObjectId.createFromTime(Math.floor(+date(20) / 1000));
+        const r3 = ObjectId.createFromTime(Math.floor(+date(30) / 1000));
+        const r4 = ObjectId.createFromTime(Math.floor(+date(40) / 1000));
+        tables.record = [
+            { _id: r1, domainId, contest: tid, setRoundId: roundId, uid: 8, pid: 1, lang: 'cc', code: 'c1', status: STATUS.STATUS_ACCEPTED, score: 20, judgeMaxScore: 20, judgeAt: date(11), setAcceptedAt: date(10) },
+            { _id: r2, domainId, contest: tid, setRoundId: roundId, uid: 8, pid: 5, lang: 'cc', code: 'c2', status: STATUS.STATUS_ACCEPTED, score: 25, judgeMaxScore: 25, judgeAt: date(21), setAcceptedAt: date(20) },
+            { _id: r3, domainId, contest: tid, setRoundId: roundId, uid: 8, pid: 7, lang: 'cc', code: 'c3', status: STATUS.STATUS_ACCEPTED, score: 25, judgeMaxScore: 25, judgeAt: date(31), setAcceptedAt: date(30) },
+            { _id: r4, domainId, contest: tid, setRoundId: roundId, uid: 8, pid: 8, lang: 'cc', code: 'c4', status: STATUS.STATUS_ACCEPTED, score: 30, judgeMaxScore: 30, judgeAt: date(41), setAcceptedAt: date(40) },
+        ];
+        const exported = await run({ kind: 'papers' });
+        const student = exported.students.find((s) => s.uid === 8)!;
+        assert.equal(student.total, 100);
+        assert.deepEqual(student.problems.map((p) => p.score), [20, 25, 25, 30]);
+        assert.deepEqual(student.problems.map((p) => p.paper?.submissions[0]?.score), [20, 25, 25, 30]);
+
+        // Legacy record without judgeMaxScore falls back 100% to entry.rawMax (100)
+        delete tables.record[0].judgeMaxScore;
+        tables.record[0].score = 50;
+        const legacyExported = await run({ kind: 'papers' });
+        const legacyStudent = legacyExported.students.find((s) => s.uid === 8)!;
+        assert.equal(legacyStudent.problems[0].score, 10);
+        assert.equal(legacyStudent.problems[0].paper?.submissions[0]?.score, 10);
+        assert.equal(legacyStudent.total, 90);
+    });
 });

@@ -177,6 +177,7 @@ async function gradeManualRecordInside(input: ManualGradeInput, configured: bool
                 $set: {
                     manualGrade: nextGrade,
                     score: input.score,
+                    judgeMaxScore: 100,
                     status: STATUS.STATUS_MANUAL_GRADED,
                     judgeAt: now,
                 },

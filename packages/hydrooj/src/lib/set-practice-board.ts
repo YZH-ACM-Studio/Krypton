@@ -11,7 +11,18 @@ import { practicePaperFromRound } from './set-practice';
 import { practicePurpose } from './set-publication';
 
 type Cell = NonNullable<ScoreboardNode['practice']>;
-interface Best { _id: { uid: number; paper: string; pid: number }; best: number | null; pending: number; accepted: number }
+interface PracticeScoreCandidate {
+    score: number;
+    judgeMaxScore: number | null;
+}
+
+interface Best {
+    _id: { uid: number; paper: string; pid: number };
+    best: number | null;
+    candidates?: PracticeScoreCandidate[];
+    pending: number;
+    accepted: number;
+}
 
 export function practiceBests(records: Pick<Collection<RecordDoc>, 'aggregate'>, tdoc: Tdoc, pids: number[], uids?: number[]) {
     const pending = [STATUS.STATUS_WAITING, STATUS.STATUS_FETCHED, STATUS.STATUS_COMPILING, STATUS.STATUS_JUDGING];
@@ -21,10 +32,38 @@ export function practiceBests(records: Pick<Collection<RecordDoc>, 'aggregate'>,
         { $match: { domainId: tdoc.domainId, 'setPractice.tid': tdoc.docId, pid: { $in: pids }, scoreCancellation: { $exists: false },
             ...(uids && { uid: { $in: uids } }),
             $or: [{ judgeAt: null, status: { $in: pending } }, { judgeAt: { $type: 'date' }, status: { $in: valid } }] } },
-        { $group: { _id: { uid: '$uid', paper: '$setPractice.paperKey', pid: '$pid' },
+        { $group: {
+            _id: {
+                uid: '$uid',
+                paper: '$setPractice.paperKey',
+                pid: '$pid',
+                judgeMaxScore: {
+                    $cond: [
+                        { $and: [{ $isNumber: '$judgeMaxScore' }, { $gt: ['$judgeMaxScore', 0] }] },
+                        '$judgeMaxScore',
+                        null,
+                    ],
+                },
+            },
             best: { $max: { $cond: [{ $in: ['$status', valid] }, '$score', null] } },
             accepted: { $max: { $cond: [{ $eq: ['$status', STATUS.STATUS_ACCEPTED] }, 1, 0] } },
-            pending: { $max: { $cond: [{ $in: ['$status', pending] }, 1, 0] } } } },
+            pending: { $max: { $cond: [{ $in: ['$status', pending] }, 1, 0] } },
+        } },
+        { $group: {
+            _id: { uid: '$_id.uid', paper: '$_id.paper', pid: '$_id.pid' },
+            best: { $max: '$best' },
+            candidates: {
+                $push: {
+                    $cond: [
+                        { $ne: ['$best', null] },
+                        { score: '$best', judgeMaxScore: '$_id.judgeMaxScore' },
+                        '$$REMOVE',
+                    ],
+                },
+            },
+            accepted: { $max: '$accepted' },
+            pending: { $max: '$pending' },
+        } },
     ]).toArray();
 }
 
@@ -114,7 +153,19 @@ export async function attachPracticeScores(
         for (const result of current) {
             const cell = row[problems.get(result._id.pid)];
             const raw = result.best;
-            cell.practice.best = raw === null ? null : acm ? result.accepted : setPracticeAward(tdoc, paper.points, result._id.pid, raw);
+            if (raw === null && (!result.candidates || result.candidates.length === 0)) {
+                cell.practice.best = null;
+            } else if (acm) {
+                cell.practice.best = result.accepted;
+            } else if (result.candidates?.length) {
+                cell.practice.best = Math.max(
+                    ...result.candidates.map((candidate) =>
+                        setPracticeAward(tdoc, paper.points, result._id.pid, candidate.score, candidate.judgeMaxScore),
+                    ),
+                );
+            } else {
+                cell.practice.best = raw === null ? null : setPracticeAward(tdoc, paper.points, result._id.pid, raw);
+            }
             cell.practice.pending = result.pending === 1;
         }
     }

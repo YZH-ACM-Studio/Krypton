@@ -1,4 +1,4 @@
-import { effectiveProblemKind, paperAward, paperPointEntry, scaleByContestProblemScore, type ProblemKind, type SetPaperPoints, type SetProblemFact } from '@hydrooj/common';
+import { effectiveProblemKind, paperAwardForAttempt, paperPointEntry, scaleByContestProblemScore, type ProblemKind, type SetPaperPoints, type SetProblemFact } from '@hydrooj/common';
 
 export function canSubmitSetPractice(kind: ProblemKind, config: unknown): kind is 'programming' | 'function' | 'program_fill' {
     if (kind !== 'programming' && kind !== 'function' && kind !== 'program_fill') return false;
@@ -8,8 +8,14 @@ export function canSubmitSetPractice(kind: ProblemKind, config: unknown): kind i
         || (kind !== 'programming' && type === kind);
 }
 
-export function setPracticeAward(tdoc: { score?: unknown }, points: SetPaperPoints | undefined, pid: number, raw: number): number {
-    return points ? paperAward(paperPointEntry(points, pid), raw) : scaleByContestProblemScore(tdoc, pid, raw);
+export function setPracticeAward(
+    tdoc: { score?: unknown },
+    points: SetPaperPoints | undefined,
+    pid: number,
+    raw: number,
+    judgeMaxScore?: number | null,
+): number {
+    return points ? paperAwardForAttempt(paperPointEntry(points, pid), raw, judgeMaxScore) : scaleByContestProblemScore(tdoc, pid, raw);
 }
 
 function configMode(config: unknown): string | null {

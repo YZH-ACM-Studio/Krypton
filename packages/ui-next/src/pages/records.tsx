@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { STATUS } from '@hydrooj/common';
 import {
   Check,
   ChevronLeft,
@@ -81,6 +82,7 @@ interface RecordCase {
 
 interface SubtaskView extends JsonRecord {
   id: string;
+  maxScore?: number;
   score?: string | number;
   status?: number;
   type?: string | number;
@@ -97,6 +99,7 @@ interface RecordDocument {
     hack?: unknown;
   };
   judgeAt?: unknown;
+  judgeMaxScore?: number;
   judging?: boolean;
   judgeTexts?: unknown;
   lang?: string;
@@ -264,6 +267,13 @@ function problemFullScore(config: unknown): number {
   return sum > 0 ? sum : 100;
 }
 
+function recordFullScore(rdoc: Pick<RecordDocument, 'judgeMaxScore'> | null | undefined, config: unknown): number {
+  if (typeof rdoc?.judgeMaxScore === 'number' && Number.isFinite(rdoc.judgeMaxScore) && rdoc.judgeMaxScore > 0) {
+    return rdoc.judgeMaxScore;
+  }
+  return problemFullScore(config);
+}
+
 function finiteScore(value: unknown): number | undefined {
   const score = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : Number.NaN;
   return Number.isFinite(score) ? score : undefined;
@@ -275,11 +285,22 @@ function scoreToneClass(value: unknown, full: number): string | undefined {
   return SCORE_TONE_CLASS[scoreTone(score, full)];
 }
 
+function caseScoreToneClass(testCase: RecordCase): string | undefined {
+  const score = finiteScore(testCase.score);
+  if (score == null) return undefined;
+  if (testCase.status === STATUS.STATUS_ACCEPTED) return SCORE_TONE_CLASS.success;
+  if (score <= 0) return SCORE_TONE_CLASS.danger;
+  return SCORE_TONE_CLASS.warning;
+}
+
 /**
- * parseConfig does not send per-subtask full scores. A finished Accepted subtask
- * stores that full score in its own score field (min starts there; sum/max reach it only if every case passed).
+ * Prefer judge-persisted `subtask.maxScore`, then configured subtask full score.
+ * A finished Accepted subtask stores that full score in its own score field.
  */
 function subtaskOwnFullScore(subtask: SubtaskView, configuredFull: number | undefined, problemFull: number): number {
+  if (typeof subtask.maxScore === 'number' && Number.isFinite(subtask.maxScore) && subtask.maxScore > 0) {
+    return subtask.maxScore;
+  }
   if (configuredFull != null) return configuredFull;
   if (subtask.status === 1) {
     const earned = finiteScore(subtask.score);
@@ -1072,7 +1093,12 @@ export function RecordsPage() {
                       </TableCell>
                       <TableCell className="text-right tabular">
                         {r.score != null ? (
-                          <span className={cn('font-semibold', scoreToneClass(r.score, problemFullScore(pdoc.config)))}>{r.score}</span>
+                          <span className="inline-flex items-baseline justify-end gap-0.5">
+                            <span className={cn('font-semibold', scoreToneClass(r.score, recordFullScore(r, pdoc.config)))}>{r.score}</span>
+                            {typeof r.judgeMaxScore === 'number' && Number.isFinite(r.judgeMaxScore) && r.judgeMaxScore > 0 ? (
+                              <span className="text-xs text-fg-subtle">/{r.judgeMaxScore}</span>
+                            ) : null}
+                          </span>
                         ) : (
                           '—'
                         )}
@@ -1211,7 +1237,7 @@ export function RecordsPage() {
 }
 
 function readRecordStatusPayload(value: unknown): {
-  rdoc: Pick<RecordDocument, 'status' | 'score' | 'time' | 'memory' | 'judging'>;
+  rdoc: Pick<RecordDocument, 'status' | 'score' | 'judgeMaxScore' | 'time' | 'memory' | 'judging'>;
   statusVisible: boolean | undefined;
   testHints: RecordTestHints;
 } | null {
@@ -1224,6 +1250,7 @@ function readRecordStatusPayload(value: unknown): {
   const source = record as Record<string, unknown>;
   const status = source.status;
   const score = source.score;
+  const judgeMaxScore = source.judgeMaxScore;
   const time = source.time;
   const memory = source.memory;
   return {
@@ -1233,6 +1260,7 @@ function readRecordStatusPayload(value: unknown): {
       judging: typeof source.judging === 'boolean' ? source.judging : undefined,
       status: typeof status === 'number' && Number.isFinite(status) ? status : undefined,
       score: typeof score === 'number' && Number.isFinite(score) ? score : undefined,
+      judgeMaxScore: typeof judgeMaxScore === 'number' && Number.isFinite(judgeMaxScore) && judgeMaxScore > 0 ? judgeMaxScore : undefined,
       time: typeof time === 'number' && Number.isFinite(time) ? time : undefined,
       memory: typeof memory === 'number' && Number.isFinite(memory) ? memory : undefined,
     },
@@ -1270,7 +1298,13 @@ function ExamRecordStatus({
         <Verdict status={rdoc.status} size="lg" texts={texts} />
       ) : <span>等待评测</span>}
       {showStatus || typeof rdoc.score === 'number' ? (
-        <span className={cn('font-semibold', scoreToneClass(rdoc.score, fullScore))}>{rdoc.score ?? '—'}</span>
+        <span className="inline-flex items-baseline gap-1 tabular">
+          {typeof rdoc.score === 'number' ? <span className="text-xs text-fg-subtle">评测分</span> : null}
+          <span className={cn('font-semibold', scoreToneClass(rdoc.score, fullScore))}>{rdoc.score ?? '—'}</span>
+          {typeof rdoc.score === 'number' && typeof rdoc.judgeMaxScore === 'number' && Number.isFinite(rdoc.judgeMaxScore) && rdoc.judgeMaxScore > 0 ? (
+            <span className="text-xs text-fg-subtle">/ {rdoc.judgeMaxScore}</span>
+          ) : null}
+        </span>
       ) : null}
       {showStatus ? (
         <>
@@ -1293,7 +1327,7 @@ export function RecordDetailPage() {
   const [scoreActionOpen, setScoreActionOpen] = useState(false);
   const pdoc = data.pdoc || {};
   const detailVerdictTexts = verdictTexts(data.statusTexts || {});
-  const detailFullScore = problemFullScore(pdoc.config);
+  const detailFullScore = recordFullScore(rdoc, pdoc.config);
   const subtaskFullScores = configuredSubtaskFullScores(pdoc.config);
   const code = data.code || rdoc.code || '';
   const codeView = recordCodeView(code, pdoc);
@@ -1515,6 +1549,7 @@ export function RecordDetailPage() {
   }
 
   const detailTitle = `${detailMode === 'exam-code' ? '提交代码' : '提交记录'} #${String(rdoc._id).slice(-8)}`;
+  const inSetContext = Boolean(data.setPracticeUrls || data.tdoc || postContestPracticeRecordAccess || virtualRecords);
   return (
     <Page width="wide">
       {postContestPracticeRecordAccess ? (
@@ -1530,7 +1565,13 @@ export function RecordDetailPage() {
         ) : (
           <>
             {typeof rdoc.status === 'number' ? <Verdict status={rdoc.status} texts={detailVerdictTexts} size="lg" /> : '判定未公开'}
-            <span className={cn('font-semibold', scoreToneClass(rdoc.score, detailFullScore))}>{data.setPracticeUrls ? '评测原始分 ' : ''}{rdoc.score ?? '—'}</span>
+            <span className="inline-flex items-baseline gap-1 tabular">
+              {inSetContext && rdoc.score != null ? <span className="text-xs text-fg-subtle">评测原始分</span> : null}
+              <span className={cn('font-semibold', scoreToneClass(rdoc.score, detailFullScore))}>{rdoc.score ?? '—'}</span>
+              {rdoc.score != null && typeof rdoc.judgeMaxScore === 'number' && Number.isFinite(rdoc.judgeMaxScore) && rdoc.judgeMaxScore > 0 ? (
+                <span className="text-xs text-fg-subtle">/ {rdoc.judgeMaxScore}</span>
+              ) : null}
+            </span>
             <span>{langDisplay(data.langs, rdoc.lang)}</span>
             <span>{formatRecordTime(rdoc._id, locale)}</span>
             <span className="tabular">{formatTime(rdoc.time, rdoc.status)}</span>
@@ -1618,6 +1659,9 @@ export function RecordDetailPage() {
                             <span className="tabular">
                               得分{' '}
                               <span className={cn('font-semibold', scoreToneClass(subtask.score, subtaskOwnFullScore(subtask, subtaskFullScores.get(subtask.id), detailFullScore)))}>{subtask.score ?? '—'}</span>
+                              {typeof subtask.maxScore === 'number' && Number.isFinite(subtask.maxScore) && subtask.maxScore > 0 ? (
+                                <span className="text-fg-subtle">{` / ${subtask.maxScore}`}</span>
+                              ) : null}
                             </span>
                             {subtask.type ? (
                               <Badge variant="outline" size="sm">
@@ -1722,7 +1766,7 @@ export function RecordDetailPage() {
                                   ) : null}
                                 </TableCell>
                                 <TableCell className="text-right tabular">
-                                  <span className={cn('font-semibold', scoreToneClass(c.score, detailFullScore))}>{c.score ?? '—'}</span>
+                                  <span className={cn('font-semibold', caseScoreToneClass(c))}>{c.score ?? '—'}</span>
                                 </TableCell>
                                 <TableCell className="text-right tabular text-sm text-fg-subtle">{formatTime(c.time, c.status)}</TableCell>
                                 <TableCell className="text-right tabular text-sm text-fg-subtle">{formatMemory(c.memory)}</TableCell>

@@ -83,3 +83,46 @@ it('fails closed on corrupt problem YAML config strings in attachPracticeScores 
     await attachPracticeScores(doc, rows, { 7: { uname: 'student7' } }, { 1: { config: '::bad yaml' } }, new Map());
     assert.equal(rows[0][3].practiceColumn, 'readonly');
 });
+
+it('selects the highest normalized paper award across mixed judgeMaxScore denominators and preserves legacy fallback', async () => {
+    fakeRecord.coll = controlDb().collection('record');
+    const cfg = createDraftConfig('homework');
+    const mixedTid = new ObjectId();
+    const doc = {
+        domainId: 'class',
+        docId: mixedTid,
+        rule: 'homework',
+        pids: [1, 2],
+        endAt: new Date(0),
+        setConfig: { ...cfg, publication: 'published', settings: { ...cfg.settings, late: { enabled: false, practice: true } } },
+        setPoints: {
+            1: { rawMax: 100, points: 25 },
+            2: { rawMax: 100, points: 20 },
+            3: { rawMax: 100, points: 20 },
+        },
+    };
+    const item = (pid: number, score: number, extra = {}) => ({
+        domainId: 'class',
+        uid: 7,
+        pid,
+        score,
+        setPractice: { tid: mixedTid, paperKey: first.toHexString() },
+        status: STATUS.STATUS_ACCEPTED,
+        judgeAt: new Date(),
+        ...extra,
+    });
+    await fakeRecord.coll.insertMany([
+        item(1, 80, { judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER }), // 80/100 * 25 = 20
+        item(1, 25, { judgeMaxScore: 25 }), // 25/25 * 25 = 25 (must beat 80/100!)
+        item(2, 50), // legacy without judgeMaxScore -> 50/100 * 20 = 10
+    ]);
+    const rows: ScoreboardRow[] = [
+        [{ type: 'rank', value: '#' }, { type: 'user', value: 'User' }, { type: 'total_score', value: 'Total' },
+            { type: 'problem', value: '1', raw: 1 }, { type: 'problem', value: '2', raw: 2 }],
+        [{ type: 'rank', value: '1' }, { type: 'user', raw: 7, value: 'student7' }, { type: 'total_score', value: '0/45' },
+            { type: 'record', value: '-' }, { type: 'record', value: '-' }],
+    ];
+    await attachPracticeScores(doc, rows, { 7: { uname: 'student7' } }, { 1: {}, 2: {} }, new Map([[7, first]]));
+    assert.equal(rows[1][3].practice?.best, 25);
+    assert.equal(rows[1][4].practice?.best, 10);
+});

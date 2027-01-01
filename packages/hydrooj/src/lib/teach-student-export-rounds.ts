@@ -1,5 +1,5 @@
 import {
-    activePaperPids, codeScoreBreakdown, paperAward, paperPointEntry, paperProblemMaximum, pointsForIssuedRound,
+    activePaperPids, codeScoreBreakdown, paperAwardForAttempt, paperPointEntry, paperProblemMaximum, pointsForIssuedRound,
     roundEffectiveEnd, roundTotal, scaleByContestProblemScore, scoreboardRoundMaximum, selectRound, STATUS,
     type CodeAttempt, type SetConfig, type TeachExportProblem, type TeachExportStudent,
     type TeachExportSubmission, type TeachStudentExportRequest,
@@ -243,10 +243,14 @@ function selectSubmissions(
             }
         }
     }
+    const points = !locked && pointsForIssuedRound(tdoc.setPoints, round);
+    const pointEntry = points && config.settings.codePolicy !== 'acm' ? paperPointEntry(points, pid) : undefined;
     const { scores, subtasks } = rule === 'strictioi' || rule === 'ledo'
         ? legacyCodeScoreBreakdown({ codePolicy: rule === 'strictioi' ? 'subtask_best' : 'retry_decay', late: { enabled: false } },
             attempts, journal)
-        : migratedStrict ? legacyCodeScoreBreakdown(config.settings, attempts, journal) : codeScoreBreakdown(config.settings, attempts);
+        : migratedStrict
+            ? legacyCodeScoreBreakdown(config.settings, attempts, journal, pointEntry)
+            : codeScoreBreakdown(config.settings, attempts, undefined, pointEntry);
     const winners = new Map<string, string[]>();
     const detail = round.detail?.[pid];
     if (!latest && !withdrawn && (!locked || rule === 'strictioi')) {
@@ -270,15 +274,18 @@ function selectSubmissions(
         }
         winners.set(rid.toHexString(), []);
     }
-    const points = !locked && pointsForIssuedRound(tdoc.setPoints, round);
+    const attemptsById = new Map(attempts.map((attempt) => [attempt.recordId, attempt]));
     const selected: TeachExportSubmission[] = [];
     for (const [rid, keys] of winners) {
         const row = rows.find((item) => item._id.toHexString() === rid);
         if (!row) incomplete(round, pid);
         const raw = scores.get(rid);
+        const attempt = attemptsById.get(rid);
         const score = locked && rule !== 'strictioi' && detail?.rid?.equals(row._id) ? detail.score
             : withdrawn || raw === undefined ? null
-                : points ? paperAward(paperPointEntry(points, pid), raw) : scaleByContestProblemScore(tdoc, pid, raw);
+                : pointEntry ? raw
+                    : points ? paperAwardForAttempt(paperPointEntry(points, pid), raw, attempt?.judgeMaxScore)
+                        : scaleByContestProblemScore(tdoc, pid, raw);
         const submission = { rid, score, code: '', lang: row.lang, subtasks: keys };
         sources.push({ round, record: row, kind: info.kind, submission });
         selected.push(submission);

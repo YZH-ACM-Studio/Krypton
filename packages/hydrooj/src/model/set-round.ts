@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ObjectId } from 'mongodb';
 import {
-    examPaperCloseReason, examPaperPersonalEnd, findLatestOpenedRound, formalSetEnd, isExamPaperFinalized, pointsForIssuedRound,
+    effectiveJudgeMax, examPaperCloseReason, examPaperPersonalEnd, findLatestOpenedRound, formalSetEnd, isExamPaperFinalized, pointsForIssuedRound,
     resolveRoundCloseReason,
     type FeedbackOpenedFacts, type RoundCloseReason, type SetPaperPoints, planHandIn, planOfficialSave, planRoundEntry, planRoundStart, readStoredSetConfig, scoreboardRoundMaximum, STATUS,
     roundEffectiveEnd, roundPersonalEnd, roundTotal, selectRound, SetDrawShortageError, setRoundMessage, stableAnswerBody, storedSetConfigOrNull,
@@ -371,11 +371,11 @@ export async function loadReplayRounds(domainId: string, tid: ObjectId): Promise
     const filter = { domainId, roundId: { $in: ids } };
     const [records, saved, changes] = await Promise.all([
         record.coll.find({ domainId, setRoundId: { $in: ids } }, { projection: {
-            _id: 1, setRoundId: 1, pid: 1, status: 1, score: 1, judgeAt: 1, setAcceptedAt: 1, setLegacyAcmOrder: 1, setAnswerVersion: 1,
+            _id: 1, setRoundId: 1, pid: 1, status: 1, score: 1, judgeMaxScore: 1, subtasks: 1, judgeAt: 1, setAcceptedAt: 1, setLegacyAcmOrder: 1, setAnswerVersion: 1,
         } }).toArray(),
-        answers.find(filter, { projection: { roundId: 1, pid: 1, version: 1, rawScore: 1, acceptedAt: 1, status: 1, rid: 1 } }).toArray(),
+        answers.find(filter, { projection: { roundId: 1, pid: 1, version: 1, rawScore: 1, judgeMaxScore: 1, acceptedAt: 1, status: 1, rid: 1 } }).toArray(),
         operations.find({ ...filter, tid, state: 'complete' }, { projection: { roundId: 1,
-            'planned.changed.pid': 1, 'planned.changed.version': 1, 'planned.changed.rawScore': 1,
+            'planned.changed.pid': 1, 'planned.changed.version': 1, 'planned.changed.rawScore': 1, 'planned.changed.judgeMaxScore': 1,
             'planned.changed.acceptedAt': 1, 'planned.changed.status': 1, 'planned.changed.rid': 1 } }).toArray(),
     ]);
     const roundRecords = new Map<string, typeof records>();
@@ -882,6 +882,8 @@ export async function saveOfficialKind(input: OfficialSaveRequest & {
             answer.rawScore = grade.rawScore;
             answer.status = grade.status;
             answer.judgeResult = grade.judgeResult;
+            if (grade.judgeMaxScore !== undefined && grade.judgeMaxScore > 0) answer.judgeMaxScore = grade.judgeMaxScore;
+            else delete answer.judgeMaxScore;
         }
         if (input.kind === 'subjective') {
             for (const answer of planned.changed) {
@@ -1240,17 +1242,17 @@ interface PreparedScoreboardRound {
 }
 
 const SCOREBOARD_RECORD_PROJECTION = {
-    _id: 1, setRoundId: 1, pid: 1, status: 1, score: 1, judgeAt: 1, setAcceptedAt: 1, setLegacyAcmOrder: 1, setAnswerVersion: 1, subtasks: 1,
+    _id: 1, setRoundId: 1, pid: 1, status: 1, score: 1, judgeMaxScore: 1, judgeAt: 1, setAcceptedAt: 1, setLegacyAcmOrder: 1, setAnswerVersion: 1, subtasks: 1,
 } as const;
 
 const SCOREBOARD_ANSWER_PROJECTION = {
-    roundId: 1, pid: 1, version: 1, acceptedAt: 1, rawScore: 1, status: 1, rid: 1,
+    roundId: 1, pid: 1, version: 1, acceptedAt: 1, rawScore: 1, judgeMaxScore: 1, status: 1, rid: 1,
 } as const;
 
 const SCOREBOARD_OPERATION_PROJECTION = {
     roundId: 1, participantKey: 1,
     'planned.changed.pid': 1, 'planned.changed.version': 1, 'planned.changed.acceptedAt': 1,
-    'planned.changed.rawScore': 1, 'planned.changed.status': 1, 'planned.changed.rid': 1,
+    'planned.changed.rawScore': 1, 'planned.changed.judgeMaxScore': 1, 'planned.changed.status': 1, 'planned.changed.rid': 1,
 } as const;
 
 async function loadSetScoreFacts(tdoc: Tdoc): Promise<SetScoreFacts> {
@@ -1328,7 +1330,7 @@ function resolveAnswersAt(
         const key = `${answer.pid}:${answer.version}`;
         if (versions.has(key)) return;
         versions.add(key);
-        countSetSubmission(counts, answer.pid, answer.status ?? (answer.rawScore >= 100 ? STATUS.STATUS_ACCEPTED : STATUS.STATUS_WRONG_ANSWER));
+        countSetSubmission(counts, answer.pid, answer.status ?? (answer.rawScore >= effectiveJudgeMax(answer.judgeMaxScore, 100) ? STATUS.STATUS_ACCEPTED : STATUS.STATUS_WRONG_ANSWER));
     };
     for (const answer of byPid.values()) visit(answer);
     for (const operation of history) {
@@ -1516,14 +1518,14 @@ function scoreRoundsForSet(tdoc: Tdoc, options: SetScoreReadOptions) {
                     projection: SCOREBOARD_RECORD_PROJECTION,
                 }).toArray(),
                 answers.find({ domainId: prepared.viewRound.domainId, roundId: prepared.viewRound._id },
-                    { projection: { pid: 1, version: 1, acceptedAt: 1, rawScore: 1, status: 1, rid: 1 } }).toArray(),
+                    { projection: { pid: 1, version: 1, acceptedAt: 1, rawScore: 1, judgeMaxScore: 1, status: 1, rid: 1 } }).toArray(),
             ]);
             // The current answer suffices unless a previous version can affect the frozen score or the submission counts.
             const history = needsAnswerHistory(current, options.cutoff, prepared.verdictPids)
                 ? await operations.find({ domainId: prepared.viewRound.domainId, tid: prepared.viewRound.tid, roundId: prepared.viewRound._id,
                     participantKey: prepared.viewRound.participantKey, state: 'complete', ...(options.cutoff ? { acceptedAt: { $lte: options.cutoff } } : {}) },
                 { projection: { 'planned.changed.pid': 1, 'planned.changed.version': 1, 'planned.changed.acceptedAt': 1,
-                    'planned.changed.rawScore': 1, 'planned.changed.status': 1, 'planned.changed.rid': 1 } }).toArray()
+                    'planned.changed.rawScore': 1, 'planned.changed.judgeMaxScore': 1, 'planned.changed.status': 1, 'planned.changed.rid': 1 } }).toArray()
                 : [];
             publicRounds.push(projectScoredRound(tdoc, config, facts, prepared, records, current, history, options.cutoff, problemStats));
         }

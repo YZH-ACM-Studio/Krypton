@@ -78,10 +78,11 @@ describe('objective judge integration', () => {
             '2-2': 'B', // correct (25)
         });
         expect(result.score).to.equal(55);
+        expect(result.judgeMaxScore).to.equal(70);
         expect(result.status).to.equal(STATUS.STATUS_WRONG_ANSWER);
         expect(result.subtasks).to.deep.equal({
-            1: { score: 30, status: STATUS.STATUS_ACCEPTED },
-            2: { score: 25, status: STATUS.STATUS_WRONG_ANSWER },
+            1: { score: 30, maxScore: 30, status: STATUS.STATUS_ACCEPTED },
+            2: { score: 25, maxScore: 40, status: STATUS.STATUS_WRONG_ANSWER },
         });
     });
 
@@ -94,9 +95,10 @@ describe('objective judge integration', () => {
         };
         const { result } = await run(config, { '1-0': 'A', '1-1': 'B' });
         expect(result.score).to.equal(25);
+        expect(result.judgeMaxScore).to.equal(25);
         expect(result.status).to.equal(STATUS.STATUS_ACCEPTED);
         expect(result.subtasks).to.deep.equal({
-            1: { score: 25, status: STATUS.STATUS_ACCEPTED },
+            1: { score: 25, maxScore: 25, status: STATUS.STATUS_ACCEPTED },
         });
     });
 
@@ -110,16 +112,18 @@ describe('objective judge integration', () => {
         };
         const allCorrect = await run(config, { q1: 'A', q2: 'B', q3: 'C' });
         expect(allCorrect.result.score).to.equal(60);
+        expect(allCorrect.result.judgeMaxScore).to.equal(60);
         expect(allCorrect.result.status).to.equal(STATUS.STATUS_ACCEPTED);
         expect(allCorrect.result.subtasks).to.deep.equal({
-            0: { score: 60, status: STATUS.STATUS_ACCEPTED },
+            0: { score: 60, maxScore: 60, status: STATUS.STATUS_ACCEPTED },
         });
 
         const laterWrong = await run(config, { q1: 'A', q2: 'B', q3: 'A' });
         expect(laterWrong.result.score).to.equal(30);
+        expect(laterWrong.result.judgeMaxScore).to.equal(60);
         expect(laterWrong.result.status).to.equal(STATUS.STATUS_WRONG_ANSWER);
         expect(laterWrong.result.subtasks).to.deep.equal({
-            0: { score: 30, status: STATUS.STATUS_WRONG_ANSWER },
+            0: { score: 30, maxScore: 60, status: STATUS.STATUS_WRONG_ANSWER },
         });
     });
 
@@ -147,6 +151,29 @@ describe('objective judge integration', () => {
         }
 
         const protoCfg = { answers: { toString: ['A', 100, { kind: 'single' }] } };
-        expect(await runRaw(protoCfg, 'main: A\n')).to.deep.include({ status: STATUS.STATUS_WRONG_ANSWER, score: 0 });
+        expect(await runRaw(protoCfg, 'main: A\n')).to.deep.include({ status: STATUS.STATUS_WRONG_ANSWER, score: 0, judgeMaxScore: 100 });
+        expect(await runRaw(singleCfg, 'null')).to.deep.include({ status: STATUS.STATUS_WRONG_ANSWER, score: 0, judgeMaxScore: 100 });
+    });
+
+    it('computes judgeMaxScore and subtask maxScore for legacy object-map answer configs', async () => {
+        const legacyMapConfig = {
+            answers: {
+                '1-1': { A: 5, B: 15, C: 'invalid' as any },
+                '1-2': { A: 10, B: -5 },
+                '2-1': ['D', 20, { kind: 'single' }],
+            },
+        };
+        const { result } = await run(legacyMapConfig, { '1-1': 'A', '1-2': 'A', '2-1': 'D' });
+        expect(result.score).to.equal(35);
+        expect(result.judgeMaxScore).to.equal(45);
+        expect(result.subtasks).to.deep.equal({
+            1: { score: 15, maxScore: 25, status: STATUS.STATUS_ACCEPTED },
+            2: { score: 20, maxScore: 20, status: STATUS.STATUS_ACCEPTED },
+        });
+
+        const zeroConfig = { answers: { main: ['A', 0, { kind: 'single' }] } };
+        const zeroResult = (await run(zeroConfig, { main: 'A' })).result;
+        expect(zeroResult).to.deep.include({ status: STATUS.STATUS_ACCEPTED, score: 0 });
+        expect(zeroResult).to.not.have.property('judgeMaxScore');
     });
 });

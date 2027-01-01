@@ -453,4 +453,58 @@ describe('exam record feedback projection', () => {
     const answerEl = screen.getByText(/line1/);
     expect(answerEl.className).toContain('whitespace-pre-wrap');
   });
+
+  it('polls and consumes judgeMaxScore in Exam Mode without pdoc.config and clears it when hidden', async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({ rdoc: { status: 1, score: 20, judgeMaxScore: 20, judging: true }, examRecordStatusVisible: true })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ page: { data: { rdoc: {}, examRecordStatusVisible: false } } })));
+    const initial = makeExamBootstrap({ score: 0, judging: true }, true);
+    (initial.page.data as { pdoc?: Record<string, unknown> }).pdoc = { title: '无配置编程题' };
+    render(<BootstrapProvider bootstrap={initial}><RecordDetailPage /></BootstrapProvider>);
+
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    const scoreNode = screen.getByText('20');
+    expect(scoreNode.className).toContain('text-success-fg');
+    expect(screen.getByText('/ 20')).toBeVisible();
+    expect(screen.getByText('评测分')).toBeVisible();
+
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(screen.queryByText('20')).not.toBeInTheDocument();
+    expect(screen.queryByText('/ 20')).not.toBeInTheDocument();
+    expect(screen.queryByText('评测分')).not.toBeInTheDocument();
+    expect(screen.getByText('这场考试不显示对错')).toBeVisible();
+  });
+
+  it('labels contest record detail with 评测原始分 and colors per-case rows by case status rather than whole-problem full score', () => {
+    const initial = makeExamBootstrap({});
+    initial.page.data = {
+      tdoc: { docId: 'set-1' },
+      pdoc: { title: '编程题', config: { type: 'default', maxScore: 100 } },
+      rdoc: {
+        _id: RID,
+        pid: 1001,
+        uid: 7,
+        lang: 'cc.cc17',
+        status: 2,
+        score: 20,
+        judgeMaxScore: 20,
+        testCases: [
+          { id: 1, subtaskId: 1, status: 1, score: 10, time: 10, memory: 1024 },
+          { id: 2, subtaskId: 1, status: 2, score: 0, time: 12, memory: 1024 },
+        ],
+      },
+    };
+    render(<BootstrapProvider bootstrap={initial}><RecordDetailPage /></BootstrapProvider>);
+
+    expect(screen.getByText('评测原始分')).toBeVisible();
+    expect(screen.getByText('20').className).toContain('text-success-fg');
+    expect(screen.getByText('/ 20')).toBeVisible();
+    // Single accepted test case (10 pts out of 20) must be green, failed 0-point case must be red
+    const caseTable = document.querySelector('table');
+    if (!(caseTable instanceof HTMLTableElement)) throw new TypeError('missing cases table');
+    const caseRows = Array.from(caseTable.querySelectorAll('tbody tr'));
+    expect(caseRows).toHaveLength(2);
+    expect(caseRows[0]!.querySelectorAll('td')[2]?.querySelector('.text-success-fg')?.textContent).toBe('10');
+    expect(caseRows[1]!.querySelectorAll('td')[2]?.querySelector('.text-danger-fg')?.textContent).toBe('0');
+  });
 });

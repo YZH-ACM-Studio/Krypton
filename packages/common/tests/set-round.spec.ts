@@ -4,16 +4,21 @@ import { STATUS } from '../status';
 import {
     comparePaperScores,
     drawnPaperRange,
+    effectiveJudgeMax,
+    paperAward,
+    paperAwardForAttempt,
     paperMaximum,
     paperProblemMaximum,
     pointsForIssuedRound,
     scoreboardRoundMaximum,
     type SetPaperPoints,
+    type SetProblemPoints,
 } from '../set-points';
 import { createDraftConfig, parseSetConfig, type SetSettings } from '../set-config';
 import { drawSetPaperPids, setDrawCount, setDrawShortages, SetDrawShortageError, type SetDrawPool } from '../set-draw';
 import type { ProblemKind } from '../problem-kind';
 import {
+    codeScoreBreakdown,
     codeScoreForProblem,
     feedbackOpen,
     planHandIn,
@@ -26,6 +31,7 @@ import {
     roundTotal,
     selectRound,
     type CodeAttempt,
+    type OfficialAnswer,
     type StoredRound,
 } from '../set-round';
 
@@ -408,5 +414,264 @@ describe('formal rounds', () => {
         expect(feedbackOpen('after_deadline', false, afterT, T, T, false)).to.equal(false);
         expect(feedbackOpen('after_deadline', false, afterT, T, T, true)).to.equal(true);
         expect(feedbackOpen('after_deadline', false, new Date('2026-11-10T09:59:59.999Z'), null, T, true)).to.equal(false);
+    });
+});
+
+describe('judgeMaxScore snapshot scaling and mixed-denominator policies', () => {
+    it('effectiveJudgeMax and paperAwardForAttempt handle positive snapshots, fallbacks, zero and excluded entries', () => {
+        expect(effectiveJudgeMax(25, 100)).to.equal(25);
+        expect(effectiveJudgeMax(undefined, 100)).to.equal(100);
+        expect(effectiveJudgeMax(null, 100)).to.equal(100);
+        expect(effectiveJudgeMax(0, 100)).to.equal(100);
+        expect(effectiveJudgeMax(-10, 100)).to.equal(100);
+        expect(effectiveJudgeMax(Number.NaN, 100)).to.equal(100);
+        expect(effectiveJudgeMax(Number.POSITIVE_INFINITY, 100)).to.equal(100);
+
+        const entry: SetProblemPoints = { points: 25, rawMax: 100 };
+        expect(paperAwardForAttempt(entry, 25, 25)).to.equal(25);
+        expect(paperAwardForAttempt(entry, 25, undefined)).to.equal(6.25);
+        expect(paperAwardForAttempt(entry, 0, 0)).to.equal(0);
+        expect(paperAwardForAttempt(entry, 0, 25)).to.equal(0);
+        expect(paperAwardForAttempt(entry, -5, 25)).to.equal(0);
+        expect(paperAwardForAttempt({ points: 0, rawMax: 0 }, 0, undefined)).to.equal(0);
+        expect(paperAwardForAttempt({ ...entry, excluded: true }, 25, 25)).to.equal(0);
+        // Existing paperAward signature and behavior stay untouched.
+        expect(paperAward(entry, 25)).to.equal(6.25);
+    });
+
+    it('reproduces and eliminates the 20/25/25/30 stale rawMax=100 double-scaling incident', () => {
+        const stalePoints: SetPaperPoints = {
+            1: { points: 20, rawMax: 100 },
+            2: { points: 25, rawMax: 100 },
+            3: { points: 25, rawMax: 100 },
+            4: { points: 30, rawMax: 100 },
+        };
+        const fullAttempts: CodeAttempt[] = [
+            { pid: 1, acceptedAt: begin, score: 20, judgeMaxScore: 20, status: STATUS.STATUS_ACCEPTED, recordId: 'r1' },
+            { pid: 2, acceptedAt: begin, score: 25, judgeMaxScore: 25, status: STATUS.STATUS_ACCEPTED, recordId: 'r2' },
+            { pid: 3, acceptedAt: begin, score: 25, judgeMaxScore: 25, status: STATUS.STATUS_ACCEPTED, recordId: 'r3' },
+            { pid: 4, acceptedAt: begin, score: 30, judgeMaxScore: 30, status: STATUS.STATUS_ACCEPTED, recordId: 'r4' },
+        ];
+        const scored = roundTotal(settings(), [1, 2, 3, 4], [], fullAttempts, new Map(), new Set([1, 2, 3, 4]), begin, stalePoints);
+        expect(scored.problems.map((p) => p.score)).to.deep.equal([20, 25, 25, 30]);
+        expect(scored.total).to.equal(100);
+
+        // Partial credit scales accurately against each record's own judgeMaxScore.
+        const partialAttempts: CodeAttempt[] = [
+            { pid: 1, acceptedAt: begin, score: 10, judgeMaxScore: 20, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'p1' },
+            { pid: 2, acceptedAt: begin, score: 12.5, judgeMaxScore: 25, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'p2' },
+            { pid: 3, acceptedAt: begin, score: 5, judgeMaxScore: 25, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'p3' },
+            { pid: 4, acceptedAt: begin, score: 15, judgeMaxScore: 30, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'p4' },
+        ];
+        const partial = roundTotal(settings(), [1, 2, 3, 4], [], partialAttempts, new Map(), new Set([1, 2, 3, 4]), begin, stalePoints);
+        expect(partial.problems.map((p) => p.score)).to.deep.equal([10, 12.5, 5, 15]);
+        expect(partial.total).to.equal(42.5);
+
+        // OfficialAnswer with judgeMaxScore is also immune to stale rawMax=100.
+        const answers: Pick<OfficialAnswer, 'pid' | 'rawScore' | 'judgeMaxScore' | 'acceptedAt'>[] = [
+            { pid: 1, rawScore: 20, judgeMaxScore: 20, acceptedAt: begin },
+            { pid: 2, rawScore: 10, judgeMaxScore: 25, acceptedAt: begin },
+        ];
+        const objScored = roundTotal(settings(), [1, 2], answers, [], new Map(), new Set(), begin, stalePoints);
+        expect(objScored.problems.map((p) => [p.score, p.status])).to.deep.equal([
+            [20, STATUS.STATUS_ACCEPTED],
+            [10, STATUS.STATUS_WRONG_ANSWER],
+        ]);
+        expect(objScored.total).to.equal(30);
+    });
+
+    it('falls back 100% to entry.rawMax for legacy records without judgeMaxScore', () => {
+        const points: SetPaperPoints = {
+            1: { points: 20, rawMax: 100 },
+            2: { points: 25, rawMax: 25 },
+            3: { points: 30, rawMax: 100 },
+        };
+        const legacyAttempts: CodeAttempt[] = [
+            { pid: 1, acceptedAt: begin, score: 80, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'l1' },
+            { pid: 2, acceptedAt: begin, score: 20, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'l2' },
+        ];
+        const legacyAnswers = [{ pid: 3, rawScore: 50, acceptedAt: begin }];
+        const scored = roundTotal(settings(), [1, 2, 3], legacyAnswers, legacyAttempts, new Map(), new Set([1, 2]), begin, points);
+        expect(scored.problems.map((p) => p.score)).to.deep.equal([16, 20, 15]);
+        expect(scored.total).to.equal(51);
+    });
+
+    it('selects and converts mixed-denominator attempts accurately under highest and last policies', () => {
+        const entry: SetProblemPoints = { points: 25, rawMax: 100 };
+        const t1 = new Date(+begin + 60_000);
+        const t2 = new Date(+begin + 120_000);
+        const tLate = new Date(+begin + 7_200_000);
+
+        const a80of100: CodeAttempt = { pid: 1, acceptedAt: t1, score: 80, judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'a' };
+        const b25of25: CodeAttempt = { pid: 1, acceptedAt: t2, score: 25, judgeMaxScore: 25, status: STATUS.STATUS_ACCEPTED, recordId: 'b' };
+        const b20of25: CodeAttempt = { pid: 1, acceptedAt: t2, score: 20, judgeMaxScore: 25, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'b-tie' };
+
+        // highest: 25/25 (100% -> 25) beats 80/100 (80% -> 20) despite raw 80 > 25.
+        const highest = settings({ codePolicy: 'highest' });
+        expect(codeScoreForProblem(highest, [a80of100, b25of25], entry)).to.include({ recordId: 'b', score: 25, status: STATUS.STATUS_ACCEPTED });
+        expect(codeScoreForProblem(highest, [b25of25, a80of100], entry)).to.include({ recordId: 'b', score: 25, status: STATUS.STATUS_ACCEPTED });
+        // Exact tie across denominators (80/100 === 20/25 === 0.8) preserves the earlier attempt.
+        expect(codeScoreForProblem(highest, [a80of100, b20of25], entry)).to.include({ recordId: 'a', score: 20 });
+
+        // highest with late penalty: on-time 80/100 (0.8 -> 20) beats late 25/25 * 0.5 (0.5 -> 12.5).
+        const lateHighest = settings({
+            codePolicy: 'highest',
+            late: { enabled: true, onTimeAt: new Date(+begin + 3_600_000), rules: { 0: 0.5 } },
+        });
+        expect(codeScoreForProblem(lateHighest, [a80of100, { ...b25of25, acceptedAt: tLate }], entry))
+            .to.include({ recordId: 'a', score: 20 });
+
+        // last: picks chronologically last attempt and converts using its own denominator.
+        const last = settings({ codePolicy: 'last' });
+        expect(codeScoreForProblem(last, [a80of100, b25of25], entry)).to.include({ recordId: 'b', score: 25 });
+        expect(codeScoreForProblem(last, [{ ...b25of25, acceptedAt: t1 }, { ...a80of100, acceptedAt: t2 }], entry))
+            .to.include({ recordId: 'a', score: 20 });
+        // breakdown exposes per-attempt paper scores under pointEntry.
+        const breakdown = codeScoreBreakdown(highest, [a80of100, b25of25], undefined, entry);
+        expect(breakdown.scores.get('a')).to.equal(20);
+        expect(breakdown.scores.get('b')).to.equal(25);
+    });
+
+    it('preserves 100-scale Math.round retry_decay and uses continuous ratio for non-100 and mixed denominators', () => {
+        const retry = settings({ codePolicy: 'retry_decay' });
+        const t1 = new Date(+begin + 60_000);
+        const t2 = new Date(+begin + 120_000);
+        const t3 = new Date(+begin + 180_000);
+
+        // Single-denominator 100 (legacy absent judgeMaxScore & rawMax=100): Math.round(0.95 * 70) = 67 -> 67/100 * 20 = 13.4.
+        const legacy100Entry: SetProblemPoints = { points: 20, rawMax: 100 };
+        const legacy100Attempts: CodeAttempt[] = [
+            { pid: 1, acceptedAt: t1, score: 50, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'r1' },
+            { pid: 1, acceptedAt: t2, score: 70, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'r2' },
+        ];
+        expect(codeScoreForProblem(retry, legacy100Attempts, legacy100Entry)).to.include({ recordId: 'r2', score: 13.4 });
+        expect(codeScoreBreakdown(retry, legacy100Attempts, undefined, legacy100Entry).scores.get('r2')).to.equal(13.4);
+
+        // Non-100 scale (25-point problem): try 2 AC gives 0.95 * (25/25) * 25 = 23.75 (not distorted Math.round(23.75)=24).
+        const entry25: SetProblemPoints = { points: 25, rawMax: 25 };
+        const non100Attempts: CodeAttempt[] = [
+            { pid: 1, acceptedAt: t1, score: 0, judgeMaxScore: 25, status: STATUS.STATUS_COMPILE_ERROR, recordId: 'ce' },
+            { pid: 1, acceptedAt: t2, score: 10, judgeMaxScore: 25, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'w1' },
+            { pid: 1, acceptedAt: t3, score: 25, judgeMaxScore: 25, status: STATUS.STATUS_ACCEPTED, recordId: 'a2' },
+        ];
+        expect(codeScoreForProblem(retry, non100Attempts, entry25)).to.include({ recordId: 'a2', score: 23.75 });
+        const non100Breakdown = codeScoreBreakdown(retry, non100Attempts, undefined, entry25);
+        expect(non100Breakdown.scores.get('ce')).to.equal(0);
+        expect(non100Breakdown.scores.get('w1')).to.equal(10);
+        expect(non100Breakdown.scores.get('a2')).to.equal(23.75);
+
+        // Mixed denominators (80/100 on try 1 -> 20, then 25/25 on try 2 -> 0.95 * 25 = 23.75).
+        const mixedAttempts: CodeAttempt[] = [
+            { pid: 1, acceptedAt: t1, score: 80, judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'm1' },
+            { pid: 1, acceptedAt: t2, score: 25, judgeMaxScore: 25, status: STATUS.STATUS_ACCEPTED, recordId: 'm2' },
+        ];
+        expect(codeScoreForProblem(retry, mixedAttempts, { points: 25, rawMax: 100 })).to.include({ recordId: 'm2', score: 23.75 });
+
+        // Mixed denominators with late coefficient: try 1 100/100 on-time (25) beats try 2 25/25 late 0.5x (0.95 * 0.5 * 25 = 11.88).
+        const lateRetry = settings({
+            codePolicy: 'retry_decay',
+            late: { enabled: true, onTimeAt: new Date(+begin + 3_600_000), rules: { 0: 0.5 } },
+        });
+        const lateMixed: CodeAttempt[] = [
+            { pid: 1, acceptedAt: t1, score: 80, judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'lm1' },
+            { pid: 1, acceptedAt: new Date(+begin + 7_200_000), score: 25, judgeMaxScore: 25, status: STATUS.STATUS_ACCEPTED, recordId: 'lm2' },
+        ];
+        const lateMixedBreakdown = codeScoreBreakdown(lateRetry, lateMixed, undefined, entry25);
+        expect(lateMixedBreakdown.scores.get('lm1')).to.equal(20);
+        expect(lateMixedBreakdown.scores.get('lm2')).to.equal(11.88);
+        expect(codeScoreForProblem(lateRetry, lateMixed, entry25)).to.include({ recordId: 'lm1', score: 20 });
+    });
+
+    it('handles single-denom precision, mixed-denom proportional scaling, overflow clamping, and lateness in subtask_best', () => {
+        const subBest = settings({ codePolicy: 'subtask_best' });
+        const t1 = new Date(+begin + 60_000);
+        const t2 = new Date(+begin + 120_000);
+        const t3 = new Date(+begin + 180_000);
+        const entry25Stale: SetProblemPoints = { points: 25, rawMax: 100 };
+
+        // 1. Single-denominator (all judged attempts have judgeMaxScore=25 even with stale rawMax=100 and an earlier CE without subtasks).
+        const singleDenomAttempts: CodeAttempt[] = [
+            { pid: 1, acceptedAt: begin, score: 0, status: STATUS.STATUS_COMPILE_ERROR, recordId: 'ce' },
+            {
+                pid: 1, acceptedAt: t1, score: 10, judgeMaxScore: 25, status: STATUS.STATUS_WRONG_ANSWER, recordId: 's1',
+                subtasks: { 1: { score: 10, maxScore: 10, status: STATUS.STATUS_ACCEPTED }, 2: { score: 0, maxScore: 15, status: STATUS.STATUS_WRONG_ANSWER } },
+            },
+            {
+                pid: 1, acceptedAt: t2, score: 15, judgeMaxScore: 25, status: STATUS.STATUS_WRONG_ANSWER, recordId: 's2',
+                subtasks: { 1: { score: 0, maxScore: 10, status: STATUS.STATUS_WRONG_ANSWER }, 2: { score: 15, maxScore: 15, status: STATUS.STATUS_ACCEPTED } },
+            },
+        ];
+        expect(codeScoreForProblem(subBest, singleDenomAttempts, entry25Stale)).to.include({ score: 25, status: STATUS.STATUS_ACCEPTED });
+
+        // Single-denom decimal precision: sums raw subtask scores before dividing once (no 0.01 rounding loss).
+        const decimalAttempts: CodeAttempt[] = [
+            {
+                pid: 1, acceptedAt: t1, score: 33.3333333333333, judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'd1',
+                subtasks: { 1: { score: 33.3333333333333, status: STATUS.STATUS_ACCEPTED } },
+            },
+            {
+                pid: 1, acceptedAt: t2, score: 33.3333333333333, judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'd2',
+                subtasks: { 2: { score: 33.3333333333333, status: STATUS.STATUS_ACCEPTED } },
+            },
+            {
+                pid: 1, acceptedAt: t3, score: 33.3333333333334, judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'd3',
+                subtasks: { 3: { score: 33.3333333333334, status: STATUS.STATUS_ACCEPTED } },
+            },
+        ];
+        expect(codeScoreForProblem(subBest, decimalAttempts, { points: 25, rawMax: 100 })?.score).to.equal(25);
+
+        // 2. Mixed denominators (100 -> 25 proportional rescale): 40/100 + 15/25 = 1.0 -> 25 full score.
+        const proportionalMixed: CodeAttempt[] = [
+            {
+                pid: 1, acceptedAt: t1, score: 40, judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'm1',
+                subtasks: { 1: { score: 40, maxScore: 40, status: STATUS.STATUS_ACCEPTED }, 2: { score: 0, maxScore: 60, status: STATUS.STATUS_WRONG_ANSWER } },
+            },
+            {
+                pid: 1, acceptedAt: t2, score: 15, judgeMaxScore: 25, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'm2',
+                subtasks: { 1: { score: 0, maxScore: 10, status: STATUS.STATUS_WRONG_ANSWER }, 2: { score: 15, maxScore: 15, status: STATUS.STATUS_ACCEPTED } },
+            },
+        ];
+        expect(codeScoreForProblem(subBest, proportionalMixed, entry25Stale)).to.include({ score: 25, status: STATUS.STATUS_ACCEPTED });
+        const mixedBreakdown = codeScoreBreakdown(subBest, proportionalMixed, undefined, entry25Stale);
+        expect(mixedBreakdown.subtasks.get('1')).to.include({ recordId: 'm1', score: 10 });
+        expect(mixedBreakdown.subtasks.get('2')).to.include({ recordId: 'm2', score: 15 });
+
+        // 3. Mixed denominators with redistributed subtask weights causing totalShare > 1 -> clamped to 1.0 (25, never 30).
+        const overflowMixed: CodeAttempt[] = [
+            {
+                pid: 1, acceptedAt: t1, score: 60, judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'o1',
+                subtasks: { 1: { score: 60, maxScore: 60, status: STATUS.STATUS_ACCEPTED }, 2: { score: 0, maxScore: 40, status: STATUS.STATUS_WRONG_ANSWER } },
+            },
+            {
+                pid: 1, acceptedAt: t2, score: 15, judgeMaxScore: 25, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'o2',
+                subtasks: { 1: { score: 0, maxScore: 10, status: STATUS.STATUS_WRONG_ANSWER }, 2: { score: 15, maxScore: 15, status: STATUS.STATUS_ACCEPTED } },
+            },
+        ];
+        expect(codeScoreForProblem(subBest, overflowMixed, entry25Stale)).to.include({ score: 25, status: STATUS.STATUS_ACCEPTED });
+
+        // 4. Mixed denominators with independent late coefficient: on-time 40/100 (0.4) + late 15/25*0.5 (0.3) = 0.7 -> 17.5.
+        // Also subtask 1 tie (on-time 40/100 vs on-time 10/25) keeps earlier winner.
+        const lateSubBest = settings({
+            codePolicy: 'subtask_best',
+            late: { enabled: true, onTimeAt: new Date(+begin + 3_600_000), rules: { 0: 0.5 } },
+        });
+        const lateMixedAttempts: CodeAttempt[] = [
+            {
+                pid: 1, acceptedAt: t1, score: 40, judgeMaxScore: 100, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'lt1',
+                subtasks: { 1: { score: 40, status: STATUS.STATUS_ACCEPTED }, 2: { score: 0, status: STATUS.STATUS_WRONG_ANSWER } },
+            },
+            {
+                pid: 1, acceptedAt: t2, score: 10, judgeMaxScore: 25, status: STATUS.STATUS_WRONG_ANSWER, recordId: 'lt2',
+                subtasks: { 1: { score: 10, status: STATUS.STATUS_ACCEPTED }, 2: { score: 0, status: STATUS.STATUS_WRONG_ANSWER } },
+            },
+            {
+                pid: 1, acceptedAt: new Date(+begin + 7_200_000), score: 25, judgeMaxScore: 25, status: STATUS.STATUS_ACCEPTED, recordId: 'lt3',
+                subtasks: { 1: { score: 10, status: STATUS.STATUS_ACCEPTED }, 2: { score: 15, status: STATUS.STATUS_ACCEPTED } },
+            },
+        ];
+        expect(codeScoreForProblem(lateSubBest, lateMixedAttempts, entry25Stale)).to.include({ score: 17.5, status: STATUS.STATUS_ACCEPTED });
+        const lateBreakdown = codeScoreBreakdown(lateSubBest, lateMixedAttempts, undefined, entry25Stale);
+        expect(lateBreakdown.subtasks.get('1')?.recordId).to.equal('lt1');
+        expect(lateBreakdown.subtasks.get('2')?.recordId).to.equal('lt3');
     });
 });

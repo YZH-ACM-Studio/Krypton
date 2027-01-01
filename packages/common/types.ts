@@ -236,6 +236,7 @@ export interface JudgeMeta {
 
 export interface RecordJudgeInfo {
     score: number;
+    judgeMaxScore?: number;
     memory: number;
     time: number;
     judgeTexts: (string | JudgeMessage)[];
@@ -283,6 +284,7 @@ export interface RecordPayload extends RecordJudgeInfo {
         before: {
             status: number;
             score: number;
+            judgeMaxScore?: number;
             time: number;
             memory: number;
             judgeAt: Date;
@@ -324,6 +326,7 @@ export interface JudgeMessage {
 export interface SubtaskResult {
     type: SubtaskType;
     score: number;
+    maxScore?: number;
     status: number;
 }
 
@@ -338,6 +341,7 @@ export interface JudgeResultBody {
     cases?: TestCase[];
     status?: number;
     score?: number;
+    judgeMaxScore?: number;
     /** in miliseconds */
     time?: number;
     /** in kilobytes */

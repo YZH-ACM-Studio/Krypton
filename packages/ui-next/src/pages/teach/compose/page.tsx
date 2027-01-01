@@ -43,7 +43,6 @@ import {
 import type { TeachBankItem, TeachComposePayload } from '@/pages/teach/model';
 import {
   defaultScoreFor,
-  isCodeScaleKind,
   paperChangeCount,
   paperFromPayload,
   paperIsScored,
@@ -497,12 +496,7 @@ function LegacyComposeWorkspace({
       if (existingIds.has(ref.docId)) continue;
       existingIds.add(ref.docId);
       const baseItem = bankToPaper(ref);
-      const candidateRaw = baseItem.currentRawMax ?? baseItem.rawMax;
-      const score = scored
-        ? isCodeScaleKind(baseItem.kind) && typeof candidateRaw === 'number' && validPaperPoints(candidateRaw)
-          ? candidateRaw
-          : defaultScoreFor(currentPaper, baseItem.kind)
-        : null;
+      const score = scored ? defaultScoreFor(currentPaper, baseItem.kind) : null;
       nextAdded.push({ ...baseItem, score });
     }
     if (nextAdded.length === 0) {
@@ -1131,6 +1125,7 @@ function LegacyComposeWorkspace({
         if (!item.syncRawMax) return item;
         const nextItem: PaperItem = { ...item, rawMax: item.currentRawMax ?? item.rawMax };
         delete nextItem.syncRawMax;
+        delete nextItem.legacyRawMaxDrift;
         return nextItem;
       });
       let savedPaper = snapshot;

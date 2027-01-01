@@ -64,9 +64,12 @@ export function legacyJournalOrder(journal?: readonly { rid: ObjectId }[], repea
 }
 
 export function legacyCodeScoreBreakdown(
-    settings: Parameters<typeof codeScoreBreakdown>[0], attempts: readonly CodeAttempt[], journal?: readonly { rid: ObjectId }[],
+    settings: Parameters<typeof codeScoreBreakdown>[0],
+    attempts: readonly CodeAttempt[],
+    journal?: readonly { rid: ObjectId }[],
+    pointEntry?: Parameters<typeof codeScoreBreakdown>[3],
 ) {
-    return codeScoreBreakdown(settings, attempts, journal ? legacyJournalOrder(journal, 'first') : undefined);
+    return codeScoreBreakdown(settings, attempts, journal ? legacyJournalOrder(journal, 'first') : undefined, pointEntry);
 }
 
 /** Judge completion controls eligibility; the accepted submission controls ordering and lateness. */
@@ -81,7 +84,10 @@ export function judgedSetAttempts(rows: readonly unknown[]): CodeAttempt[] {
         if (typeof row.pid !== 'number' || !Number.isSafeInteger(row.pid) || row.pid <= 0) throw new TypeError('set_record_pid_invalid');
         const acceptedAt = setRecordAcceptedAt(row._id, row.setAcceptedAt);
         if (typeof row.score !== 'number' || !Number.isFinite(row.score)) throw new TypeError('set_record_score_invalid');
-        const subtasks: Record<string, { score: number; status: number }> = {};
+        const judgeMaxScore = typeof row.judgeMaxScore === 'number' && Number.isFinite(row.judgeMaxScore) && row.judgeMaxScore > 0
+            ? row.judgeMaxScore
+            : undefined;
+        const subtasks: Record<string, { score: number; maxScore?: number; status: number }> = {};
         if (row.subtasks != null) {
             if (!isRecord(row.subtasks)) throw new TypeError('set_record_subtasks_invalid');
             for (const [key, subtask] of Object.entries(row.subtasks)) {
@@ -89,11 +95,17 @@ export function judgedSetAttempts(rows: readonly unknown[]): CodeAttempt[] {
                     || typeof subtask.status !== 'number' || !Number.isInteger(subtask.status)) {
                     throw new TypeError('set_record_subtasks_invalid');
                 }
-                subtasks[key] = { score: subtask.score, status: subtask.status };
+                const entry: { score: number; maxScore?: number; status: number } = { score: subtask.score, status: subtask.status };
+                if (typeof subtask.maxScore === 'number' && Number.isFinite(subtask.maxScore) && subtask.maxScore >= 0) {
+                    entry.maxScore = subtask.maxScore;
+                }
+                subtasks[key] = entry;
             }
         }
         const attempt: CodeAttempt = {
-            pid: row.pid, acceptedAt, score: row.score, status: row.status,
+            pid: row.pid, acceptedAt, score: row.score,
+            ...(judgeMaxScore !== undefined ? { judgeMaxScore } : {}),
+            status: row.status,
             recordId: row._id.toHexString(), ...(row.subtasks == null ? {} : { subtasks }),
         };
         const order = row.setLegacyAcmOrder;
@@ -118,7 +130,7 @@ export function hasPendingSetAttempts(rows: readonly unknown[], answers: readonl
 }
 
 /** The grading Record survives interruptions between its CAS and the answer projection. */
-export function answersWithManualGrades<T extends Pick<OfficialAnswer, 'pid' | 'version' | 'rid' | 'rawScore' | 'status'>>(
+export function answersWithManualGrades<T extends Pick<OfficialAnswer, 'pid' | 'version' | 'rid' | 'rawScore' | 'judgeMaxScore' | 'status'>>(
     saved: readonly T[], records: readonly unknown[],
 ): T[] {
     const byRid = new Map<string, Record<string, unknown>>();
@@ -131,6 +143,9 @@ export function answersWithManualGrades<T extends Pick<OfficialAnswer, 'pid' | '
         if (pending.has(row.status)) return answer;
         if (!date(row.judgeAt) || typeof row.score !== 'number' || !Number.isFinite(row.score)
             || row.score < 0 || (row.manualGrade != null && row.score > 100)) throw new TypeError('set_answer_grade_invalid');
-        return { ...answer, rawScore: row.score, status: row.status };
+        const judgeMaxScore = typeof row.judgeMaxScore === 'number' && Number.isFinite(row.judgeMaxScore) && row.judgeMaxScore > 0
+            ? row.judgeMaxScore
+            : undefined;
+        return { ...answer, rawScore: row.score, status: row.status, ...(judgeMaxScore !== undefined ? { judgeMaxScore } : {}) };
     });
 }

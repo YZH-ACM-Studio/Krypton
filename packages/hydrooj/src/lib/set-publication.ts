@@ -150,7 +150,11 @@ export function sanitizeCopiedSetDraw(config: SetConfig, pids: readonly number[]
     return { ...config, settings: { ...config.settings, draw: { ...draw, pools } } };
 }
 
-export function sanitizeCopiedSetPoints(sourceSetPoints: unknown, pids: readonly number[]): SetPaperPoints | undefined {
+export function sanitizeCopiedSetPoints(
+    sourceSetPoints: unknown,
+    pids: readonly number[],
+    liveRawMaxByPid?: ReadonlyMap<number, number>,
+): SetPaperPoints | undefined {
     if (!isRecord(sourceSetPoints) || pids.length === 0) return undefined;
     const entries: Array<[number, SetProblemPoints]> = [];
     for (const pid of pids) {
@@ -159,15 +163,63 @@ export function sanitizeCopiedSetPoints(sourceSetPoints: unknown, pids: readonly
         if (typeof raw.points !== 'number' || !Number.isFinite(raw.points) || raw.points < 0) continue;
         if (typeof raw.rawMax !== 'number' || !Number.isFinite(raw.rawMax) || raw.rawMax < 0) continue;
         if (raw.rawMax === 0 && raw.points !== 0) continue;
+        const liveRawMax = liveRawMaxByPid?.get(pid);
+        const rawMax = liveRawMax !== undefined
+            && Number.isFinite(liveRawMax)
+            && liveRawMax >= 0
+            && (liveRawMax !== 0 || raw.points === 0)
+            ? liveRawMax
+            : raw.rawMax;
         entries.push([
             pid,
             {
                 points: raw.points,
-                rawMax: raw.rawMax,
+                rawMax,
                 ...(raw.fromLegacyWeight === true ? { fromLegacyWeight: true as const } : {}),
             },
         ]);
     }
     if (entries.length === 0 || entries.length !== pids.length) return undefined;
     return Object.fromEntries(entries);
+}
+
+/** Refresh stale `rawMax` on an unstarted/draft set without touching point values or excluded entries. */
+export function refreshSetPointsRawMax(
+    setPoints: SetPaperPoints | undefined,
+    liveRawMaxByPid: ReadonlyMap<number, number>,
+): SetPaperPoints | undefined {
+    if (!setPoints || !liveRawMaxByPid.size) return undefined;
+    let changed = false;
+    const next: SetPaperPoints = { ...setPoints };
+    for (const [pidKey, entry] of Object.entries(setPoints)) {
+        const pid = Number(pidKey);
+        if (!Number.isSafeInteger(pid) || entry.excluded) continue;
+        const liveRawMax = liveRawMaxByPid.get(pid);
+        if (liveRawMax === undefined || !Number.isFinite(liveRawMax) || liveRawMax < 0) continue;
+        if (liveRawMax === 0 && entry.points !== 0) continue;
+        if (entry.rawMax === liveRawMax) continue;
+        next[pid] = {
+            points: entry.points,
+            rawMax: liveRawMax,
+            ...(entry.fromLegacyWeight ? { fromLegacyWeight: true as const } : {}),
+        };
+        changed = true;
+    }
+    return changed ? next : undefined;
+}
+
+export function liveRawMaxFromPublishFacts(
+    doc: { pids: readonly number[]; setPoints?: SetPaperPoints },
+    publishFacts: { problems?: readonly unknown[] },
+): Map<number, number> {
+    const out = new Map<number, number>();
+    if (!publishFacts.problems?.length) return out;
+    const activePids = doc.pids.filter((pid) => !doc.setPoints?.[pid]?.excluded);
+    for (let i = 0; i < activePids.length && i < publishFacts.problems.length; i++) {
+        const item = publishFacts.problems[i];
+        if (isRecord(item) && typeof item.rawMax === 'number' && Number.isFinite(item.rawMax) && item.rawMax >= 0) {
+            out.set(activePids[i], item.rawMax);
+        }
+    }
+    return out;
 }

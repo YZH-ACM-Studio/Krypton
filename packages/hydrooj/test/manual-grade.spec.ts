@@ -263,6 +263,7 @@ describe('single-problem manual grading', () => {
         const updated = await gradeLatestManualRecord(input());
         expect(updated.manualPending).to.equal(undefined);
         expect(updated.manualGrade).to.include({ score: 80, maxScore: 100, revision: 1, gradedBy: 1 });
+        expect(updated.judgeMaxScore).to.equal(100);
         expect(updated.status).to.equal(12);
         expect(oplogs[0]).to.include({ reason: 'initial-grade', oldRevision: 0, newRevision: 1 });
         expect(projections).to.have.length(1);

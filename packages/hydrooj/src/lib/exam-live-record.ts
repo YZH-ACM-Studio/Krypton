@@ -34,7 +34,7 @@ function examStillRunning(tdoc: ExamClock, options?: ProjectLiveExamRecordOption
  * Whole-paper hiding applies to objective kinds only.
  * Function and programming records keep status, score, and test points while the exam is open.
  */
-export function projectLiveExamRecord<T extends { status?: number; score?: number }>(
+export function projectLiveExamRecord<T extends { status?: number; score?: number; judgeMaxScore?: number }>(
     tdoc: ExamClock,
     rdoc: T,
     kind: ProblemKind | null,

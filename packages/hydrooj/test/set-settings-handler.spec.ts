@@ -874,4 +874,21 @@ describe('POST.1 post-exam buffer, tri-state preservation, and formal late reten
         }).post('system', 'exam', String(id));
         expect(writes).to.have.length(1);
     });
+
+    it('refreshes stale setPoints rawMax from live publish facts when publishing an unstarted draft', async () => {
+        rounds = 0;
+        current.pids = [1];
+        current.setConfig = {
+            ...current.setConfig,
+            publication: 'published',
+        };
+        current.setPoints = { 1: { rawMax: 20, points: 20 } };
+        const { settings, revision } = current.setConfig;
+        await handler({
+            settings,
+            expectedRevision: revision,
+        }).post('system', 'exam', String(id));
+        expect(writes).to.have.length(1);
+        expect(writes[0].setPoints).to.deep.equal({ 1: { rawMax: 100, points: 20 } });
+    });
 });

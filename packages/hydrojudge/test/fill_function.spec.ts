@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { before, describe, it } from 'node:test';
-import { STATUS, templateSourceHash } from '@hydrooj/common';
+import { STATUS, SubtaskType, templateSourceHash } from '@hydrooj/common';
 
 const defaultPath = require.resolve('../src/judge/default.ts');
 const runPath = require.resolve('../src/judge/run.ts');
@@ -108,10 +108,16 @@ describe('fill-function judge integration', () => {
 
     it('fails fast before compilation when the language does not match', async () => {
         delegated = null;
-        const { ctx, ended } = context({ lang: 'py.py3' });
+        const { ctx, ended } = context({
+            lang: 'py.py3',
+            config: {
+                ...context().ctx.config,
+                subtasks: [{ id: 1, score: 25, type: 'sum', cases: [] }],
+            },
+        });
         await judge(ctx);
         expect(delegated).to.equal(null);
-        expect(ended[0]).to.deep.include({ status: STATUS.STATUS_FORMAT_ERROR, score: 0 });
+        expect(ended[0]).to.deep.include({ status: STATUS.STATUS_FORMAT_ERROR, score: 0, judgeMaxScore: 25 });
         expect(ended[0].message).to.include('language mismatch');
     });
 
@@ -123,6 +129,15 @@ describe('fill-function judge integration', () => {
         expect(ended[0]).to.deep.include({ status: STATUS.STATUS_FORMAT_ERROR, score: 0 });
         expect(ended[0].message).to.include('keys do not match');
     });
+
+    it('omits judgeMaxScore when config validation fails', async () => {
+        delegated = null;
+        const { ctx, ended } = context({ config: { type: 'program_fill', mode: 'text', template: null } });
+        await judge(ctx);
+        expect(delegated).to.equal(null);
+        expect(ended[0]).to.deep.include({ status: STATUS.STATUS_FORMAT_ERROR, score: 0 });
+        expect(ended[0]).to.not.have.property('judgeMaxScore');
+    });
 });
 
 describe('program-fill text judge integration', () => {
@@ -130,6 +145,7 @@ describe('program-fill text judge integration', () => {
 
     it('grades three regions independently with exact fractional scores and outer-whitespace normalization', async () => {
         delegated = null;
+        const expectedRegionMax = 100 / 3;
         const full = textContext({
             [ids[0]]: '  total += value;  ',
             [ids[1]]: 'total *= 2;',
@@ -137,7 +153,13 @@ describe('program-fill text judge integration', () => {
         });
         await judge(full.ctx);
         expect(delegated).to.equal(null);
-        expect(full.ended[0]).to.deep.include({ status: STATUS.STATUS_ACCEPTED, score: 100 });
+        expect(full.ended[0]).to.deep.include({ status: STATUS.STATUS_ACCEPTED, score: 100, judgeMaxScore: 100 });
+        expect(full.ended[0].subtasks).to.deep.equal({
+            1: { type: SubtaskType.sum, score: expectedRegionMax, maxScore: expectedRegionMax, status: STATUS.STATUS_ACCEPTED },
+            2: { type: SubtaskType.sum, score: expectedRegionMax, maxScore: expectedRegionMax, status: STATUS.STATUS_ACCEPTED },
+            3: { type: SubtaskType.sum, score: expectedRegionMax, maxScore: expectedRegionMax, status: STATUS.STATUS_ACCEPTED },
+        });
+        expect(full.ended[0].subtasks[1].score).to.equal(full.ended[0].subtasks[1].maxScore);
 
         const partial = textContext({
             [ids[0]]: 'total += value;',
@@ -145,7 +167,13 @@ describe('program-fill text judge integration', () => {
             [ids[2]]: 'std::cout << total;',
         });
         await judge(partial.ctx);
-        expect(partial.ended[0]).to.deep.include({ status: STATUS.STATUS_WRONG_ANSWER, score: 200 / 3 });
+        expect(partial.ended[0]).to.deep.include({ status: STATUS.STATUS_WRONG_ANSWER, score: 200 / 3, judgeMaxScore: 100 });
+        expect(partial.ended[0].subtasks[2]).to.deep.equal({
+            type: SubtaskType.sum,
+            score: 0,
+            maxScore: expectedRegionMax,
+            status: STATUS.STATUS_WRONG_ANSWER,
+        });
         expect(partial.events.filter((event) => event.case).map((event) => event.case.status)).to.deep.equal([
             STATUS.STATUS_ACCEPTED,
             STATUS.STATUS_WRONG_ANSWER,
@@ -158,7 +186,7 @@ describe('program-fill text judge integration', () => {
             [ids[2]]: 'std::cout << 0;',
         });
         await judge(none.ctx);
-        expect(none.ended[0]).to.deep.include({ status: STATUS.STATUS_WRONG_ANSWER, score: 0 });
+        expect(none.ended[0]).to.deep.include({ status: STATUS.STATUS_WRONG_ANSWER, score: 0, judgeMaxScore: 100 });
     });
 
     it('rejects missing, extra, and multi-line answers before grading', async () => {
@@ -171,7 +199,7 @@ describe('program-fill text judge integration', () => {
             const current = textContext(answers);
             await judge(current.ctx);
             expect(delegated).to.equal(null);
-            expect(current.ended[0]).to.deep.include({ status: STATUS.STATUS_FORMAT_ERROR, score: 0 });
+            expect(current.ended[0]).to.deep.include({ status: STATUS.STATUS_FORMAT_ERROR, score: 0, judgeMaxScore: 100 });
         }
     });
 });

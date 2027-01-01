@@ -173,7 +173,7 @@ export interface WorkspaceStructuredBenchProps {
   primaryAction: ReactNode;
   onSubmit?: () => void;
   statusExtra?: ReactNode;
-  result?: { status: number; score?: number };
+  result?: { status: number };
   recordsVisible?: boolean;
   recordsCount?: number;
   onToggleRecords?: () => void;
@@ -545,7 +545,7 @@ export function WorkspaceStructuredBench({
             <Kbd>Tab</Kbd> / <Kbd>Shift+Tab</Kbd> 切空
           </span>
         ) : null}
-        {result ? <Verdict status={result.status} score={result.score} compact /> : null}
+        {result ? <Verdict status={result.status} compact /> : null}
         {statusExtra}
       </div>
       {pretestOptions ? <IdePretestPanel pretest={pretest} /> : null}

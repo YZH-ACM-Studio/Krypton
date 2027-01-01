@@ -757,4 +757,39 @@ describe('SetDraftCreateHandler copy sanitization, ready gate, and setPoints cle
             else delete requireFromTest.cache[listPath];
         }
     });
+
+    it('refreshes stale copied setPoints rawMax from live problem config and data files instead of copying stale 100', async () => {
+        problems.set(1, {
+            domainId: DOMAIN,
+            docType: 10,
+            docId: 1,
+            pid: 'P1',
+            title: '25分编程题',
+            owner: OWNER,
+            hidden: false,
+            problemKind: 'programming',
+            config: 'type: default\nsubtasks:\n  - id: 1\n    score: 25\n',
+            data: [{ name: '1.in' }, { name: '1.out' }],
+        });
+        const sourceId = new ObjectId();
+        const sourceConfig = createDraftConfig('homework');
+        sourceConfig.publication = 'published';
+        contests.set(sourceId.toHexString(), {
+            domainId: DOMAIN,
+            docType: 30,
+            _id: sourceId,
+            docId: sourceId,
+            owner: OWNER,
+            rule: 'homework',
+            title: '陈旧基数原卷',
+            content: '',
+            pids: [1],
+            setConfig: sourceConfig,
+            setPoints: { 1: { points: 25, rawMax: 100 } },
+            schoolShared: { sharedBy: OWNER, sharedAt: new Date('2026-10-01T00:00:00.000Z'), schoolIds: [SCHOOL_A] },
+        });
+        await postDraft(COPIER_A, { kind: 'homework', title: '刷新副本', sourceId: sourceId.toHexString() });
+        assert.equal(editedPatches.length, 1);
+        assert.deepEqual(editedPatches[0].patch.setPoints, { 1: { points: 25, rawMax: 25 } });
+    });
 });

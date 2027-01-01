@@ -661,7 +661,10 @@ export function inspectJudgeConfig(config: JudgeConfig, fileSet: Set<string>): {
       totalScore = addJudgeScores(totalScore, maximum);
     }
     if (totalScore > 0 && totalScore !== 100) {
-      issues.push({ level: 'warning', message: `总分为 ${totalScore}，不是 100` });
+      issues.push({
+        level: 'warning',
+        message: `总分为 ${totalScore}，不是 100（仅作本题内部权重；加入试卷后按比例折算为卷面分）`,
+      });
     }
   } else if (config.cases && config.cases.length > 0) {
     checkCases(config.cases);

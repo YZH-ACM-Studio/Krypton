@@ -1318,4 +1318,32 @@ describe('teach bank v3 dual-track knowledge tree and virtual owner filter', () 
         expect(err).to.be.instanceOf(TypeError);
         expect((err as Error).message).to.equal(UNREGISTERED);
     });
+
+    it('resolves true rawMax for auto-discovered testdata files and referenced problems instead of defaulting to 100', async () => {
+        problems.push(
+            problem(501, {
+                title: '自动发现数据题',
+                config: 'type: default\nsubtasks:\n  - id: 1\n    score: 15\n  - id: 2\n    score: 15\n',
+                data: [{ name: '1-1.in' }, { name: '1-1.out' }, { name: '2-1.in' }, { name: '2-1.out' }],
+            }),
+            problem(502, {
+                title: '引用源题',
+                domainId: 'source-bank',
+                config: 'type: default\nsubtasks:\n  - id: 1\n    score: 25\n    cases:\n      - input: 1.in\n        output: 1.out\n',
+                data: [{ name: '1.in' }, { name: '1.out' }],
+            }),
+            problem(503, {
+                title: '引用题目',
+                config: '',
+                reference: { domainId: 'source-bank', pid: 502 },
+            }),
+        );
+        const page = await bank(teacher(), { type: 'exam', source: 'mine' });
+        const autoItem = page.items.find((item) => item.docId === 501);
+        const refItem = page.items.find((item) => item.docId === 503);
+        expect(autoItem?.rawMax).to.equal(30);
+        expect(refItem?.rawMax).to.equal(25);
+        const refPreview = await preview(teacher(), 503, 'exam');
+        expect(refPreview.item.rawMax).to.equal(25);
+    });
 });

@@ -1,8 +1,18 @@
 import Queue from 'p-queue';
-import { addJudgeScores, JudgeResultBody, NormalizedCase, NormalizedSubtask, STATUS } from '@hydrooj/common';
+import { addJudgeScores, JudgeResultBody, NormalizedCase, NormalizedSubtask, STATUS, SubtaskResult, SubtaskType } from '@hydrooj/common';
 import { getConfig } from './config';
 import { FormatError } from './error';
 import { Context, ContextSubTask } from './judge/interface';
+
+export function computeJudgeMaxScore(subtasks?: readonly Pick<NormalizedSubtask, 'score'>[]): number | undefined {
+    if (!Array.isArray(subtasks) || !subtasks.length) return undefined;
+    let total = 0;
+    for (const subtask of subtasks) {
+        if (typeof subtask?.score !== 'number' || !Number.isFinite(subtask.score) || subtask.score < 0) return undefined;
+        total = addJudgeScores(total, subtask.score);
+    }
+    return total;
+}
 
 interface Task {
     compile: () => Promise<void>;
@@ -140,6 +150,7 @@ export const runFlow = async (ctx: Context, task: Task) => {
     ctx.rerun = getConfig('rerun') || 0;
     ctx.queue = new Queue({ concurrency: getConfig('singleTaskParallelism') });
     ctx.failed = {};
+    const judgeMaxScore = computeJudgeMaxScore(ctx.config.subtasks);
     if (ctx.meta.hackRejudge) {
         const subtask = ctx.config.subtasks.find((i) => i.cases.find((j) => j.input.endsWith(ctx.meta.hackRejudge)));
         const ctxSubtask = {
@@ -152,11 +163,30 @@ export const runFlow = async (ctx: Context, task: Task) => {
         if (res) ctx.next({ case: res });
         if (res?.status !== STATUS.STATUS_ACCEPTED) {
             ctx.failed[subtask.id] = true;
+            const infos: Record<number, SubtaskResult> = {
+                [subtask.id]: {
+                    type: (subtask.type || 'min') as SubtaskType,
+                    score: 0,
+                    maxScore: subtask.score,
+                    status: STATUS.STATUS_HACKED,
+                },
+            };
             for (const item of ctx.config.subtasks) {
                 if (item === subtask || propagateDependencyFailure(ctx, item)) continue;
                 ctx.total_score = addJudgeScores(ctx.total_score, item.score);
+                infos[item.id] = {
+                    type: (item.type || 'min') as SubtaskType,
+                    score: item.score,
+                    maxScore: item.score,
+                    status: STATUS.STATUS_ACCEPTED,
+                };
             }
-            ctx.end({ status: STATUS.STATUS_HACKED, score: ctx.total_score });
+            ctx.end({
+                status: STATUS.STATUS_HACKED,
+                score: ctx.total_score,
+                ...(judgeMaxScore !== undefined && judgeMaxScore > 0 ? { judgeMaxScore } : {}),
+                subtasks: infos,
+            });
         } else {
             ctx.next({ status: STATUS.STATUS_ACCEPTED });
             ctx.end({ nop: true });
@@ -218,17 +248,22 @@ export const runFlow = async (ctx: Context, task: Task) => {
         const results = subtaskOutcomes.map(
             (outcome) => (outcome as PromiseFulfilledResult<{ type: string; score: number; status: number }>).value,
         );
-        const infos = {};
+        const infos: Record<number, SubtaskResult> = {};
         for (const [index, value] of ctx.config.subtasks.entries()) {
             if (propagateDependencyFailure(ctx, value)) continue;
             const result = results[index];
-            infos[value.id] = result;
+            infos[value.id] = {
+                ...result,
+                type: result.type as SubtaskType,
+                maxScore: value.score,
+            };
             ctx.total_score = addJudgeScores(ctx.total_score, result.score);
             ctx.total_status = Math.max(ctx.total_status, result.status);
         }
         ctx.end({
             status: ctx.total_status,
             score: ctx.total_score,
+            ...(judgeMaxScore !== undefined && judgeMaxScore > 0 ? { judgeMaxScore } : {}),
             time: Math.floor(ctx.total_time * 1000000) / 1000000,
             memory: ctx.total_memory,
             subtasks: infos,

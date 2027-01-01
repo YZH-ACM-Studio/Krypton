@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import { expect } from 'chai';
-import { STATUS } from '@hydrooj/common';
+import { createDraftConfig, roundTotal, STATUS } from '@hydrooj/common';
 import { clientProblemConfig, gradeProgramFillTextSubmission, templateSourceHash } from '../src/lib/problem-config';
 import { gradeSetAnswer, validateSetAnswerPrecheck } from '../src/lib/set-answer-grading';
 
@@ -10,7 +10,7 @@ describe('formal answer grading', () => {
             main: [['A', 'C'], 100, { kind: 'multi', partialCreditPercent: 30 }],
         } } };
         expect(gradeSetAnswer(pdoc, { main: ['A'] })).to.deep.equal({
-            rawScore: 30, judgeResult: { main: 'partial' }, manual: false, status: STATUS.STATUS_WRONG_ANSWER,
+            rawScore: 30, judgeMaxScore: 100, judgeResult: { main: 'partial' }, manual: false, status: STATUS.STATUS_WRONG_ANSWER,
         });
         expect(gradeSetAnswer(pdoc, { main: [] }).rawScore).to.equal(0);
     });
@@ -20,7 +20,7 @@ describe('formal answer grading', () => {
             main: ['', 100, { kind: 'subjective' }],
         } } };
         expect(gradeSetAnswer(pdoc, { main: '我的推导' })).to.deep.equal({
-            rawScore: 0, judgeResult: {}, manual: true, status: STATUS.STATUS_WAITING,
+            rawScore: 0, judgeMaxScore: 100, judgeResult: {}, manual: true, status: STATUS.STATUS_WAITING,
         });
         expect(() => gradeSetAnswer(pdoc, { main: ['a', 'b'] })).to.throw();
     });
@@ -72,5 +72,52 @@ describe('formal answer grading', () => {
         });
         validateSetAnswerPrecheck({ problemKind: 'program_fill', config: strippedFill }, { [first]: 'i++;' });
         expect(() => validateSetAnswerPrecheck({ problemKind: 'program_fill', config: strippedFill }, { [first]: 'i++;\n' })).to.throw();
+    });
+
+    it('records judgeMaxScore on objective answers so roundTotal awards full 20 points despite stale rawMax=100', () => {
+        const pdoc = {
+            problemKind: 'blank',
+            config: {
+                type: 'objective',
+                answers: {
+                    q1: ['alpha', 8, { kind: 'blank' }],
+                    q2: ['beta', 12, { kind: 'blank' }],
+                },
+            },
+        };
+        const grade = gradeSetAnswer(pdoc, { q1: 'alpha', q2: 'beta' });
+        expect(grade).to.deep.equal({
+            rawScore: 20,
+            judgeMaxScore: 20,
+            judgeResult: { q1: 'correct', q2: 'correct' },
+            manual: false,
+            status: STATUS.STATUS_ACCEPTED,
+        });
+
+        const settings = createDraftConfig('exam').settings;
+        const result = roundTotal(
+            settings,
+            [1],
+            [{
+                pid: 1,
+                rawScore: grade.rawScore,
+                judgeMaxScore: grade.judgeMaxScore,
+                status: grade.status,
+                acceptedAt: new Date(1000),
+            }],
+            [],
+            new Map([[1, 1]]),
+            new Set<number>(),
+            new Date(0),
+            { 1: { rawMax: 100, points: 20 } },
+        );
+        expect(result.total).to.equal(20);
+        expect(result.problems[0]?.score).to.equal(20);
+
+        const zeroObjective = gradeSetAnswer({
+            problemKind: 'single',
+            config: { type: 'objective', answers: { main: ['A', 0, { kind: 'single' }] } },
+        }, { main: 'A' });
+        expect(zeroObjective).not.to.have.property('judgeMaxScore');
     });
 });

@@ -372,13 +372,14 @@ export async function cancelRecordScore(input: {
                         before: {
                             status: rdoc.status,
                             score: rdoc.score,
+                            ...(rdoc.judgeMaxScore !== undefined ? { judgeMaxScore: rdoc.judgeMaxScore } : {}),
                             time: rdoc.time,
                             memory: rdoc.memory,
                             judgeAt: rdoc.judgeAt,
                         },
                     },
                 },
-                $unset: { progress: '' },
+                $unset: { progress: '', judgeMaxScore: '' },
             },
             { returnDocument: 'after' },
         ));

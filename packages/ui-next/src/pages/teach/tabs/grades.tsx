@@ -63,18 +63,25 @@ function numericCell(text: string): number | null {
   return Number.isFinite(value) ? value : null;
 }
 
-function matrixStat(rows: readonly GradeRow[], key: string, full: number | null): string {
+const FULL_SCORE_EPS = 1e-6;
+
+function matrixStat(rows: readonly GradeRow[], key: string, full: number | null): string | null {
+  if (full === null || full <= 0) return null;
   let sum = 0;
   let got = 0;
+  let total = 0;
   for (const row of rows) {
     const text = row.cells[key];
     if (typeof text !== 'string') throw new TypeError(`成绩单元格缺失：${key}`);
+    if (row.practiceSummary?.practiceOnly) continue;
+    if (row.practice?.[key]?.onPaper === false) continue;
+    total += 1;
     const value = numericCell(text);
     sum += value ?? 0;
-    if (full !== null && value !== null && value === full) got += 1;
+    if (value !== null && Math.abs(value - full) <= FULL_SCORE_EPS) got += 1;
   }
-  const average = rows.length === 0 ? '0.0' : (sum / rows.length).toFixed(1);
-  return `满分 ${got}/${rows.length} ${DOT} 均 ${average}`;
+  const average = total === 0 ? '0.0' : (sum / total).toFixed(1);
+  return `满分 ${got}/${total} 人 ${DOT} 均 ${average}`;
 }
 
 function downloadCsv(filename: string, csv: string) {
@@ -118,7 +125,7 @@ function formatGradeNumber(value: number): string {
 }
 
 function scoreClass(value: number, full: number | null): string {
-  if (full !== null && value === full) return 'text-success-fg';
+  if (full !== null && full > 0 && Math.abs(value - full) <= FULL_SCORE_EPS) return 'text-success-fg';
   if (value === 0) return 'text-danger-fg';
   return 'text-fg';
 }
@@ -432,7 +439,8 @@ function GradesTable({
     const stats = new Map<string, string>();
     for (const column of visibleColumns) {
       if (column.matrix) {
-        stats.set(column.key, matrixStat(shown, column.key, column.matrix.full));
+        const stat = matrixStat(shown, column.key, column.matrix.full);
+        if (stat !== null) stats.set(column.key, stat);
       }
     }
     return stats;
@@ -474,10 +482,13 @@ function GradesTable({
     setPracticeSort(nextSort);
     setPage(1);
   }, []);
-  const manageHref = payload.container.links.manage ? domainPath(payload.container.links.manage) : null;
-  const boardHref = payload.container.links.scoreboard ? domainPath(payload.container.links.scoreboard) : null;
-  const showRescore = payload.container.type === 'exam' && manageHref !== null && manageHref !== '';
-  const showBoard = payload.container.type !== 'practice' && boardHref !== null && boardHref !== '';
+  const manageHref = payload.container.links.manage?.trim() ? payload.container.links.manage : null;
+  const boardHref = payload.container.links.scoreboard?.trim() ? payload.container.links.scoreboard : null;
+  const showRescore = container.type === 'exam'
+    && container.setCodePolicy == null
+    && caps.canEditContent
+    && Boolean(manageHref);
+  const showBoard = container.type !== 'practice' && Boolean(boardHref);
   const showExcel = payload.container.type === 'homework' || payload.container.type === 'exam';
 
   async function exportTable(format: 'csv' | 'xlsx'): Promise<void> {

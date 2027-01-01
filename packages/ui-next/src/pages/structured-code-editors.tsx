@@ -192,6 +192,7 @@ function CasesEditor({
         <div className="min-w-0">
           <h2 className="text-sm font-semibold">测试数据映射</h2>
           <p className="text-xs text-fg-subtle">输入与输出只能从当前题真实存在的文件中选择；同 basename 的 .in/.out 会自动提出配对。</p>
+          <p className="text-xs text-fg-subtle">测试点分值仅决定本题内部权重比例；加入试卷后的实际卷面分在组卷页设置。</p>
         </div>
         <Button type="button" variant="secondary" size="sm" disabled={disabled} onClick={() => onChange([...cases, { input: '', output: '' }])}>
           <Plus className="size-3.5" />
@@ -1227,6 +1228,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
                           测试数据
                         </h2>
                         <p className="mt-1 text-sm text-fg-muted">上传输入和输出文件后，在下方核对测试点配对。</p>
+                        <p className="mt-0.5 text-xs text-fg-subtle">测试点分值仅决定本题内部权重比例，加入试卷后的卷面分在组卷页设置。</p>
                       </div>
                       <Button type="button" variant="secondary" size="sm" disabled={locked || uploading} onClick={() => void toggleUpload()}>
                         <Upload className="size-4" />

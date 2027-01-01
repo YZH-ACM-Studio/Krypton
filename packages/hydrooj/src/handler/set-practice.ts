@@ -79,10 +79,11 @@ async function practiceWorkspace(handler: Handler, tdoc: Tdoc, paper: PracticePa
     const uid = handler.user._id;
     const [docs, totals] = await Promise.all([
         loadPracticeProblems(tdoc.domainId, paper.pids),
-        record.coll.aggregate<JournalFacts & { _id: number }>([
+        record.coll.aggregate<JournalFacts & { _id: number; lastJudgeMaxScore?: number | null }>([
             { $match: practiceFilter(tdoc, uid, paper) }, { $sort: { _id: -1 } },
             { $group: { _id: '$pid', submits: { $sum: 1 }, lastStatus: { $first: { $cond: ['$judgeAt', '$status', null] } },
-                lastScore: { $first: { $cond: ['$judgeAt', '$score', null] } } } },
+                lastScore: { $first: { $cond: ['$judgeAt', '$score', null] } },
+                lastJudgeMaxScore: { $first: { $cond: ['$judgeAt', '$judgeMaxScore', null] } } } },
         ]).toArray(),
     ]);
     const facts = docs.map((doc) => {
@@ -134,8 +135,10 @@ async function practiceWorkspace(handler: Handler, tdoc: Tdoc, paper: PracticePa
     const workspace = buildSetWorkspace({
         kind, tdoc, tsdoc: null, now: new Date(), mode: 'browser', problems,
         practice: { paperKey: paper.key, submitPids }, drafts: new Map(),
-        journal: new Map(totals.map((item) => [item._id, { ...item,
-            lastScore: item.lastScore == null ? null : setPracticeAward(tdoc, paper.points, item._id, item.lastScore),
+        journal: new Map(totals.map((item) => [item._id, {
+            submits: item.submits,
+            lastStatus: item.lastStatus,
+            lastScore: item.lastScore == null ? null : setPracticeAward(tdoc, paper.points, item._id, item.lastScore, item.lastJudgeMaxScore),
         }])),
         paperFacts: null, team: null, canAttend: false, canUnrank: false, canShowScoreboard: false, postContestPracticeOpen: false,
         postContestViewClosed: false, virtualAvailable: false, canClarify: false, announcements: [], clarifications: [],
@@ -223,7 +226,7 @@ export class SetPracticeRecordsHandler extends Handler {
             ...(status != null && { status }), ...(range && { _id: range }) };
         const limit = system.get('pagination.record');
         const rows = !uidOrName || uidOrName === String(uid) || uidOrName === this.user.uname
-            ? await record.coll.find(filter, { projection: { pid: 1, uid: 1, status: 1, lang: 1, score: 1, judgeAt: 1, time: 1, memory: 1, setPractice: 1 } })
+            ? await record.coll.find(filter, { projection: { pid: 1, uid: 1, status: 1, lang: 1, score: 1, judgeMaxScore: 1, judgeAt: 1, time: 1, memory: 1, setPractice: 1 } })
                 .sort({ _id: -1 }).skip((page - 1) * limit).limit(limit).toArray() : [];
         const cfg = storedSetConfigOrNull(tdoc);
         const now = new Date();
@@ -240,8 +243,8 @@ export class SetPracticeRecordsHandler extends Handler {
                 ? getSetResultVisibility(cfg.settings, fact, { now, endAt: formalEnd, roundClosedAt: formalEnd, afterDeadlineOpen: true }).details
                 : examShowsVerdict(tdoc) && (fact.judged || homeworkShowsObjectiveVerdict(tdoc));
         };
-        this.response.body = { rdocs: rows.map(({ _id, pid: problemId, status: verdict, lang: language, score, judgeAt, time, memory, setPractice }) => ({
-            _id, pid: problemId, uid, status: verdict, lang: language, score: judgeAt ? setPracticeAward(tdoc, paper.points, problemId, score) : null,
+        this.response.body = { rdocs: rows.map(({ _id, pid: problemId, status: verdict, lang: language, score, judgeMaxScore, judgeAt, time, memory, setPractice }) => ({
+            _id, pid: problemId, uid, status: verdict, lang: language, score: judgeAt ? setPracticeAward(tdoc, paper.points, problemId, score, judgeMaxScore) : null,
             ...(judgeAt ? { judgeAt } : {}),
             ...(detailsVisible(language, setPractice) ? { time, memory } : {}),
         })), udict: { [uid]: { uname: this.user.uname } }, langs: Object.fromEntries(Object.entries(setting.langs).filter(([, value]) => !value.disabled).map(([id, value]) => [id, { display: value.display || id }])) };

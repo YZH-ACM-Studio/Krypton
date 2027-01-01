@@ -9,8 +9,6 @@ import { KindTabs } from '@/components/teach/kind-tabs';
 import { TEACH_KIND_LABEL } from '@/pages/teach/model';
 import {
   groupPointTotal,
-  isCodeScaleKind,
-  itemEffectiveRawMax,
   itemHasRawMaxDrift,
   paperIsGrouped,
   paperIsScored,
@@ -44,7 +42,7 @@ export function PaperView({
   return (
     <div className="grid min-w-0 gap-3">
       <Alert tone="warning">
-        {`有 ${driftedCount} 道题的试卷折算基数与当前题库评测满分不一致，请进入「编辑题目」同步评测满分后再保存。`}
+        {`有 ${driftedCount} 道题含历史旧评测记录且基数与当前题库评测满分不一致，新提交已自动按实际评测满分折算；如需修正历史旧记录折算，请进入「编辑题目」同步评测满分后再保存。`}
       </Alert>
       {content}
     </div>
@@ -224,13 +222,8 @@ function ProblemRows({
           {showScore && !item.excluded ? (
             <span className="ml-auto flex shrink-0 items-center gap-2">
               {itemHasRawMaxDrift(item) ? (
-                <Badge tone="warning" size="sm" className="shrink-0">{`基数过期：卷内 ${item.rawMax} / 题库 ${item.currentRawMax}`}</Badge>
-              ) : isCodeScaleKind(item.kind)
-                && itemEffectiveRawMax(item) !== null
-                && typeof item.score === 'number'
-                && itemEffectiveRawMax(item) !== item.score ? (
-                  <span className="shrink-0 text-xs text-fg-subtle tabular">{`原题 ${itemEffectiveRawMax(item)} 分折算`}</span>
-                ) : null}
+                <Badge tone="warning" size="sm" className="shrink-0">{`历史基数不一致：卷内 ${item.rawMax} / 题库 ${item.currentRawMax}`}</Badge>
+              ) : null}
               <span className="shrink-0 tabular text-sm text-fg-muted">{scoreLabel(item.score)}</span>
             </span>
           ) : null}

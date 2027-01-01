@@ -6,7 +6,9 @@
  * See PRD §1.7 for the visual editor + splicing algorithm.
  */
 import {
+    addJudgeScores,
     STATUS,
+    SubtaskResult,
     SubtaskType,
     gradeProgramFillTextSubmission,
     parseStructuredRegionSubmission,
@@ -18,6 +20,16 @@ import { Context } from './interface';
 import { judge as runJudge } from './run';
 
 const PRETEST_CONTEST_ID = '000000000000000000000000';
+
+function sumSubtaskMaxScore(subtasks?: readonly { score?: number }[]): number | undefined {
+    if (!Array.isArray(subtasks) || !subtasks.length) return undefined;
+    let total = 0;
+    for (const subtask of subtasks) {
+        if (typeof subtask?.score !== 'number' || !Number.isFinite(subtask.score) || subtask.score < 0) return undefined;
+        total = addJudgeScores(total, subtask.score);
+    }
+    return total;
+}
 
 export const judge = async (ctx: Context) => {
     const template = (ctx.config as any).template;
@@ -39,11 +51,15 @@ export const judge = async (ctx: Context) => {
         return;
     }
     const textMode = kind === 'program_fill' && (ctx.config as any).mode === 'text';
+    const compileJudgeMaxScore = textMode ? 100 : sumSubtaskMaxScore(ctx.config.subtasks);
+    const judgeMaxField =
+        compileJudgeMaxScore !== undefined && compileJudgeMaxScore > 0 ? { judgeMaxScore: compileJudgeMaxScore } : {};
     const pretest = ctx.request.contest?.toString() === PRETEST_CONTEST_ID;
     if (pretest && textMode) {
         ctx.end({
             status: STATUS.STATUS_FORMAT_ERROR,
             score: 0,
+            ...judgeMaxField,
             message: 'program_fill: text mode does not execute pretests',
             time: 0,
             memory: 0,
@@ -55,6 +71,7 @@ export const judge = async (ctx: Context) => {
         ctx.end({
             status: STATUS.STATUS_FORMAT_ERROR,
             score: 0,
+            ...judgeMaxField,
             message: `${kind}: language mismatch (${ctx.lang} != ${expectedLang})`,
             time: 0,
             memory: 0,
@@ -74,6 +91,7 @@ export const judge = async (ctx: Context) => {
         ctx.end({
             status: STATUS.STATUS_FORMAT_ERROR,
             score: 0,
+            ...judgeMaxField,
             message: `${kind}: failed to parse submission: ${e.message}`,
             time: 0,
             memory: 0,
@@ -84,10 +102,11 @@ export const judge = async (ctx: Context) => {
     if (textMode) {
         const grade = gradeProgramFillTextSubmission(ctx.config, rawCode ?? '');
         ctx.next({ status: STATUS.STATUS_JUDGING, progress: 0 });
-        const subtasks: Record<number, { type: SubtaskType; score: number; status: STATUS }> = {};
+        const regionMaxScore = 100 / grade.regions.length;
+        const subtasks: Record<number, SubtaskResult> = {};
         for (const [index, region] of grade.regions.entries()) {
             const status = region.correct ? STATUS.STATUS_ACCEPTED : STATUS.STATUS_WRONG_ANSWER;
-            subtasks[index + 1] = { type: SubtaskType.sum, score: region.score, status };
+            subtasks[index + 1] = { type: SubtaskType.sum, score: region.score, maxScore: regionMaxScore, status };
             ctx.next({
                 case: {
                     subtaskId: index + 1,
@@ -103,6 +122,7 @@ export const judge = async (ctx: Context) => {
         ctx.end({
             status: grade.correctCount === grade.regions.length ? STATUS.STATUS_ACCEPTED : STATUS.STATUS_WRONG_ANSWER,
             score: grade.score,
+            judgeMaxScore: 100,
             time: 0,
             memory: 0,
             subtasks,
@@ -117,6 +137,7 @@ export const judge = async (ctx: Context) => {
         ctx.end({
             status: STATUS.STATUS_FORMAT_ERROR,
             score: 0,
+            ...judgeMaxField,
             message: `${kind}: ${e.message}`,
             time: 0,
             memory: 0,

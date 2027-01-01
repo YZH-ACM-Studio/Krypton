@@ -232,4 +232,19 @@ describe('formal workspace and reload projection', () => {
         expect(obscured.examControl.obscurePaper).to.equal(true);
         (require.cache[examControlId]!.exports as Record<string, unknown>).getParticipantControl = async () => defaultParticipantControl();
     });
+
+    it('excludes STATUS_CANCELED and STATUS_IGNORED from round journal submits', async () => {
+        records.splice(0, records.length,
+            { pid: 2, status: 9 },
+            { pid: 2, status: 30 },
+            { pid: 2, status: 1 },
+        );
+        try {
+            const state = await loadState(tdoc, 7);
+            expect(state.journal.get(2)?.submits).to.equal(1);
+            expect(state.journal.get(2)?.lastScore).to.equal(50);
+        } finally {
+            records.splice(0, records.length, { pid: 2, status: 1 });
+        }
+    });
 });

@@ -4,7 +4,7 @@ import yaml from 'js-yaml';
 import { omit } from 'lodash';
 import { ObjectId } from 'mongodb';
 import sanitize from 'sanitize-filename';
-import { addJudgeScores, JudgeMeta, JudgeResultBody, ProblemConfigFile, TestCase, truncateJudgeScore } from '@hydrooj/common';
+import { addJudgeScores, JudgeMeta, JudgeResultBody, ProblemConfigFile, SubtaskResult, TestCase, truncateJudgeScore } from '@hydrooj/common';
 import { sleep } from '@hydrooj/utils';
 import { Context } from '../context';
 import { localizedErrorText, BadRequestError, FileLimitExceededError, ForbiddenError, ProblemIsReferencedError, ValidationError } from '../error';
@@ -67,10 +67,27 @@ function processPayload(body: Partial<JudgeResultBody>) {
         // Paper scaling needs the same precision as the sum of the configured subtask maxima.
         $set.score = body.subtasks && Object.keys(body.subtasks).length ? addJudgeScores(0, body.score) : truncateJudgeScore(body.score);
     }
+    if (typeof body.judgeMaxScore === 'number' && Number.isFinite(body.judgeMaxScore) && body.judgeMaxScore > 0) {
+        $set.judgeMaxScore = addJudgeScores(0, body.judgeMaxScore);
+    }
     if (Number.isFinite(body.time)) $set.time = body.time;
     if (Number.isFinite(body.memory)) $set.memory = body.memory;
     if (body.progress !== undefined) $set.progress = body.progress;
-    if (body.subtasks) $set.subtasks = body.subtasks;
+    if (body.subtasks) {
+        const normalizedSubtasks: Record<number, SubtaskResult> = {};
+        for (const [key, item] of Object.entries(body.subtasks)) {
+            if (!item || typeof item !== 'object') {
+                normalizedSubtasks[key as any] = item;
+                continue;
+            }
+            const entry = { ...item };
+            if ('maxScore' in entry && (typeof entry.maxScore !== 'number' || !Number.isFinite(entry.maxScore) || entry.maxScore < 0)) {
+                delete entry.maxScore;
+            }
+            normalizedSubtasks[key as any] = entry;
+        }
+        $set.subtasks = normalizedSubtasks;
+    }
     if (Number.isFinite(body.addProgress)) $inc.progress = body.addProgress;
     return {
         $set,

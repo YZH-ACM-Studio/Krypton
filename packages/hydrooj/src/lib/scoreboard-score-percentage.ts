@@ -17,6 +17,7 @@ interface ScoreboardContestScore {
     pids: number[];
     setPoints?: SetPaperPoints;
     score?: Record<number, number>;
+    setConfig?: { settings?: { draw?: { enabled?: boolean } } };
 }
 
 interface ScoreScale {
@@ -100,7 +101,16 @@ export function annotateScoreboardPercentages(
     if (!header) return;
     if (!header.some((cell) => cell.type === 'problem')) return;
 
-    const scaleByPid = new Map(tdoc.pids.map((pid) => [pid, scoreScale(tdoc, pdict, pid)]));
+    const drawEnabled = tdoc.setConfig?.settings?.draw?.enabled === true;
+    const contestPidSet = new Set(tdoc.pids);
+    const scaleByPid = new Map<number, ScoreScale>();
+    const pidsToScale = drawEnabled
+        ? Array.from(new Set(header.filter((cell) => cell.type === 'problem').map((cell) => Number(cell.raw)).filter((pid) => Number.isSafeInteger(pid))))
+        : tdoc.pids;
+    for (const pid of pidsToScale) {
+        if (!contestPidSet.has(pid)) continue;
+        scaleByPid.set(pid, scoreScale(tdoc, pdict, pid));
+    }
     const problemScaleByColumn = header.map((cell, column) => {
         if (cell.type !== 'problem') return undefined;
         const pid = Number(cell.raw);
@@ -111,7 +121,9 @@ export function annotateScoreboardPercentages(
         if (!scale) throw new Error(`Cannot normalize scoreboard column ${column}: problem ${pid} is not in the contest`);
         return scale;
     });
-    const totalMaximum = Array.from(scaleByPid.values()).reduce((sum, scale) => sum + scale.displayMaximum, 0);
+    const totalMaximum = drawEnabled
+        ? 0
+        : Array.from(scaleByPid.values()).reduce((sum, scale) => sum + scale.displayMaximum, 0);
     const totalScale = { rawMaximum: totalMaximum, displayMaximum: totalMaximum };
 
     for (const row of rows.slice(1)) {
@@ -121,7 +133,7 @@ export function annotateScoreboardPercentages(
             if (header[column].type === 'problem') {
                 const scale = problemScaleByColumn[column];
                 if (scale) annotateCell(cell, scale);
-            } else if (header[column].type === 'total_score' && cell.scorePercentage === undefined && totalMaximum > 0) {
+            } else if (!drawEnabled && header[column].type === 'total_score' && cell.scorePercentage === undefined && totalMaximum > 0) {
                 annotateCell(cell, totalScale);
             }
         }

@@ -89,4 +89,40 @@ describe('p03 record subtask score tone', () => {
     expect(score.textContent).toBe('30');
     expect(score.classList.contains('text-success-fg')).toBe(true);
   });
+
+  it('优先使用 subtask.maxScore 与 rdoc.judgeMaxScore 着色并展示分母，不受题库 pdoc.config.maxScore 漂移影响', () => {
+    const bs = recordDetailBootstrap();
+    const data = bs.page.data as {
+      pdoc: { title: string; config: { type: string; maxScore: number } };
+      rdoc: Record<string, unknown>;
+    };
+    data.pdoc.config.maxScore = 100;
+    data.rdoc = {
+      _id: '507f1f77bcf86cd799439012',
+      pid: 1001,
+      uid: 7,
+      status: 2,
+      score: 20,
+      judgeMaxScore: 20,
+      lang: 'cc.cc17',
+      subtasks: {
+        1: { score: 15, maxScore: 30, status: 2, type: 'sum' },
+        2: { score: 20, maxScore: 20, status: 1, type: 'min' },
+      },
+    };
+    render(createElement(BootstrapProvider, { bootstrap: bs }, createElement(RecordDetailPage)));
+    // Header score uses rdoc.judgeMaxScore = 20 -> green even though pdoc.config.maxScore = 100
+    const headerScores = screen.getAllByText('20').filter((el) => el.classList.contains('text-success-fg'));
+    expect(headerScores.length).toBeGreaterThanOrEqual(2);
+    const panel = screen.getByRole('heading', { name: '子任务' }).closest('[data-slot="panel"]');
+    if (!(panel instanceof HTMLElement)) {
+      throw new TypeError('子任务面板缺失');
+    }
+    const partialScore = within(panel).getByText('15');
+    expect(partialScore.classList.contains('text-warning-fg')).toBe(true);
+    expect(within(panel).getByText('/ 30')).toBeInTheDocument();
+    const fullScore = within(panel).getByText('20');
+    expect(fullScore.classList.contains('text-success-fg')).toBe(true);
+    expect(within(panel).getByText('/ 20')).toBeInTheDocument();
+  });
 });

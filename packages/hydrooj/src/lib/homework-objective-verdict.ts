@@ -43,12 +43,13 @@ export async function loadHomeworkProblemKinds(domainId: string, pids: readonly 
     return kinds;
 }
 
-export function concealObjectiveRecord<T extends { status?: number; score?: number }>(rdoc: T): T {
+export function concealObjectiveRecord<T extends { status?: number; score?: number; judgeMaxScore?: number }>(rdoc: T): T {
     const next = {
         ...rdoc,
         status: STATUS.STATUS_WAITING,
     };
     delete next.score;
+    delete (next as { judgeMaxScore?: unknown }).judgeMaxScore;
     delete (next as { subtasks?: unknown }).subtasks;
     delete (next as { testCases?: unknown }).testCases;
     delete (next as { judgeTexts?: unknown }).judgeTexts;

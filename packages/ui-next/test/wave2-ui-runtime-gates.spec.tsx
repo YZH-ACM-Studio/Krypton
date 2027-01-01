@@ -722,7 +722,37 @@ describe('wave 5 review regression gates: domainPath preservation & personalLimi
     });
     const editPath = `/d/cs2026/contest/${tid}/edit`;
     const gradesPath = `/d/cs2026/teach/exam/${tid}/participants?grades=roster&scores=paper`;
+    const legacyParticipantsPath = `/d/cs2026/teach/exam/${tid}/participants`;
+    const legacyBoardPath = `/d/cs2026/contest/${tid}/scoreboard?realtime=true`;
     const rapidPath = `/d/cs2026/teach/exam/${tid}/rapid-passes`;
+    const gradeParticipants = [
+      {
+        uid: 10,
+        uname: 'alice',
+        studentId: '2026001',
+        realName: '张小明',
+        groupIds: [],
+        attended: true,
+        startAt: null,
+        finalizedAt: null,
+        lastSubmitAt: null,
+        late: false,
+      },
+    ];
+    const gradeRows = [
+      [
+        { type: 'rank', value: '#' },
+        { type: 'user', value: 'User' },
+        { type: 'total_score', value: 'Total' },
+        { type: 'problem', value: '1', raw: 101 },
+      ],
+      [
+        { type: 'rank', value: '1' },
+        { type: 'user', value: 'alice', raw: 10 },
+        { type: 'total_score', value: '100', score: 100 },
+        { type: 'record', value: '100', score: 100 },
+      ],
+    ];
     const fetchMock = vi.fn<(input: RequestInfo | URL) => Promise<Response>>(async (input) => {
       const url = String(input);
       if (url === editPath) {
@@ -741,38 +771,18 @@ describe('wave 5 review regression gates: domainPath preservation & personalLimi
         return new Response(
           JSON.stringify({
             participationMode: 'individual',
-            participants: [
-              {
-                uid: 10,
-                uname: 'alice',
-                studentId: '2026001',
-                realName: '张小明',
-                groupIds: [],
-                attended: true,
-                startAt: null,
-                finalizedAt: null,
-                lastSubmitAt: null,
-                late: false,
-              },
-            ],
+            participants: gradeParticipants,
             groups: [],
-            rows: [
-              [
-                { type: 'rank', value: '#' },
-                { type: 'user', value: 'User' },
-                { type: 'total_score', value: 'Total' },
-                { type: 'problem', value: '1', raw: 101 },
-              ],
-              [
-                { type: 'rank', value: '1' },
-                { type: 'user', value: 'alice', raw: 10 },
-                { type: 'total_score', value: '100', score: 100 },
-                { type: 'record', value: '100', score: 100 },
-              ],
-            ],
+            rows: gradeRows,
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
+      }
+      if (url === legacyParticipantsPath) {
+        return Response.json({ participants: gradeParticipants, groups: [] });
+      }
+      if (url === legacyBoardPath) {
+        return Response.json({ rows: gradeRows });
       }
       if (url === rapidPath) {
         return new Response(JSON.stringify({ rule: { enabled: false, minutes: 8, minProblems: 4 }, revision: 0, signals: {} }), {
@@ -844,13 +854,34 @@ describe('wave 5 review regression gates: domainPath preservation & personalLimi
       </BootstrapProvider>,
     );
 
-    const rescoreLink = await screen.findByRole('link', { name: '批量改分' });
-    expect(rescoreLink).toHaveAttribute('href', `/d/cs2026/contest/${tid}/manage`);
-    expect(screen.getByRole('link', { name: '查看排行榜' })).toHaveAttribute('href', `/d/cs2026/contest/${tid}/scoreboard`);
+    const boardLink = await screen.findByRole('link', { name: '查看排行榜' });
+    expect(boardLink).toHaveAttribute('href', `/d/cs2026/contest/${tid}/scoreboard`);
+    // Configured exam (setCodePolicy != null) hides dead-end 批量改分 button.
+    expect(screen.queryByRole('link', { name: '批量改分' })).toBeNull();
     await waitFor(() => {
       const studentLink = screen.getByRole('link', { name: /张小明/ });
       expect(studentLink).toHaveAttribute('href', `/d/cs2026/teach/exam/${tid}?tab=records&uidOrName=10`);
     });
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([editPath, gradesPath, rapidPath]);
+
+    // Legacy exam (setCodePolicy === null) with canEditContent keeps 批量改分 with a single /d/:domainId/ prefix.
+    cleanup();
+    const legacyExamPayload = makeTeachGatePayload({ setCodePolicy: null, setPurpose: null, setPublication: null }, {
+      canEditContent: true, canViewGrades: true, canViewRoster: true, canViewCode: true,
+    });
+    render(
+      <BootstrapProvider bootstrap={makeDomainGateBootstrap('teach_workbench.html', legacyExamPayload)}>
+        <GradesTab payload={legacyExamPayload} onNavigateTab={vi.fn()} />
+      </BootstrapProvider>,
+    );
+    const rescoreLink = await screen.findByRole('link', { name: '批量改分' });
+    expect(rescoreLink).toHaveAttribute('href', `/d/cs2026/contest/${tid}/manage`);
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      editPath,
+      gradesPath,
+      rapidPath,
+      legacyParticipantsPath,
+      legacyBoardPath,
+      rapidPath,
+    ]);
   });
 });

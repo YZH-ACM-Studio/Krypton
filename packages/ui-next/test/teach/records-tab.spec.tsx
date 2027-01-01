@@ -814,4 +814,23 @@ describe('records tab', () => {
     expect(requests.length).toBeGreaterThan(0);
     expect(seenRequests(fetchMock).some((req) => req.url.pathname === '/record')).toBe(false);
   });
+
+  it('displays score/judgeMaxScore with raw tooltip when judgeMaxScore is present', async () => {
+    installRecords({
+      record: () => ({
+        ...recordResponse(pageOneRows()),
+        rdocs: [
+          { _id: TODAY_ID, uid: KNOWN_UID, pid: FIRST_DOC, status: 1, score: 20, judgeMaxScore: 20, lang: 'cc.cc17', time: 31, memory: 2048 },
+        ],
+      }),
+    });
+    renderRecords();
+
+    await waitFor(() => {
+      expect(screen.getAllByText(KNOWN_NAME).length).toBeGreaterThan(0);
+    });
+    expectTokens('20', ['tabular']);
+    expect(screen.getAllByText('/20').length).toBeGreaterThan(0);
+    expect(document.querySelector('[title="评测原始分 20/20"]')).toBeInstanceOf(HTMLElement);
+  });
 });

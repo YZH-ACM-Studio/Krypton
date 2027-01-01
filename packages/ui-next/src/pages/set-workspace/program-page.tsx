@@ -1,4 +1,4 @@
-import { isRecord, paperAward, STATUS } from '@hydrooj/common';
+import { effectiveJudgeMax, isRecord, paperAwardForAttempt, STATUS } from '@hydrooj/common';
 import {
   acknowledgeCodeSubmission,
   codeDraftScope,
@@ -102,6 +102,7 @@ interface WorkspaceCaseResult {
 interface JudgeResult {
   status: number;
   score: number | null;
+  judgeMaxScore: number | null;
   time: number | null;
   cases: WorkspaceCaseResult[];
 }
@@ -109,6 +110,7 @@ interface JudgeResult {
 interface WorkspaceJudgeResult {
   status: number | null;
   score: number | null;
+  judgeMaxScore: number | null;
   time: number | null;
   judging: boolean;
   cases: WorkspaceCaseResult[];
@@ -265,6 +267,9 @@ function parseRecord(body: unknown): JudgeResult {
   return {
     status: source.status,
     score: typeof source.score === 'number' && Number.isFinite(source.score) ? source.score : null,
+    judgeMaxScore: typeof source.judgeMaxScore === 'number' && Number.isFinite(source.judgeMaxScore) && source.judgeMaxScore >= 0
+      ? source.judgeMaxScore
+      : null,
     time: typeof source.time === 'number' && Number.isFinite(source.time) ? source.time : null,
     cases: parseCases(rawCases),
   };
@@ -281,9 +286,13 @@ function parseWorkspaceRecord(body: unknown, verdictVisible: boolean): Workspace
   const source = isRecord(data.rdoc) ? data.rdoc : data;
   if (typeof source.judging !== 'boolean') throw new TypeError('评测结果缺少完成状态');
   if (source.score != null && (typeof source.score !== 'number' || !Number.isFinite(source.score))) throw new TypeError('评测分数无效');
+  if (source.judgeMaxScore != null && (typeof source.judgeMaxScore !== 'number' || !Number.isFinite(source.judgeMaxScore) || source.judgeMaxScore < 0)) {
+    throw new TypeError('评测满分无效');
+  }
   return {
     status: null,
     score: typeof source.score === 'number' ? source.score : null,
+    judgeMaxScore: typeof source.judgeMaxScore === 'number' ? source.judgeMaxScore : null,
     time: null,
     judging: source.judging,
     cases: [],
@@ -299,6 +308,7 @@ interface HistoryRow {
   status: number | null;
   lang: string | null;
   score: number | null;
+  judgeMaxScore: number | null;
   time: number | null;
   memory: number | null;
   at: string;
@@ -327,6 +337,12 @@ function optionalNumber(value: unknown, path: string): number | null {
   if (value === undefined || value === null) return null;
   if (typeof value !== 'number' || !Number.isFinite(value)) throw new TypeError(`${path} 必须是数字`);
   return value;
+}
+
+function optionalNonNegativeNumber(value: unknown, path: string): number | null {
+  const num = optionalNumber(value, path);
+  if (num !== null && num < 0) throw new TypeError(`${path} 必须是非负数`);
+  return num;
 }
 
 function formatMemory(kb: number | null): string {
@@ -373,6 +389,7 @@ function parseHistory(body: unknown, page: number) {
       status,
       lang: optionalText(item.lang, `rdocs[${index}].lang`),
       score: optionalNumber(item.score, `rdocs[${index}].score`),
+      judgeMaxScore: optionalNonNegativeNumber(item.judgeMaxScore, `rdocs[${index}].judgeMaxScore`),
       time: optionalNumber(item.time, `rdocs[${index}].time`),
       memory: optionalNumber(item.memory, `rdocs[${index}].memory`),
       at,
@@ -507,6 +524,9 @@ function SubmissionHistoryImpl({
   linkDetails,
   allHref,
   onClose,
+  paperScore,
+  rawMax,
+  preScaled = false,
 }: {
   rows: HistoryRow[] | null;
   error: string;
@@ -514,6 +534,9 @@ function SubmissionHistoryImpl({
   linkDetails: boolean;
   allHref: string;
   onClose: () => void;
+  paperScore: number | null;
+  rawMax?: number;
+  preScaled?: boolean;
 }) {
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface">
@@ -549,7 +572,22 @@ function SubmissionHistoryImpl({
                   <td className="whitespace-nowrap px-3 py-1.5 text-fg">
                     {row.lang === '_' ? '文本比对' : row.lang ? getLangEntry(row.lang).label : '—'}
                   </td>
-                  <td className="px-3 py-1.5 text-right font-mono tabular">{row.score ?? '—'}</td>
+                  <td
+                    className="px-3 py-1.5 text-right font-mono tabular"
+                    title={row.score !== null && !preScaled && paperScore !== null
+                      ? `评测原始分 ${row.score}/${effectiveJudgeMax(row.judgeMaxScore, rawMax ?? 100)}`
+                      : row.score !== null && !preScaled && row.judgeMaxScore !== null && row.judgeMaxScore > 0
+                        ? `评测原始分 ${row.score}/${row.judgeMaxScore}`
+                        : undefined}
+                  >
+                    {row.score === null
+                      ? '—'
+                      : paperScore !== null
+                        ? preScaled
+                          ? `${row.score} / ${paperScore}`
+                          : `${formatScaledScore(paperScore, row.score, rawMax, row.judgeMaxScore)} / ${paperScore}`
+                        : row.score}
+                  </td>
                   <td className="px-3 py-1.5 text-right font-mono tabular">{row.time === null ? '—' : `${Math.round(row.time)} ms`}</td>
                   <td className="px-3 py-1.5 text-right font-mono tabular">{formatMemory(row.memory)}</td>
                   <td className="whitespace-nowrap px-3 py-1.5 text-fg-subtle">{formatMoment(row.at, Date.now())}</td>
@@ -891,8 +929,13 @@ function showVerdict(ws: SetWorkspace, item: WsItem): boolean {
 }
 
 /** Judge records retain the original problem scale. */
-function formatScaledScore(itemScore: number, recordScore: number, rawMax = 100): string {
-  const value = paperAward({ points: itemScore, rawMax }, recordScore);
+function formatScaledScore(
+  itemScore: number,
+  recordScore: number,
+  rawMax = 100,
+  judgeMaxScore?: number | null,
+): string {
+  const value = paperAwardForAttempt({ points: itemScore, rawMax }, recordScore, judgeMaxScore);
   if (!Number.isFinite(value)) throw new TypeError('得分无法换算');
   return String(Math.round(value * 100) / 100);
 }
@@ -1625,7 +1668,7 @@ function ProgramProblemPageImpl({
   );
   const acm = !ws.practice && isAcmWorkspace(ws);
   const scoreText = result && !deferred && !judging && result.score !== null && (!acm || !reveal) && (ws.practice || contestPostPractice || (item.feedback ? item.feedback.score : reveal))
-    ? `${ws.practice || contestPostPractice ? '补题得分' : '得分'} ${formatScaledScore(item.score, result.score, item.rawMax)} / ${item.score}`
+    ? `${ws.practice || contestPostPractice ? '补题得分' : '得分'} ${formatScaledScore(item.score, result.score, item.rawMax, result.judgeMaxScore)} / ${item.score}`
     : null;
   const passed = result?.status === 1;
   const attemptText = result && !deferred && !judging && reveal && result.status !== null && acm && seenSubmits > 0
@@ -1658,6 +1701,7 @@ function ProgramProblemPageImpl({
       : undefined),
     [canPretest],
   );
+  const historyPaperScore = !acm && !item.excluded && Number.isFinite(item.score) && item.score > 0 ? item.score : null;
   const historyPanel = hasHistory && recordsVisible ? (
     <SubmissionHistory
       rows={history.rows}
@@ -1666,6 +1710,9 @@ function ProgramProblemPageImpl({
       linkDetails
       allHref={sectionHref(ws, 'records')}
       onClose={handleCloseRecords}
+      paperScore={historyPaperScore}
+      rawMax={item.rawMax}
+      preScaled={Boolean(ws.practice)}
     />
   ) : null;
   const statusSummary = <>

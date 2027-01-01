@@ -45,7 +45,7 @@ const NON_TERMINAL_JUDGE_STATUSES = new Set<number>([
     STATUS.STATUS_COMPILING,
     STATUS.STATUS_JUDGING,
 ]);
-const NON_STATUS_SCORING_FIELDS = new Set(['score', 'subtasks', 'judgeAt', 'manualGrade', 'manualPending', 'scoreCancellation']);
+const NON_STATUS_SCORING_FIELDS = new Set(['score', 'judgeMaxScore', 'subtasks', 'judgeAt', 'manualGrade', 'manualPending', 'scoreCancellation']);
 const RESET_PREFLIGHT_PROJECTION = {
     _id: 1,
     domainId: 1,
@@ -69,6 +69,7 @@ const RESET_HISTORY_PROJECTION = {
     testCases: 1,
     subtasks: 1,
     score: 1,
+    judgeMaxScore: 1,
     time: 1,
     memory: 1,
     status: 1,
@@ -119,6 +120,7 @@ export default class RecordModel {
     static PROJECTION_LIST: (keyof RecordDoc)[] = [
         '_id',
         'score',
+        'judgeMaxScore',
         'time',
         'memory',
         'lang',
@@ -787,10 +789,12 @@ export default class RecordModel {
             }
         }
         if (interruptedPracticeRun !== undefined) {
-            return RecordModel.update(domainId, rid, upd, undefined, undefined, undefined, { judgeRun: interruptedPracticeRun });
+            return RecordModel.update(domainId, rid, upd, undefined, { judgeMaxScore: '' }, undefined, { judgeRun: interruptedPracticeRun });
         }
         if (isRejudge) upd.rejudged = true;
-        const $unset = isRejudge ? { scoreCancellation: '' as const } : undefined;
+        const $unset: OnlyFieldsOfType<RecordDoc, any, true | '' | 1> = isRejudge
+            ? { scoreCancellation: '', judgeMaxScore: '' }
+            : { judgeMaxScore: '' };
 
         for (const chunk of chunks) {
             const [chunkDocs] = await Promise.all([
@@ -810,6 +814,7 @@ export default class RecordModel {
                             'testCases',
                             'subtasks',
                             'score',
+                            'judgeMaxScore',
                             'time',
                             'memory',
                             'status',
@@ -898,6 +903,7 @@ export default class RecordModel {
                 },
                 $unset: {
                     progress: '',
+                    judgeMaxScore: '',
                 },
             },
             { returnDocument: 'after' },
@@ -924,6 +930,7 @@ export default class RecordModel {
                         'testCases',
                         'subtasks',
                         'score',
+                        'judgeMaxScore',
                         'time',
                         'memory',
                         'status',
@@ -952,6 +959,10 @@ export default class RecordModel {
     static async rollbackCanceledScoreRecovery(domainId: string, waiting: RecordDoc, canceled: RecordDoc) {
         const cancellationAt = canceled.scoreCancellation?.at;
         if (!(cancellationAt instanceof Date)) throw new ValidationError('record');
+        const $unset = {
+            ...(canceled.rejudged === undefined ? { rejudged: '' as const } : {}),
+            ...(canceled.judgeMaxScore === undefined ? { judgeMaxScore: '' as const } : {}),
+        };
         const restored = await RecordModel.withSetScoreMutation(waiting, () => RecordModel.coll.findOneAndUpdate(
             {
                 _id: waiting._id,
@@ -964,6 +975,7 @@ export default class RecordModel {
                 $set: {
                     status: STATUS.STATUS_CANCELED,
                     score: canceled.score,
+                    ...(canceled.judgeMaxScore === undefined ? {} : { judgeMaxScore: canceled.judgeMaxScore }),
                     time: canceled.time,
                     memory: canceled.memory,
                     testCases: canceled.testCases || [],
@@ -975,7 +987,7 @@ export default class RecordModel {
                     scoreCancellation: canceled.scoreCancellation,
                     ...(canceled.rejudged === undefined ? {} : { rejudged: canceled.rejudged }),
                 },
-                ...(canceled.rejudged === undefined ? { $unset: { rejudged: '' } } : {}),
+                ...(Object.keys($unset).length ? { $unset } : {}),
             },
             { returnDocument: 'after' },
         ));

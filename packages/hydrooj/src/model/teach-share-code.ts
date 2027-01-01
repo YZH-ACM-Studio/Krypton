@@ -46,6 +46,7 @@ import { withCodeGate } from '../lib/code-gate';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
 import { rejectSetConfigError } from '../lib/set-config-error';
 import { copiedHintOverrides } from '../lib/set-hint-overrides';
+import { loadLiveProblemRawMaxMap } from '../lib/set-points-sync';
 import {
     copiedDraftUpdate,
     isExcludedPointEntry,
@@ -1504,7 +1505,10 @@ export async function claimShareCode(
                     if (fields.pids.length > 0) {
                         await assertProblemBankSelection(domainId, fields.pids, actor, []);
                     }
-                    const cleanedSetPoints = sanitizeCopiedSetPoints(source.setPoints, fields.pids);
+                    const liveRawMax = source.setPoints && fields.pids.length > 0
+                        ? await loadLiveProblemRawMaxMap(domainId, fields.pids)
+                        : undefined;
+                    const cleanedSetPoints = sanitizeCopiedSetPoints(source.setPoints, fields.pids, liveRawMax);
                     const copiedHints = copiedHintOverrides(source, fields.pids);
                     if (!copyPlan.willGrantHiddenPids.length) await assertGrant();
                     resultDocId = await contest.addDraft(domainId, actor._id, purpose, copiedTitle);

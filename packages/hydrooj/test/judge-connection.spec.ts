@@ -506,3 +506,45 @@ it('ignores non-finite addProgress while persisting finite incremental progress 
     await ctx;
     assert.deepEqual(incCalls.slice(0, 3), [{}, {}, { progress: 50 }]);
 });
+
+it('persists validated judgeMaxScore and subtask maxScore while ignoring invalid values', { timeout: 2000 }, async (t) => {
+    t.mock.method(judge.JudgeResultCallbackContext, 'postJudge', async () => {});
+    const setCalls: Record<string, unknown>[] = [];
+    t.mock.method(records, 'update', async (...args: Parameters<typeof records.update>) => {
+        const [, _id, fields] = args;
+        setCalls.push(fields as Record<string, unknown>);
+        return { _id, ...fields };
+    });
+    const ctx = new judge.JudgeResultCallbackContext({ broadcast() {} } as any, job());
+    const third = 100 / 3;
+    await ctx.next({
+        judgeMaxScore: -10,
+        subtasks: {
+            1: { type: SubtaskType.sum, score: 10, maxScore: Number.NaN, status: STATUS.STATUS_WRONG_ANSWER },
+        },
+    });
+    await ctx.next({
+        judgeMaxScore: 0,
+        subtasks: {
+            1: { type: SubtaskType.sum, score: third, maxScore: third, status: STATUS.STATUS_ACCEPTED },
+        },
+    });
+    await ctx.end({
+        status: STATUS.STATUS_ACCEPTED,
+        score: 25,
+        judgeMaxScore: 25.000000000000004,
+        subtasks: {
+            1: { type: SubtaskType.sum, score: 10, maxScore: 10, status: STATUS.STATUS_ACCEPTED },
+            2: { type: SubtaskType.sum, score: third, maxScore: third, status: STATUS.STATUS_ACCEPTED },
+        },
+    });
+    await ctx;
+    assert.equal('judgeMaxScore' in setCalls[0], false);
+    assert.equal('maxScore' in (setCalls[0].subtasks as Record<number, Record<string, unknown>>)[1], false);
+    assert.equal('judgeMaxScore' in setCalls[1], false);
+    assert.equal((setCalls[1].subtasks as Record<number, { score: number; maxScore?: number }>)[1].maxScore, third);
+    assert.equal((setCalls[1].subtasks as Record<number, { score: number; maxScore?: number }>)[1].score, third);
+    assert.equal(setCalls[2].judgeMaxScore, 25);
+    assert.equal((setCalls[2].subtasks as Record<number, { maxScore?: number }>)[1].maxScore, 10);
+    assert.equal((setCalls[2].subtasks as Record<number, { maxScore?: number }>)[2].maxScore, third);
+});

@@ -392,4 +392,11 @@ describe('评测配置编辑', () => {
     expect(screen.getByRole('button', { name: '拖动用例' })).toBeDisabled();
     expect(screen.queryByRole('checkbox')).toBeNull();
   });
+
+  it('常驻展示测试点分值仅决定内部权重比例、卷面分在组卷页设置的引导文案', () => {
+    render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml={YAML.stringify(source)} />);
+    expect(
+      screen.getByText(/测试点\/子任务分值仅决定本题内部权重与得分比例（建议总分 100 分）；加入试卷后的实际卷面分在组卷页设置/),
+    ).toBeInTheDocument();
+  });
 });

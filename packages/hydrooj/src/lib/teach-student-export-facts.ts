@@ -12,7 +12,7 @@ import { exportAnswerPresence } from './teach-student-export-content';
 
 const logger = new Logger('teach-student-export');
 
-export interface SavedAnswer extends Pick<OfficialAnswer, 'pid' | 'rawScore' | 'acceptedAt' | 'version' | 'rid' | 'status'> {
+export interface SavedAnswer extends Pick<OfficialAnswer, 'pid' | 'rawScore' | 'judgeMaxScore' | 'acceptedAt' | 'version' | 'rid' | 'status'> {
     domainId: string;
     roundId: ObjectId;
     body?: unknown;
@@ -41,7 +41,7 @@ async function readRows({ domainId, docId: tid }: Tdoc, rounds: RoundDoc[], incl
         }, { projection: { roundId: 1, participantKey: 1 } }).toArray(),
         db.collection<SavedAnswer>('contest.answers').find({ domainId, roundId: { $in: ids } }, {
             projection: {
-                roundId: 1, pid: 1, rawScore: 1, acceptedAt: 1, version: 1, rid: 1, status: 1,
+                roundId: 1, pid: 1, rawScore: 1, judgeMaxScore: 1, acceptedAt: 1, version: 1, rid: 1, status: 1,
                 ...(includeBody ? { body: 1 } : { hasAnswer: exportAnswerPresence('$body'), textBody: { $eq: [{ $type: '$body' }, 'string'] } }),
             },
         }).toArray(),
@@ -51,7 +51,7 @@ async function readRows({ domainId, docId: tid }: Tdoc, rounds: RoundDoc[], incl
             input: { $exists: false }, hackTarget: { $exists: false },
         }, { projection: {
             _id: 1, uid: 1, pid: 1, setRoundId: 1, setAcceptedAt: 1, setAnswerVersion: 1,
-            lang: 1, status: 1, score: 1, subtasks: 1, judgeAt: 1, rejudged: 1, manualGrade: 1,
+            lang: 1, status: 1, score: 1, judgeMaxScore: 1, subtasks: 1, judgeAt: 1, rejudged: 1, manualGrade: 1,
         } }).toArray(),
     ]);
     if (pending.length) {

@@ -1,7 +1,7 @@
 import { createRequire, type Module as NodeModule } from 'node:module';
 import { after, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { isRecord, PERM, PRIV, TEACH_COLLABORATOR_PRESETS, type TeachCollaboratorCapability, type TeachType } from '@hydrooj/common';
+import { createDraftConfig, isRecord, PERM, PRIV, TEACH_COLLABORATOR_PRESETS, type TeachCollaboratorCapability, type TeachType } from '@hydrooj/common';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import * as teachCollaborator from '../src/model/teach-collaborator';
@@ -1383,5 +1383,26 @@ describe('teach participants', () => {
         await invoke(manager('homework'), 'homework', id, domainId, undefined, undefined, 'identity');
         expect(recordedStatusProjections).to.have.length(1);
         expect(Object.hasOwn(recordedStatusProjections[0], 'journal')).to.equal(false);
+    });
+
+    it('computes late submissions for configured sets using setConfig.settings.late.onTimeAt rather than legacy penaltySince', async () => {
+        const id = new ObjectId();
+        const onTimeAt = new Date('2026-10-16T08:00:00.000Z');
+        const lateSec = Math.floor(onTimeAt.getTime() / 1000);
+        const onTimeRid = ObjectId.createFromTime(lateSec - 60);
+        const lateRid = ObjectId.createFromTime(lateSec + 120);
+        const setConfig = createDraftConfig('homework');
+        setConfig.publication = 'published';
+        setConfig.settings.late = { enabled: true, onTimeAt, rules: { 0: 0.8 } };
+        useContest(contestDocument(id, 'homework', { setConfig }));
+        attend(id, 31, { journal: [{ rid: lateRid, pid: 1 }] });
+        attend(id, 32, { journal: [{ rid: onTimeRid, pid: 1 }] });
+        directory = new RecordingDirectory({
+            students: [boundStudent(31, 'S031', '迟交配置', []), boundStudent(32, 'S032', '准时配置', [])],
+            groups: [],
+        });
+        const payload = await readParticipants(manager('homework'), 'homework', id);
+        expect(byUid(payload, 31).late).to.equal(true);
+        expect(byUid(payload, 32).late).to.equal(false);
     });
 });

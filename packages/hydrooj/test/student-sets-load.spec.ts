@@ -1243,6 +1243,12 @@ describe('student sets loader and route', { concurrency: false }, () => {
         expect(last.state).to.equal('open');
         last.scoreDirty = true;
         expect(await result()).to.deep.equal({ kind: 'pending' });
+        last.scoreDirty = false;
+        last.scoreRevision = doc.setConfig.revision - 1;
+        expect(await result()).to.deep.equal({ kind: 'pending' });
+        last.scoreRevision = doc.setConfig.revision;
+        expect(await result()).to.deep.equal({ kind: 'score', score: 35 });
+        last.scoreDirty = true;
         last.legacy = { sourceRule: 'ioi', sourceStatusId: oid(621), missingRounds: 0, incompleteHistory: true, scoreLocked: true };
         expect(await result()).to.deep.equal({ kind: 'score', score: 35 });
         doc.setConfig.settings.experience = { ...SET_EXPERIENCE_DEFAULTS, hideTotalScore: true };

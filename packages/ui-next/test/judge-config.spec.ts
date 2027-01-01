@@ -818,7 +818,10 @@ describe('validateConfig', () => {
       { type: 'default', subtasks: [{ id: 1, score: 40, cases: [CASE_1] }, { id: 2, score: 50, cases: [CASE_2] }] },
       FILES_12,
     );
-    expect(issues).to.deep.equal([{ level: 'warning', message: '总分为 90，不是 100' }]);
+    expect(issues).to.deep.equal([{
+      level: 'warning',
+      message: '总分为 90，不是 100（仅作本题内部权重；加入试卷后按比例折算为卷面分）',
+    }]);
   });
 
   it('accepts scores summing to exactly 100 and skips the check when no scores are set', () => {

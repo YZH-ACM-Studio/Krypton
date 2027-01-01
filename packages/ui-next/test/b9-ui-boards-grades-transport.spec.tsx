@@ -422,7 +422,7 @@ describe('perf-077: DataTable column classNames and GradesTab CSS pinning + pagi
       expect(screen.getByText('250 人')).toBeInTheDocument();
       expect(screen.getByText('第 1 / 3 页')).toBeInTheDocument();
       const problemHeader = screen.getByRole('columnheader', { name: /2-1~2-1/ });
-      expect(problemHeader.textContent).toContain('满分 50/250 \u00B7 均 2.0');
+      expect(problemHeader.textContent).toContain('满分 50/250 人 \u00B7 均 2.0');
 
       // CSV export still includes all 250 students, not only the 100 on page 1.
       await user.click(screen.getByRole('button', { name: '导出 CSV' }));

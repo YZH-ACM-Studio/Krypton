@@ -1,4 +1,4 @@
-import { isRecord, gradeObjectiveAnswer, type QuestionKind, STATUS } from '@hydrooj/common';
+import { addJudgeScores, isRecord, gradeObjectiveAnswer, type QuestionKind, STATUS } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
 import {
     gradeProgramFillTextSubmission,
@@ -10,6 +10,7 @@ import { setProblemFact } from './set-problem-fact';
 
 export interface SetAnswerGrade {
     rawScore: number;
+    judgeMaxScore?: number;
     judgeResult: Record<string, 'correct' | 'wrong' | 'partial'>;
     manual: boolean;
     status: number;
@@ -104,6 +105,7 @@ export function gradeSetAnswer(pdoc: { problemKind?: unknown; config?: unknown }
         const grade = gradeProgramFillTextSubmission(config, JSON.stringify(body));
         return {
             rawScore: grade.score,
+            judgeMaxScore: 100,
             judgeResult: Object.fromEntries(grade.regions.map((region) => [region.id, region.correct ? 'correct' : 'wrong'])),
             manual: false,
             status: grade.correctCount === grade.regions.length ? STATUS.STATUS_ACCEPTED : STATUS.STATUS_WRONG_ANSWER,
@@ -123,17 +125,20 @@ export function gradeSetAnswer(pdoc: { problemKind?: unknown; config?: unknown }
     }
     const manual = validateObjectiveAnswerBody(fact.kind, kinds, body);
     if (manual) {
-        return { rawScore: 0, judgeResult: {}, manual: true, status: STATUS.STATUS_WAITING };
+        return { rawScore: 0, judgeMaxScore: 100, judgeResult: {}, manual: true, status: STATUS.STATUS_WAITING };
     }
     const judgeResult: SetAnswerGrade['judgeResult'] = {};
     let rawScore = 0;
+    let judgeMaxScore = 0;
     for (const [key, spec] of Object.entries(answers)) {
         const grade = gradeObjectiveAnswer(spec, body[key]);
         rawScore += grade.score;
+        judgeMaxScore = addJudgeScores(judgeMaxScore, spec[1]);
         judgeResult[key] = grade.outcome;
     }
     return {
         rawScore,
+        ...(judgeMaxScore > 0 ? { judgeMaxScore } : {}),
         judgeResult,
         manual: false,
         status: Object.values(judgeResult).every((outcome) => outcome === 'correct') ? STATUS.STATUS_ACCEPTED : STATUS.STATUS_WRONG_ANSWER,

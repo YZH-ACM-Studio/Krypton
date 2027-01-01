@@ -1321,7 +1321,10 @@ describe('set workspace sections', () => {
       if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(scoreSelfBoard());
       return hydroError(`未知请求 ${url.pathname}`, 404);
     });
-    const view = renderSection(RankingSection, rankingContest({ flavor: 'ioi' }));
+    const view = renderSection(RankingSection, rankingContest({
+      flavor: 'ioi',
+      totals: { ...workspace().totals, maxScore: null },
+    }));
     expect(await screen.findByRole('columnheader', { name: '总分' })).toBeInTheDocument();
     const text = rankingText(view.container);
     expect(text).toContain('我的名次');
@@ -1552,5 +1555,93 @@ describe('set workspace sections', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('avoids double denominator for configured total_score "25/100", skips excluded problems in full mark, and colors drawn 20/20 green', async () => {
+    const configuredBoard = board(
+      [
+        { type: 'rank', value: '#' },
+        { type: 'user', value: '用户' },
+        { type: 'total_score', value: '总分' },
+        { type: 'problem', value: '7-1', raw: 1007 },
+      ],
+      [
+        [
+          { type: 'rank', value: 1 },
+          { type: 'user', value: '张三', raw: UID },
+          { type: 'total_score', value: '25/100', score: 25, scorePercentage: 25 },
+          { type: 'record', value: '20', score: 20, scorePercentage: 100 },
+        ],
+      ],
+      false,
+    );
+    installFetch((url) => {
+      if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(configuredBoard);
+      return hydroError(`未知请求 ${url.pathname}`, 404);
+    });
+    const excludedGroup = group({
+      items: [
+        { pid: 1007, label: '7-1', title: '有效题', kind: 'programming', score: 20, state: 'correct', submits: 1, lastScore: 20 },
+        { pid: 1008, label: '7-2', title: '已剔除题', kind: 'programming', score: 0, excluded: true, state: 'empty', submits: 0, lastScore: null },
+      ],
+    });
+    const view = renderSection(RankingSection, rankingContest({
+      flavor: 'ioi',
+      codePolicy: 'highest',
+      groups: [excludedGroup],
+      totals: { ...workspace().totals, maxScore: 100 },
+    }));
+    const row = await screen.findByRole('row', { name: /张三/ });
+    const text = rankingText(view.container);
+    expect(text).toContain('25/100');
+    expect(text).not.toContain('25/100 / 100');
+
+    // Drawn-set 20/20 cell with scorePercentage: 100 paints green, not warning yellow
+    const cells = within(row).getAllByRole('cell');
+    const scoreCell = cells.find((cell) => shown(cell) === '20');
+    if (!scoreCell) throw new TypeError('missing 20 score cell');
+    expect(toneTokens(scoreCell)).toContain('bg-success-soft');
+    expect(toneTokens(scoreCell)).not.toContain('bg-warning-soft');
+    view.unmount();
+
+    // When board total_score is plain "20" and totals.maxScore is null, excluded item is skipped -> "20 / 20"
+    const plainBoard = board(
+      [
+        { type: 'rank', value: '#' },
+        { type: 'user', value: '用户' },
+        { type: 'total_score', value: '总分' },
+        { type: 'problem', value: '7-1', raw: 1007 },
+      ],
+      [
+        [
+          { type: 'rank', value: 1 },
+          { type: 'user', value: '张三', raw: UID },
+          { type: 'total_score', value: '20', score: 20 },
+          { type: 'record', value: '20', score: 20, scorePercentage: 100 },
+        ],
+      ],
+      false,
+    );
+    installFetch((url) => {
+      if (`${url.pathname}${url.search}` === RANKING_URL) return jsonResponse(plainBoard);
+      return hydroError(`未知请求 ${url.pathname}`, 404);
+    });
+    const plainView = renderSection(RankingSection, rankingContest({
+      flavor: 'ioi',
+      groups: [excludedGroup],
+      totals: { ...workspace().totals, maxScore: null },
+    }));
+    await screen.findByRole('row', { name: /张三/ });
+    expect(rankingText(plainView.container)).toContain('20 / 20');
+    plainView.unmount();
+  });
+
+  it('shows score / judgeMaxScore with raw tooltip in RecordsSection when judgeMaxScore is present', async () => {
+    const rec = { ...recordDocument(), score: 20, judgeMaxScore: 20 };
+    installFetch(() => jsonResponse(recordsPayload([rec])));
+    renderSection(RecordsSection, workspace({ groups: [programmingGroup()] }));
+    const row = await screen.findByRole('row', { name: new RegExp(RECORD_TITLE) });
+    expect(scoreCellText(row)).toBe('20 / 20');
+    expect(row.querySelector('[title="评测原始分 20/20"]')).toBeInTheDocument();
   });
 });

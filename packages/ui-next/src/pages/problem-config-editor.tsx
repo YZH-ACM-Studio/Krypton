@@ -523,6 +523,10 @@ export function ProblemConfigEditor({
         ) : null}
       </div>
 
+      <p className="shrink-0 text-xs text-fg-subtle">
+        测试点/子任务分值仅决定本题内部权重与得分比例（建议总分 100 分）；加入试卷后的实际卷面分在组卷页设置，系统会自动按比例换算。
+      </p>
+
       {!yamlError && issues.length > 0 ? <IssuesPanel issues={issues} /> : null}
       {activeMode === 'yaml' ? (
         // ── YAML mode: full-width KryptonIDE simple editor on the raw text

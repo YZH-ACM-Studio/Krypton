@@ -22,8 +22,6 @@ import { TEACH_KIND_LABEL } from '@/pages/teach/model';
 import {
   configuredPaperRange,
   groupPointTotal,
-  isCodeScaleKind,
-  itemEffectiveRawMax,
   itemHasRawMaxDrift,
   paperAllowedKinds,
   paperIsGrouped,
@@ -130,7 +128,7 @@ export function PaperPane({
                 </Button>
               ) : undefined}
             >
-              {`有 ${driftedItems.length} 道题的试卷折算基数与当前题库评测满分不一致，AC 得分会按旧基数折算。若已完成测试数据调整，请同步评测满分并保存。`}
+              {`有 ${driftedItems.length} 道题含历史旧评测记录且基数与当前题库评测满分不一致，新提交已自动按实际评测满分折算；如需修正历史旧记录折算，请同步评测满分并保存。`}
             </Alert>
           ) : null}
           {quotaInvalid ? <Alert tone="warning">{QUOTA_ALERT}</Alert> : null}
@@ -728,7 +726,7 @@ function ProblemRow({
           {!item.excluded && itemHasRawMaxDrift(item) ? (
             item.syncRawMax ? (
               <>
-                <Badge tone="info" size="sm" className="shrink-0">{`保存后按 ${item.currentRawMax} 分折算`}</Badge>
+                <Badge tone="info" size="sm" className="shrink-0">{`保存后旧记录按 ${item.currentRawMax} 分折算`}</Badge>
                 {allowCorrection ? (
                   <Button
                     type="button"
@@ -743,7 +741,7 @@ function ProblemRow({
               </>
             ) : (
               <>
-                <Badge tone="warning" size="sm" className="shrink-0">{`基数过期：卷内 ${item.rawMax} / 题库 ${item.currentRawMax}`}</Badge>
+                <Badge tone="warning" size="sm" className="shrink-0">{`历史基数不一致：卷内 ${item.rawMax} / 题库 ${item.currentRawMax}`}</Badge>
                 {allowCorrection ? (
                   <Button
                     type="button"
@@ -757,13 +755,7 @@ function ProblemRow({
                 ) : null}
               </>
             )
-          ) : !item.excluded
-            && isCodeScaleKind(item.kind)
-            && itemEffectiveRawMax(item) !== null
-            && typeof item.score === 'number'
-            && itemEffectiveRawMax(item) !== item.score ? (
-              <span className="shrink-0 text-xs text-fg-subtle tabular">{`原题 ${itemEffectiveRawMax(item)} 分折算`}</span>
-            ) : null}
+          ) : null}
           <CommitNumber
             label={`${item.pid} 分值`}
             value={typeof item.score === 'number' ? item.score : null}

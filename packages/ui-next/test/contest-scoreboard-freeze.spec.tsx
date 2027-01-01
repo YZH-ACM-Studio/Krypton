@@ -267,4 +267,28 @@ describe('frozen IOI scoreboard presentation', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('colors a drawn-set 20/20 full-score cell green using scorePercentage: 100 instead of warning yellow', () => {
+    renderBoard({
+      scoreboardLocked: false,
+      rows: [
+        [
+          { type: 'rank', value: '#' },
+          { type: 'user', value: '用户' },
+          { type: 'total_score', value: '总分' },
+          { type: 'problem', value: '7-1', raw: 11 },
+        ],
+        [
+          { type: 'rank', value: '1' },
+          { type: 'user', value: 'me', raw: 7 },
+          { type: 'total_score', value: '20/20', score: 20, scorePercentage: 100 },
+          { type: 'record', value: '20', score: 20, scorePercentage: 100 },
+        ],
+      ],
+    });
+    const cell = screen.getByRole('cell', { name: '20' });
+    expect(cell.className).toContain('bg-success-soft');
+    expect(cell.className).toContain('text-success-fg');
+    expect(cell.className).not.toContain('bg-warning-soft');
+  });
 });

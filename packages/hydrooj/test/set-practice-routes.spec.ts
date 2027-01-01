@@ -11,11 +11,15 @@ const fixture: any = { domainId: 'class', docId: 1, title: '试题', problemKind
     config: { type: 'default', maxScore: 100 }, additional_file: [{ name: 'example.png' }] };
 let current: any = fixture;
 let paperPids: number[] = [1];
+let paperPoints: Record<number, { rawMax: number; points: number; excluded?: boolean }> | undefined;
 let problemsByPid: Record<number, any> = {};
 let contestDoc: any = {
     domainId: 'class', docId: tid, title: '作业', rule: 'homework', content: '', beginAt: new Date(0), endAt: new Date(1000), pids: [1], score: { 1: 20 },
 };
+let aggregateRow: any = { _id: 1, submits: 1, lastStatus: 1, lastScore: 100 };
 let recordRow: any = { _id: new ObjectId(), pid: 1, lang: 'cc', status: 1, score: 100, judgeAt: new Date(), time: 15, memory: 2048 };
+let lastFindOptions: any = null;
+let lastAggregatePipeline: any = null;
 const settingLangs: Record<string, any> = { cc: { display: 'C++' } };
 const workspaceBridge: Pick<typeof import('../src/lib/workspace-files'), 'projectAndAbsolutizeStudentPdict'> = {
     projectAndAbsolutizeStudentPdict: async (_handler, rows) => rows,
@@ -35,14 +39,16 @@ Module._load = function (name, parent, ...args) {
  return { requirePracticePaper: async (_h, _doc, pid) => {
             reads.push('gate');
             if (pid !== undefined && !paperPids.includes(pid)) throw new Error('outside');
-            return { key: 'fixed', pids: paperPids };
+            return { key: 'fixed', pids: paperPids, ...(paperPoints ? { points: paperPoints } : {}) };
         } };
 }
         if (name === '../model/record') {
  return { coll: { aggregate: (pipeline) => {
+            lastAggregatePipeline = pipeline;
             assert.deepEqual(pipeline[0].$match, { domainId: 'class', uid: 7, pid: { $in: paperPids }, 'setPractice.tid': tid, 'setPractice.paperKey': 'fixed' });
-            return { toArray: async () => [{ _id: 1, submits: 1, lastStatus: 1, lastScore: 100 }] };
-        }, find: (filter) => {
+            return { toArray: async () => [aggregateRow] };
+        }, find: (filter, options) => {
+            lastFindOptions = options ?? null;
             assert.deepEqual(filter, { domainId: 'class', uid: 7, pid: 1, 'setPractice.tid': tid, 'setPractice.paperKey': 'fixed' });
             const cursor = { sort: () => cursor, skip: () => cursor, limit: () => cursor,
                 toArray: async () => [recordRow] };
@@ -76,11 +82,15 @@ beforeEach(() => {
     reads.length = 0;
     current = fixture;
     paperPids = [1];
+    paperPoints = undefined;
     problemsByPid = {};
     contestDoc = {
         domainId: 'class', docId: tid, title: '作业', rule: 'homework', content: '', beginAt: new Date(0), endAt: new Date(1000), pids: [1], score: { 1: 20 },
     };
+    aggregateRow = { _id: 1, submits: 1, lastStatus: 1, lastScore: 100 };
     recordRow = { _id: new ObjectId(), pid: 1, lang: 'cc', status: 1, score: 100, judgeAt: new Date(), time: 15, memory: 2048 };
+    lastFindOptions = null;
+    lastAggregatePipeline = null;
     for (const key of Object.keys(settingLangs)) delete settingLangs[key];
     settingLangs.cc = { display: 'C++' };
     fake.domain = { _id: 'class' };
@@ -242,4 +252,21 @@ it('isolates sibling programming langs, preserves empty intersections, and resol
     await SetPracticeHandler.prototype.get.call(fake, {}, tid);
     const disjointBody = fake.response.body as any;
     assert.deepEqual(disjointBody.workspaceProblems[1].config.langs, []);
+});
+
+it('projects judgeMaxScore in SetPracticeRecordsHandler and practiceWorkspace so stale rawMax=100 does not under-scale awarded points', async () => {
+    paperPoints = { 1: { rawMax: 100, points: 20 } };
+    recordRow = { _id: new ObjectId(), pid: 1, lang: 'cc', status: 1, score: 20, judgeMaxScore: 20, judgeAt: new Date(), time: 15, memory: 2048 };
+    aggregateRow = { _id: 1, submits: 1, lastStatus: 1, lastScore: 20, lastJudgeMaxScore: 20 };
+
+    await SetPracticeRecordsHandler.prototype.get.call(fake, {}, tid, 'fixed', 1);
+    assert.equal(lastFindOptions?.projection?.judgeMaxScore, 1);
+    const listed = (fake.response.body as any).rdocs[0];
+    assert.equal(listed.score, 20);
+    assert.equal('judgeMaxScore' in listed, false);
+
+    await SetPracticeHandler.prototype.get.call(fake, {}, tid);
+    assert.ok(lastAggregatePipeline?.[2]?.$group?.lastJudgeMaxScore);
+    const { workspace } = fake.response.body as any;
+    assert.equal(workspace.groups[0].items[0].lastScore, 20);
 });

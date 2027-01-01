@@ -724,4 +724,28 @@ describe('P2.40 record score cancellation', () => {
         expect(String(vpCalls[0].attemptId)).to.equal(String(target.virtualAttemptId));
         expect(vpCalls[0].result.status).to.equal(STATUS.STATUS_CANCELED);
     });
+
+    it('captures judgeMaxScore in scoreCancellation.before and unsets judgeMaxScore on the canceled record', async () => {
+        const target = record({ score: 25, judgeMaxScore: 25 });
+        records.push(clone(target));
+        statuses.push({
+            domainId: 'system',
+            docType: 10,
+            docId: 100,
+            uid: 8,
+            rid: target._id,
+            status: target.status,
+            score: target.score,
+        });
+        const result = await cancellation.cancelRecordScore({
+            domainId: 'system',
+            rid: target._id,
+            actor: 2,
+            expectedStatus: target.status,
+            expectedJudgeAt: target.judgeAt,
+        });
+        expect(result.rdoc.status).to.equal(STATUS.STATUS_CANCELED);
+        expect(result.rdoc.scoreCancellation?.before.judgeMaxScore).to.equal(25);
+        expect(result.rdoc).not.to.have.property('judgeMaxScore');
+    });
 });

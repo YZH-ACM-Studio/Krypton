@@ -343,4 +343,91 @@ describe('subtask scoring', () => {
         assert.equal(nextPayloads.some((p) => p.case?.id === 1), true);
         assert.deepEqual(endPayload, { nop: true });
     });
+
+    it('emits full judgeMaxScore and per-subtask maxScore even when dependent subtasks are skipped', async () => {
+        const tasks = [
+            { id: 1, score: 10, cases: [{ ...testcase, id: 1 }] },
+            { id: 2, score: 15, if: [1], cases: [{ ...testcase, id: 2 }] },
+        ];
+        const passed = await judge(tasks);
+        assert.equal(passed.score, 25);
+        assert.equal(passed.judgeMaxScore, 25);
+        assert.equal(passed.subtasks[1].maxScore, 10);
+        assert.equal(passed.subtasks[2].maxScore, 15);
+
+        const failedDep = await judge(tasks, 1);
+        assert.equal(failedDep.score, 0);
+        assert.equal(failedDep.judgeMaxScore, 25);
+        assert.deepEqual(failedDep.subtasks[1], {
+            type: SubtaskType.min,
+            score: 0,
+            maxScore: 10,
+            status: STATUS.STATUS_WRONG_ANSWER,
+        });
+        assert.equal(failedDep.subtasks[2], undefined);
+    });
+
+    it('updates subtasks and emits judgeMaxScore on failing hackRejudge so stale AC subtasks are cleared', async () => {
+        const tasks = [
+            { id: 1, score: 10, cases: [{ ...testcase, id: 1 }] },
+            { id: 2, score: 10, cases: [{ ...testcase, id: 2, input: 'subtask-scoring.spec.ts' }] },
+            { id: 3, score: 5, if: [2], cases: [{ ...testcase, id: 3 }] },
+        ];
+        const hacked = await judge(tasks, 2, 'subtask-scoring.spec.ts');
+        assert.equal(hacked.status, STATUS.STATUS_HACKED);
+        assert.equal(hacked.score, 10);
+        assert.equal(hacked.judgeMaxScore, 25);
+        assert.deepEqual(hacked.subtasks, {
+            1: { type: SubtaskType.min, score: 10, maxScore: 10, status: STATUS.STATUS_ACCEPTED },
+            2: { type: SubtaskType.min, score: 0, maxScore: 10, status: STATUS.STATUS_HACKED },
+        });
+        assert.equal(hacked.subtasks[3], undefined);
+    });
+
+    it('omits judgeMaxScore when parsed subtasks total 0 points', async () => {
+        let result: Partial<JudgeResultBody>;
+        const ctx: Partial<Context> = {
+            config: {
+                count: 1,
+                time: 1000,
+                memory: 256,
+                detail: 'full',
+                subtasks: [
+                    {
+                        id: 1,
+                        type: SubtaskType.min,
+                        score: 0,
+                        if: [],
+                        time: 1000,
+                        memory: 256,
+                        cases: [{ id: 1, input: '/dev/null', output: '/dev/null', time: 1000, memory: 256, score: 0 }],
+                    },
+                ],
+            },
+            meta: { problemOwner: 1 },
+            next() {},
+            end(body: Partial<JudgeResultBody>) {
+                result = body;
+            },
+            startChildSpan(name: string) {
+                const span = trace.getTracer('test').startSpan(name);
+                return Object.assign(span, { [Symbol.dispose]: () => span.end() });
+            },
+        };
+        await runFlow(ctx as Context, {
+            compile: async () => undefined,
+            judgeCase: ({ id }) => async () => ({
+                id,
+                subtaskId: 1,
+                time: 0,
+                memory: 0,
+                message: '',
+                status: STATUS.STATUS_ACCEPTED,
+                score: 0,
+            }),
+        });
+        assert.equal(result.status, STATUS.STATUS_ACCEPTED);
+        assert.equal(result.score, 0);
+        assert.equal('judgeMaxScore' in result, false);
+    });
 });

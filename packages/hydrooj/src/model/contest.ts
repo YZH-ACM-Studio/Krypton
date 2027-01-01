@@ -540,6 +540,7 @@ const acm = buildContestRule({
         delete rdoc.progress;
         delete rdoc.subtasks;
         delete rdoc.score;
+        delete rdoc.judgeMaxScore;
         return rdoc;
     },
 });
@@ -746,6 +747,7 @@ const oi = buildContestRule({
         delete rdoc.memory;
         delete rdoc.time;
         delete rdoc.score;
+        delete rdoc.judgeMaxScore;
         rdoc.testCases = [];
         delete rdoc.subtasks;
         return rdoc;
@@ -2717,7 +2719,7 @@ async function individualScoreboard(
     if (setConfig) {
         const { participantKey, readSetScoreboardParticipants } = require('./set-round') as typeof import('./set-round');
         const options = await setScoreboardReadOptions(tdoc, setConfig.settings, config, privileged);
-        const statuses = await getMultiStatus(domainId, { docId: tid }).project({ _id: 0, uid: 1, unrank: 1 }).toArray();
+        const statuses = await getMultiStatus(domainId, { docId: tid, uid: { $gt: 1 }, attend: 1 }).project({ _id: 0, uid: 1, unrank: 1 }).toArray();
         const participantKeys = statuses.map((tsdoc) => participantKey(tsdoc.uid));
         const [udict, scoresByKey] = await Promise.all([
             UserModel.getListForRender(
@@ -2802,6 +2804,10 @@ export async function getScoreboardStudentNames(tdoc: Tdoc, uids: number[]): Pro
     return Object.fromEntries(Object.entries(students).map(([uid, student]) => [uid, student.realName]));
 }
 
+export async function hasStartedSetRounds(domainId: string, tid: ObjectId): Promise<boolean> {
+    return Boolean(await db.collection('contest.rounds').findOne({ domainId, tid }, { projection: { _id: 1 } }));
+}
+
 export async function getScoreboard(
     this: Handler,
     domainId: string,
@@ -2856,7 +2862,7 @@ export async function getScoreboard(
     const [rows, udict] = setConfig ? await readBoard() : await withLegacyGradeRead(tdoc, readBoard);
     const scoreMs = Date.now() - scoreStartedAt;
     await bus.parallel('contest/scoreboard', visibleTdoc, rows, udict, pdict);
-    if (setConfig ? !setConfig.settings.draw.enabled && setConfig.settings.codePolicy !== 'acm' : readExamPaperQuotas(tdoc.examPaperQuotas) === null) {
+    if (setConfig ? setConfig.settings.codePolicy !== 'acm' : readExamPaperQuotas(tdoc.examPaperQuotas) === null) {
         annotateScoreboardPercentages(tdoc, rows, pdict);
     }
     if (practiceRounds) {
@@ -3067,7 +3073,10 @@ export async function applyProjectionBatch<T extends RecordDoc = RecordDoc>(
                 ...(afterDeadlineOpen !== undefined ? { afterDeadlineOpen } : {}),
             });
         }
-        if (!visible.score) delete output.score;
+        if (!visible.score) {
+            delete output.score;
+            delete output.judgeMaxScore;
+        }
         if (!visible.verdict) {
             delete output.status;
             if (visible.score) {
@@ -3288,6 +3297,7 @@ global.Hydro.model.contest = {
     getAcmGradeRows,
     getTeachGradeBoard,
     getScoreboard,
+    hasStartedSetRounds,
     getScoreboardStudentNames,
     getTeamScoreboardEntries,
     addClarification,

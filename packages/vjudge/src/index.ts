@@ -65,7 +65,24 @@ export class AccountService {
     async judge(task) {
         const context = new JudgeResultCallbackContext(this.ctx, task);
         const next = (payload) => context.next(payload);
-        const end = (payload) => context.end(payload);
+        const end = (payload) => {
+            if (!payload || typeof payload !== 'object') return context.end(payload);
+            if (typeof payload.status === 'number' && payload.status !== STATUS.STATUS_SYSTEM_ERROR) {
+                return context.end({
+                    ...payload,
+                    judgeMaxScore:
+                        typeof payload.judgeMaxScore === 'number' && Number.isFinite(payload.judgeMaxScore) && payload.judgeMaxScore > 0
+                            ? payload.judgeMaxScore
+                            : 100,
+                });
+            }
+            if ('judgeMaxScore' in payload) {
+                const sanitized = { ...payload };
+                delete sanitized.judgeMaxScore;
+                return context.end(sanitized);
+            }
+            return context.end(payload);
+        };
         try {
             await next({ status: STATUS.STATUS_FETCHED });
             const langConfig = SettingModel.langs[task.lang];

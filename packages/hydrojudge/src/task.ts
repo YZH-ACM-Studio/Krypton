@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, join, relative } from 'path';
 import { context, SpanStatusCode, trace } from '@opentelemetry/api';
-import { CompilableSource, FileInfo, JudgeMeta, JudgeResultBody, STATUS, TestCase } from '@hydrooj/common';
+import { CompilableSource, FileInfo, JudgeMeta, JudgeResultBody, STATUS, TestCase, validateStructuredCodeJudgeConfig } from '@hydrooj/common';
 import { sourceLanguageIds } from '@hydrooj/common/cases';
 import { findFileSync, fs } from '@hydrooj/utils';
 import readCases, { strictestDetail } from './cases';
@@ -9,8 +9,10 @@ import checkers from './checkers';
 import compile from './compile';
 import { getConfig } from './config';
 import { CompileError, FormatError } from './error';
+import { computeJudgeMaxScore } from './flow';
 import { Execute, JudgeRequest, ParsedConfig, Session } from './interface';
 import judge from './judge';
+import { computeObjectiveJudgeMaxScore } from './judge/objective';
 import { Logger } from './log';
 import { CopyIn, CopyInFile, get, PreparedFile, runQueued } from './sandbox';
 import { compilerText, Lock, md5 } from './utils';
@@ -38,6 +40,24 @@ export function usesConfigOnlyJudgeData(config: { type?: string; mode?: string }
     if (!config || typeof config !== 'object') return false;
     if (config.type === 'objective') return true;
     return config.type === 'program_fill' && config.mode === 'text';
+}
+
+export function resolveConfigJudgeMaxScore(config: ParsedConfig | null | undefined): number | undefined {
+    if (!config || typeof config !== 'object') return undefined;
+    if (config.type === 'objective') {
+        const max = computeObjectiveJudgeMaxScore(config.answers as Record<string, unknown> | undefined);
+        return max !== undefined && max > 0 ? max : undefined;
+    }
+    if (config.type === 'program_fill' && config.mode === 'text') {
+        try {
+            validateStructuredCodeJudgeConfig(config, 'program_fill');
+            return 100;
+        } catch {
+            return undefined;
+        }
+    }
+    const max = computeJudgeMaxScore(config.subtasks);
+    return max !== undefined && max > 0 ? max : undefined;
 }
 
 const testlibFile = {
@@ -122,11 +142,14 @@ export class JudgeTask {
             logger.info('Submission: %s/%s/%s', host, this.source, this.rid);
             await this.doSubmission();
         } catch (e) {
+            const judgeMaxScore = resolveConfigJudgeMaxScore(this.config);
+            const judgeMaxField = judgeMaxScore !== undefined ? { judgeMaxScore } : {};
             if (e instanceof CompileError) {
                 this.next({ compilerText: compilerText(e.stdout, e.stderr) });
                 this.end({
                     status: STATUS.STATUS_COMPILE_ERROR,
                     score: 0,
+                    ...judgeMaxField,
                     time: 0,
                     memory: 0,
                 });
@@ -136,6 +159,7 @@ export class JudgeTask {
                 this.end({
                     status: STATUS.STATUS_FORMAT_ERROR,
                     score: 0,
+                    ...judgeMaxField,
                     time: 0,
                     memory: 0,
                 });
@@ -146,6 +170,7 @@ export class JudgeTask {
                 this.end({
                     status: STATUS.STATUS_SYSTEM_ERROR,
                     score: 0,
+                    ...judgeMaxField,
                     time: 0,
                     memory: 0,
                 });

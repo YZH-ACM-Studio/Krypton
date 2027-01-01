@@ -229,4 +229,37 @@ describe('record list filters, exam mode isolation & cross-domain allDomain rout
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     expect(fetchMock.mock.calls[0][0]).toBe(`/d/cs101/record/${rid}`);
   });
+
+  it('colors list scores using rdoc.judgeMaxScore when pdoc.config is absent or changed', () => {
+    const ridA = '68a0000000000000000000b1';
+    const ridB = '68a0000000000000000000b2';
+    render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap({
+          page: 1,
+          pageSize: 20,
+          rdocs: [
+            // No pdoc.config at all (typical /record list projection), score 20/20 must be green
+            { _id: ridA, pid: 1001, uid: 7, lang: 'c', score: 20, judgeMaxScore: 20, status: 1 },
+            // Stale pdoc.config.maxScore = 100 must be overridden by historical judgeMaxScore = 25
+            { _id: ridB, pid: 1002, uid: 7, lang: 'c', score: 25, judgeMaxScore: 25, status: 1 },
+          ],
+          pdict: {
+            1001: { title: '无配置题' },
+            1002: { title: '改分历史题', config: { maxScore: 100 } },
+          },
+        })}
+      >
+        <RecordsPage />
+      </BootstrapProvider>,
+    );
+
+    const score20 = screen.getByText('20');
+    expect(score20.className).toContain('text-success-fg');
+    expect(score20.parentElement?.textContent).toBe('20/20');
+
+    const score25 = screen.getByText('25');
+    expect(score25.className).toContain('text-success-fg');
+    expect(score25.parentElement?.textContent).toBe('25/25');
+  });
 });
